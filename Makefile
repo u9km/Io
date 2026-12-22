@@ -8,7 +8,7 @@
 # Requirements:
 #   - clang + lld              (apt: clang lld)
 #   - iOS SDK                  (theos/sdks or extracted from Xcode)
-#   - lib/libdobby.a           arm64-ios build of Dobby
+#   - lib/libdobby.a           arm64-ios build of Dobby (StaticInlineHook)
 #   - src/PatchNonJB.h/.mm
 #   - src/ano_hook.h/.mm
 #   - src/main.mm
@@ -67,8 +67,7 @@ build/obj/%.o: src/%.mm
 $(OUT): $(OBJS)
 	@if [ ! -f "$(DOBBY_LIB)" ]; then \
 	  echo "ERROR: $(DOBBY_LIB) not found"; \
-	  echo "  build dobby for arm64-apple-ios and place it at $(DOBBY_LIB)"; \
-	  echo "  https://github.com/jmpews/Dobby"; \
+	  echo "  build Dobby (with StaticInlineHook) for arm64-apple-ios and place it at $(DOBBY_LIB)"; \
 	  exit 1; \
 	fi
 	@if ! file "$(DOBBY_LIB)" 2>/dev/null | grep -q 'ar archive'; then \
@@ -76,9 +75,14 @@ $(OUT): $(OBJS)
 	  file "$(DOBBY_LIB)"; \
 	  exit 1; \
 	fi
+	@if command -v llvm-nm >/dev/null 2>&1; then \
+	  echo "  CHK $(DOBBY_LIB):"; \
+	  llvm-nm -g "$(DOBBY_LIB)" 2>/dev/null | grep -E 'static_inline|instrument_bridge' || \
+	    echo "  WARN: static_inline / instrument_bridge symbols NOT found in $(DOBBY_LIB)"; \
+	fi
 	@mkdir -p $(dir $@)
 	@echo "  LD  $@"
-	@$(CC) $(LD_FLAGS) $(OBJS) $(DOBBY_LIB) -framework Foundation -o $@
+	@$(CC) $(LD_FLAGS) $(OBJS) $(DOBBY_LIB) -framework Foundation -lc++ -o $@
 	@echo "  OK  $@"
 
 clean:
