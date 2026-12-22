@@ -1,21 +1,7 @@
 # ============================================================
 # Makefile — build AnoHook.dylib for iOS arm64 from Linux
 # ============================================================
-# Usage:
-#   make                                  # auto-detect SDK
-#   make SDK=/path/to/iPhoneOS.sdk        # explicit SDK
-#
-# Requirements:
-#   - clang + lld              (apt: clang lld)
-#   - iOS SDK                  (theos/sdks or extracted from Xcode)
-#   - lib/libdobby.a           arm64-ios build of Dobby (StaticInlineHook)
-#   - src/PatchNonJB.h/.mm
-#   - src/ano_hook.h/.mm
-#   - src/main.mm
-#   - src/dobby.h
-#   - src/ESP/mahoa.h          provides NSSENCRYPT
 
-# ---------- Configuration ----------
 SDK        ?= $(shell ls -d /tmp/sdks/iPhoneOS*.sdk 2>/dev/null | sort -V | tail -1)
 ifeq ($(strip $(SDK)),)
   SDK := /opt/theos/sdks/iPhoneOS.sdk
@@ -52,12 +38,16 @@ LD_FLAGS := -target $(TARGET) \
             -L$(SDK)/usr/lib \
             -dynamiclib \
             -install_name @rpath/AnoHook.dylib \
-            -fuse-ld=lld
+            -fuse-ld=lld \
+            -lc++
 
-# ---------- Targets ----------
-.PHONY: all clean
+.PHONY: all clean check-dobby
 
 all: $(OUT)
+
+check-dobby:
+	@llvm-nm -g "$(DOBBY_LIB)" 2>/dev/null | grep -iE 'static_inline|instrument_bridge' || \
+	 (echo "ERROR: $(DOBBY_LIB) does not contain StaticInlineHook symbols!"; exit 1)
 
 build/obj/%.o: src/%.mm
 	@mkdir -p $(dir $@)
@@ -67,7 +57,6 @@ build/obj/%.o: src/%.mm
 $(OUT): $(OBJS)
 	@if [ ! -f "$(DOBBY_LIB)" ]; then \
 	  echo "ERROR: $(DOBBY_LIB) not found"; \
-	  echo "  build Dobby (with StaticInlineHook) for arm64-apple-ios and place it at $(DOBBY_LIB)"; \
 	  exit 1; \
 	fi
 	@if ! file "$(DOBBY_LIB)" 2>/dev/null | grep -q 'ar archive'; then \
@@ -75,14 +64,9 @@ $(OUT): $(OBJS)
 	  file "$(DOBBY_LIB)"; \
 	  exit 1; \
 	fi
-	@if command -v llvm-nm >/dev/null 2>&1; then \
-	  echo "  CHK $(DOBBY_LIB):"; \
-	  llvm-nm -g "$(DOBBY_LIB)" 2>/dev/null | grep -E 'static_inline|instrument_bridge' || \
-	    echo "  WARN: static_inline / instrument_bridge symbols NOT found in $(DOBBY_LIB)"; \
-	fi
 	@mkdir -p $(dir $@)
 	@echo "  LD  $@"
-	@$(CC) $(LD_FLAGS) $(OBJS) $(DOBBY_LIB) -framework Foundation -lc++ -o $@
+	@$(CC) $(LD_FLAGS) $(OBJS) $(DOBBY_LIB) -framework Foundation -o $@
 	@echo "  OK  $@"
 
 clean:
