@@ -13,6 +13,7 @@
 #include <Foundation/Foundation.h>
 #include <cstring>
 #include <cstdlib>
+#include <cstdint>
 
 #pragma GCC diagnostic ignored "-Warc-performSelector-leaks"
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -23,7 +24,29 @@
 #pragma GCC diagnostic ignored "-Wformat"
 #pragma GCC diagnostic ignored "-Wunused-but-set-variable"
 
-   // provides NSSENCRYPT
+// إذا كان لديك ملف تشفير نصوص مثل Obfuscate.h قم بتضمينه هنا قبل #ifndef
+#ifndef NSSENCRYPT
+#define NSSENCRYPT(str) @str
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+int dobby_create_instrument_bridge(void *targetData);
+bool dobby_static_inline_hook(StaticInlineHookBlock *hookBlock,
+                              StaticInlineHookBlock *hookBlockRVA,
+                              uint64_t funcRVA,
+                              void *funcData,
+                              uint64_t targetRVA,
+                              void *targetData,
+                              uint64_t InstrumentBridgeRVA,
+                              void *patchBytes,
+                              int patchSize);
+
+#ifdef __cplusplus
+}
+#endif
 
 #define STATIC_HOOK_CODEPAGE_SIZE PAGE_SIZE
 #define STATIC_HOOK_DATAPAGE_SIZE PAGE_SIZE
@@ -34,41 +57,41 @@
 uint64_t va2rva(struct mach_header_64* header, uint64_t va)
 {
     uint64_t rva = va;
-    uint64_t header_vaddr = -1;
+    uint64_t header_vaddr = UINT64_MAX;
 
     struct load_command* lc = (struct load_command*)((UInt64)header + sizeof(*header));
-    for (int i = 0; i < header->ncmds; i++) {
+    for (uint32_t i = 0; i < header->ncmds; i++) {
         if (lc->cmd == LC_SEGMENT_64) {
             struct segment_command_64* seg = (struct segment_command_64*)lc;
             if (seg->fileoff == 0 && seg->filesize > 0) {
-                if (header_vaddr != -1) return 0;
+                if (header_vaddr != UINT64_MAX) return 0;
                 header_vaddr = seg->vmaddr;
             }
         }
         lc = (struct load_command*)((char*)lc + lc->cmdsize);
     }
-    if (header_vaddr != -1) rva -= header_vaddr;
+    if (header_vaddr != UINT64_MAX) rva -= header_vaddr;
     return rva;
 }
 
 void* rva2data(struct mach_header_64* header, uint64_t rva)
 {
-    uint64_t header_vaddr = -1;
+    uint64_t header_vaddr = UINT64_MAX;
     struct load_command* lc = (struct load_command*)((UInt64)header + sizeof(*header));
-    for (int i = 0; i < header->ncmds; i++) {
+    for (uint32_t i = 0; i < header->ncmds; i++) {
         if (lc->cmd == LC_SEGMENT_64) {
             struct segment_command_64* seg = (struct segment_command_64*)lc;
             if (seg->fileoff == 0 && seg->filesize > 0) {
-                if (header_vaddr != -1) return NULL;
+                if (header_vaddr != UINT64_MAX) return NULL;
                 header_vaddr = seg->vmaddr;
             }
         }
         lc = (struct load_command*)((char*)lc + lc->cmdsize);
     }
-    if (header_vaddr != -1) rva += header_vaddr;
+    if (header_vaddr != UINT64_MAX) rva += header_vaddr;
 
     lc = (struct load_command*)((UInt64)header + sizeof(*header));
-    for (int i = 0; i < header->ncmds; i++) {
+    for (uint32_t i = 0; i < header->ncmds; i++) {
         if (lc->cmd == LC_SEGMENT_64) {
             struct segment_command_64* seg = (struct segment_command_64*)lc;
             uint64_t seg_vmaddr_start = seg->vmaddr;
@@ -125,7 +148,7 @@ NSMutableData* add_hook_section(NSMutableData* macho)
     struct segment_command_64* linkedit_seg = NULL;
 
     struct load_command* lc = (struct load_command*)((UInt64)header + sizeof(*header));
-    for (int i = 0; i < header->ncmds; i++) {
+    for (uint32_t i = 0; i < header->ncmds; i++) {
         if (lc->cmd == LC_SEGMENT_64) {
             struct segment_command_64* seg = (struct segment_command_64*)lc;
             if (strcmp(seg->segname, SEG_LINKEDIT) == 0)
@@ -134,7 +157,7 @@ NSMutableData* add_hook_section(NSMutableData* macho)
                 vm_end = seg->vmaddr + seg->vmsize;
 
             struct section_64* sec = (struct section_64*)((uint64_t)seg + sizeof(*seg));
-            for (int j = 0; j < seg->nsects; j++)
+            for (uint32_t j = 0; j < seg->nsects; j++)
                 if (min_section_offset < sec[j].offset)
                     min_section_offset = sec[j].offset;
         }
@@ -213,7 +236,7 @@ NSMutableData* add_hook_section(NSMutableData* macho)
     linkedit_seg->vmaddr  = vm_end + text_seg.vmsize + data_seg.vmsize;
 
     struct load_command* load_cmd = (struct load_command*)((uint64_t)header + sizeof(*header));
-    for (int i = 0; i < header->ncmds;
+    for (uint32_t i = 0; i < header->ncmds;
          i++, load_cmd = (struct load_command*)((uint64_t)load_cmd + load_cmd->cmdsize)) {
         uint64_t fixoffset = text_seg.filesize + data_seg.filesize;
         switch (load_cmd->cmd) {
@@ -320,7 +343,7 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
     while (true) {
         header = (struct mach_header_64*)macho.mutableBytes;
         struct load_command* lc = (struct load_command*)((UInt64)header + sizeof(*header));
-        for (int i = 0; i < header->ncmds; i++) {
+        for (uint32_t i = 0; i < header->ncmds; i++) {
             if (lc->cmd == LC_SEGMENT_64) {
                 struct segment_command_64* seg = (struct segment_command_64*)lc;
                 if (strcmp(seg->segname, "__HOOK_TEXT") == 0) text_seg = seg;
@@ -344,6 +367,7 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
     void* funcData = rva2data(header, funcRVA);
     if (!funcData) return NSSENCRYPT("Invalid offset!");
 
+    NSMutableData* patchBytes = nil;
     void* patch_bytes = NULL;
     uint64_t patch_size = 0;
 
@@ -352,7 +376,7 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
         uint64_t code_end = (patch_end + 4 - 1) & ~(4 - 1);
         patch_size = code_end - funcRVA;
 
-        NSMutableData* patchBytes = [[NSMutableData alloc] initWithLength:patch_size];
+        patchBytes = [[NSMutableData alloc] initWithLength:patch_size];
         patch_bytes = patchBytes.mutableBytes;
         memcpy(patch_bytes, funcData, patch_size);
         if (!hex2bytes(patch, (uint8_t*)patch_bytes + vaddr % 4))
@@ -371,7 +395,7 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
     StaticInlineHookBlock* hookBlock = (StaticInlineHookBlock*)dataData;
     StaticInlineHookBlock* hookBlockRVA = NULL;
 
-    for (int i = 0; i < STATIC_HOOK_CODEPAGE_SIZE / sizeof(StaticInlineHookBlock); i++) {
+    for (size_t i = 0; i < STATIC_HOOK_CODEPAGE_SIZE / sizeof(StaticInlineHookBlock); i++) {
         if (hookBlock[i].hook_vaddr == funcRVA) {
             if (patch && patch[0] && hookBlock[i].patch_hash != calc_patch_hash(vaddr, patch))
                 return NSSENCRYPT("The bytes to patch have changed, revert to original file and try again");
@@ -392,7 +416,7 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
             if (i == 0) {
                 int codesize = dobby_create_instrument_bridge(targetData);
                 targetRVA += codesize;
-                *(uint64_t*)&targetData += codesize;
+                targetData = (void*)((uint8_t*)targetData + codesize);
             } else {
                 StaticInlineHookBlock* lastBlock = hookBlock - 1;
                 targetRVA = lastBlock->code_vaddr + lastBlock->code_size;
@@ -415,8 +439,6 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
         hookBlock->patch_hash = calc_patch_hash(vaddr, patch);
     }
 
-    // FIX: dirname() on UTF8String modified NSString's internal buffer (UB).
-    // Use NSString API instead.
     NSString* savePath = [NSString stringWithFormat:NSSENCRYPT("%@/Documents/PATCH-NONJB/%s"),
                           NSHomeDirectory(), machoPath];
     NSString* saveDir = [savePath stringByDeletingLastPathComponent];
@@ -436,7 +458,7 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
 void* find_module_by_path(const char* machoPath)
 {
     NSString* path = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:[NSString stringWithUTF8String:machoPath]];
-    for (int i = 0; i < _dyld_image_count(); i++) {
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const char* fpath = _dyld_get_image_name(i);
         void* baseaddr = (void*)_dyld_get_image_header(i);
         if ([path isEqualToString:[NSString stringWithUTF8String:fpath]])
@@ -452,7 +474,7 @@ StaticInlineHookBlock* find_hook_block(void* base, uint64_t vaddr)
     struct mach_header_64* header = (struct mach_header_64*)base;
 
     struct load_command* lc = (struct load_command*)((UInt64)header + sizeof(*header));
-    for (int i = 0; i < header->ncmds; i++) {
+    for (uint32_t i = 0; i < header->ncmds; i++) {
         if (lc->cmd == LC_SEGMENT_64) {
             struct segment_command_64* seg = (struct segment_command_64*)lc;
             if (strcmp(seg->segname, "__HOOK_TEXT") == 0) text_seg = seg;
@@ -464,7 +486,7 @@ StaticInlineHookBlock* find_hook_block(void* base, uint64_t vaddr)
 
     StaticInlineHookBlock* hookBlock =
         (StaticInlineHookBlock*)((uint64_t)header + va2rva(header, data_seg->vmaddr));
-    for (int i = 0; i < STATIC_HOOK_CODEPAGE_SIZE / sizeof(StaticInlineHookBlock); i++) {
+    for (size_t i = 0; i < STATIC_HOOK_CODEPAGE_SIZE / sizeof(StaticInlineHookBlock); i++) {
         if (hookBlock[i].hook_vaddr == (uint64_t)vaddr)
             return &hookBlock[i];
     }
