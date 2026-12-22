@@ -1,13 +1,6 @@
 // ano_hook.mm — complete AnoSDK hook via PatchNonJB framework
-// Persistent monitor:
-//   - initial pass: resolve + patch/hook everything available
-//   - dyld image-added hook + 500ms poll: retries pending targets until
-//     all resolve (e.g. _AnoSDK*3/4, InitEx etc. appear when anogs loads
-//     later in the session)
-//   - slots are tracked per target so already-installed hooks are not repeated
-//   - new slots discovered when an image loads later (anogs stubs/exports)
-//     are installed on the fly
-// Run 1: patch disk + FlushPatchHook. Run 2: HookOffset on loaded images.
+// Persistent monitor: initial pass + dyld add-image + 500ms poll.
+// Return semantics: InitOffsetForPatchHook -> nil = success.
 
 #import <Foundation/Foundation.h>
 #import "PatchNonJB.h"
@@ -25,10 +18,9 @@
 #include <mach-o/dyld.h>
 
 // ============================================================
-// Safe return buffers
+// Safe return buffer for GetReportData callbacks
 // ============================================================
 static uint8_t g_empty_report[4096] __attribute__((aligned(16))) = {0};
-static uint8_t g_empty_sig[512]     __attribute__((aligned(16))) = {0};
 
 // ============================================================
 // Callbacks
@@ -137,7 +129,6 @@ static bool image_loaded_by_name(const char* name) {
     return false;
 }
 
-// address_to_image — address in user image → (rva, image basename)
 static bool address_to_image(uint64_t a, Resolved* out) {
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const char* path = _dyld_get_image_name(i);
@@ -175,7 +166,6 @@ static bool address_to_image(uint64_t a, Resolved* out) {
     return false;
 }
 
-// per-image dlopen handles (RTLD_NOLOAD) for RTLD_LOCAL images
 struct HandleEntry { char path[256]; void* h; };
 static HandleEntry g_handles[16];
 static int g_handle_n = 0;
@@ -195,8 +185,7 @@ static void* handle_for_path(const char* path) {
 }
 
 // ============================================================
-// resolve_defined — dlsym (global), per-image handle dlsym
-// (RTLD_LOCAL), then symtab walk if allow_symtab.
+// resolve_defined
 // ============================================================
 static bool resolve_defined(const char* sym_name, Resolved* out, bool allow_symtab)
 {
@@ -204,14 +193,12 @@ static bool resolve_defined(const char* sym_name, Resolved* out, bool allow_symt
 
     const char* plain = (sym_name[0] == '_') ? sym_name + 1 : sym_name;
 
-    // 1) global dlsym
     void* addr = dlsym(RTLD_DEFAULT, plain);
     if (addr && address_to_image((uint64_t)addr, out)) {
         cache_put(sym_name, out->rva, out->image);
         return true;
     }
 
-    // 2) per-image handle dlsym (handles RTLD_LOCAL dlopen)
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const char* path = _dyld_get_image_name(i);
         if (!is_user_image(path)) continue;
@@ -226,7 +213,6 @@ static bool resolve_defined(const char* sym_name, Resolved* out, bool allow_symt
 
     if (!allow_symtab) return false;
 
-    // 3) symtab walk (N_SECT) across user images
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const char* path = _dyld_get_image_name(i);
         if (!is_user_image(path)) continue;
@@ -276,7 +262,7 @@ static bool resolve_defined(const char* sym_name, Resolved* out, bool allow_symt
 }
 
 // ============================================================
-// resolve_import_stubs — runtime scan (__stubs + __auth_stubs)
+// resolve_import_stubs (__stubs + __auth_stubs)
 // ============================================================
 static int resolve_import_stubs(const char* sym_name, Resolved* out, int max_out)
 {
@@ -519,7 +505,7 @@ struct Target {
 };
 
 static const Target kTargets[] = {
-    // ── AnoSDK exports (ST imports via BL -> stub) ────────────────
+    // AnoSDK exports (ST imports via BL -> stub)
     { "_AnoSDKGetReportData",          nullptr, nullptr,        (void*)&cb_report, false, 0 },
     { "_AnoSDKGetReportData2",         nullptr, nullptr,        (void*)&cb_report, false, 0 },
     { "_AnoSDKGetReportData3",         nullptr, nullptr,        (void*)&cb_report, false, 0 },
@@ -541,7 +527,7 @@ static const Target kTargets[] = {
     { "_AnoSDKIoctl",                  nullptr, PATCH_MINUS1,   (void*)&cb_error,  false, 0 },
     { "_AnoSDKIoctlOld",               nullptr, PATCH_MINUS1,   (void*)&cb_error,  false, 0 },
 
-    // ── Imports (ST + anogs) ──────────────────────────────────────
+    // Imports (ST + anogs)
     { "_ptrace",                       nullptr, PATCH_ZERO,     (void*)&cb_zero,              true, 0 },
     { "_vm_read",                      nullptr, nullptr,        (void*)&cb_vm_read,           true, 0 },
     { "_vm_read_overwrite",            nullptr, nullptr,        (void*)&cb_vm_read_overwrite, true, 0 },
@@ -555,7 +541,7 @@ static const Target kTargets[] = {
     { "_proc_regionfilename",          nullptr, PATCH_MINUS1,   (void*)&cb_error,             true, 0 },
     { "_dladdr",                       nullptr, PATCH_ZERO,     (void*)&cb_zero,              true, 0 },
 
-    // ── Direct RVAs in anogs ───────────────────────────────────────
+    // Direct RVAs in anogs
     { "sub_3D2B8",   "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0x3D2B8  },
     { "sub_F11E4",   "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0xF11E4  },
     { "sub_222474",  "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0x222474 },
@@ -597,12 +583,12 @@ static void slot_mark(int ti, uint64_t rva, const char* img) {
     g_installed_n[ti] = n + 1;
 }
 
-static bool          g_all_resolved = false;
+static bool             g_all_resolved = false;
 static dispatch_queue_t g_queue = NULL;
-static uint32_t      g_last_image_count = 0;
+static uint32_t         g_last_image_count = 0;
 
 // ============================================================
-// run_pass — returns true when pending == 0
+// run_pass
 // ============================================================
 static bool run_pass(bool initial)
 {
@@ -641,7 +627,6 @@ static bool run_pass(bool initial)
                 }
             }
         } else {
-            // export/defined symbols: ST stubs (if any) + dlsym/handle + symtab
             if (full_rescan) {
                 Resolved tmp[8];
                 int rt = resolve_import_stubs(t.name, tmp, 4);
@@ -663,7 +648,7 @@ static bool run_pass(bool initial)
             if (slot_installed((int)i, rva, img)) continue;
 
             if (patched_run) {
-                if (!find_module_by_path(img)) continue;   // image not loaded yet
+                if (!find_module_by_path(img)) continue;
                 void* orig = HookOffset(img, rva, t.callback);
                 if (orig) {
                     HUDLog('O', "HOOK  %-32s [%s] rva=0x%llx%s", t.name, img, rva,
