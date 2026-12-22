@@ -13,6 +13,7 @@ OUT        := build/AnoHook.dylib
 
 SRCS := src/PatchNonJB.mm \
         src/ano_hook.mm \
+        src/log_overlay.mm \
         src/main.mm
 OBJS := $(patsubst src/%.mm,build/obj/%.o,$(SRCS))
 
@@ -66,7 +67,11 @@ $(OUT): $(OBJS)
 	fi
 	@mkdir -p $(dir $@)
 	@echo "  LD  $@"
-	@$(CC) $(LD_FLAGS) $(OBJS) $(DOBBY_LIB) -framework Foundation -o $@
+	@$(CC) $(LD_FLAGS) $(OBJS) $(DOBBY_LIB) \
+	  -framework Foundation \
+	  -framework UIKit \
+	  -framework QuartzCore \
+	  -o $@
 	@echo "  OK  $@"
 
 clean:
