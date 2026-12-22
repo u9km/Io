@@ -23,7 +23,7 @@
 #pragma GCC diagnostic ignored "-Wformat"
 #pragma GCC diagnostic ignored "-Wunused-but-set-variable"
 
-#import "ESP/mahoa.h"   // provides NSSENCRYPT
+   // provides NSSENCRYPT
 
 #define STATIC_HOOK_CODEPAGE_SIZE PAGE_SIZE
 #define STATIC_HOOK_DATAPAGE_SIZE PAGE_SIZE
