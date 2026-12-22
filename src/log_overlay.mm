@@ -4,21 +4,37 @@
 #import <pthread.h>
 #import <stdarg.h>
 
-static const NSUInteger kMaxLines = 600;
-static const CGFloat    kOverlayWidth  = 520.0;    // left edge, fixed px
-static const CGFloat    kOverlayHeight = 420.0;    // top portion of screen
+static const NSUInteger kMaxLines       = 600;
+static const CGFloat    kOverlayWidth   = 520.0;
+static const CGFloat    kOverlayHeight  = 420.0;
+static const CGFloat    kButtonSize     = 44.0;
 
 // ============================================================
-// Buffers — accessed from any thread, guarded by mutex
+// Buffers
 // ============================================================
 static NSMutableAttributedString* g_buffer = nil;
 static pthread_mutex_t            g_buffer_lock = PTHREAD_MUTEX_INITIALIZER;
 static UITextView*                g_text_view = nil;
 static UIWindow*                  g_window = nil;
+static UIView*                    g_container = nil;
+static UIButton*                  g_button = nil;
 static NSInteger                  g_line_count = 0;
 
 // ============================================================
-// Colors per level
+// Passthrough window — touches outside our subviews go to the game
+// ============================================================
+@interface PassthroughWindow : UIWindow
+@end
+
+@implementation PassthroughWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView* v = [super hitTest:point withEvent:event];
+    return (v == self) ? nil : v;
+}
+@end
+
+// ============================================================
+// Colors
 // ============================================================
 static UIColor* color_for_level(int level) {
     switch (level) {
@@ -31,17 +47,18 @@ static UIColor* color_for_level(int level) {
 }
 
 // ============================================================
-// Append to buffer, prune old lines, refresh view
+// Append
 // ============================================================
 static void append_line(NSString* line, int level) {
     pthread_mutex_lock(&g_buffer_lock);
 
     if (!g_buffer) g_buffer = [[NSMutableAttributedString alloc] init];
 
+    UIFont* font = [UIFont fontWithName:@"Menlo" size:11.0]
+                   ?: [UIFont monospacedSystemFontOfSize:11.0
+                                                weight:UIFontWeightRegular];
     NSDictionary* attrs = @{
-        NSFontAttributeName: [UIFont fontWithName:@"Menlo" size:11.0]
-                              ?: [UIFont monospacedSystemFontOfSize:11.0
-                                                            weight:UIFontWeightRegular],
+        NSFontAttributeName: font,
         NSForegroundColorAttributeName: color_for_level(level),
     };
     NSAttributedString* entry = [[NSAttributedString alloc] initWithString:line
@@ -49,7 +66,6 @@ static void append_line(NSString* line, int level) {
     [g_buffer appendAttributedString:entry];
     g_line_count++;
 
-    // Prune: drop front lines past kMaxLines
     while (g_line_count > (NSInteger)kMaxLines) {
         NSRange nl = [g_buffer.string rangeOfString:@"\n"];
         if (nl.location == NSNotFound) break;
@@ -60,7 +76,6 @@ static void append_line(NSString* line, int level) {
     NSAttributedString* snapshot = [g_buffer copy];
     pthread_mutex_unlock(&g_buffer_lock);
 
-    // UI update on main
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!g_text_view) return;
         g_text_view.attributedText = snapshot;
@@ -72,7 +87,7 @@ static void append_line(NSString* line, int level) {
 }
 
 // ============================================================
-// Feed — printf-style, prefixed with [mm:ss], also NSLogs
+// HUDLog
 // ============================================================
 void HUDLog(int level, const char* fmt, ...) {
     char body[1024];
@@ -81,7 +96,6 @@ void HUDLog(int level, const char* fmt, ...) {
     vsnprintf(body, sizeof(body), fmt, ap);
     va_end(ap);
 
-    // Timestamp
     static struct timespec t0 = {0, 0};
     if (t0.tv_sec == 0) clock_gettime(CLOCK_MONOTONIC, &t0);
     struct timespec now;
@@ -96,12 +110,34 @@ void HUDLog(int level, const char* fmt, ...) {
                       elapsed, tag, body];
     append_line(line, level);
 
-    // Mirror to Console.app / device log
     NSLog(@"[AnoHook] %s", body);
 }
 
 // ============================================================
-// View + window construction
+// Toggle
+// ============================================================
+static void set_log_visible(bool visible) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_container || !g_button) return;
+        g_container.hidden = !visible;
+        g_button.alpha = 1.0;
+        [g_button setTitle:(visible ? @"×" : @"LOG")
+                  forState:UIControlStateNormal];
+    });
+}
+
+static void on_toggle_button(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_container) return;
+        bool next = g_container.hidden;     // hidden -> show; visible -> hide
+        g_container.hidden = !next;
+        [g_button setTitle:(next ? @"×" : @"LOG")
+                  forState:UIControlStateNormal];
+    });
+}
+
+// ============================================================
+// Scene helpers
 // ============================================================
 static UIWindowScene* active_window_scene(void) {
     for (UIScene* s in UIApplication.sharedApplication.connectedScenes) {
@@ -110,7 +146,6 @@ static UIWindowScene* active_window_scene(void) {
             s.activationState == UISceneActivationStateForegroundInactive)
             return (UIWindowScene*)s;
     }
-    // Fallback: any scene at all (injection may run before foreground)
     for (UIScene* s in UIApplication.sharedApplication.connectedScenes) {
         if ([s isKindOfClass:[UIWindowScene class]])
             return (UIWindowScene*)s;
@@ -118,6 +153,9 @@ static UIWindowScene* active_window_scene(void) {
     return nil;
 }
 
+// ============================================================
+// Build window + container + button
+// ============================================================
 static void build_overlay_window(void) {
     if (g_window) return;
 
@@ -126,13 +164,14 @@ static void build_overlay_window(void) {
 
     CGRect screen = scene.coordinateSpace.bounds;
 
-    UIWindow* w = [[UIWindow alloc] initWithWindowScene:scene];
+    PassthroughWindow* w = [[PassthroughWindow alloc] initWithWindowScene:scene];
     w.frame = screen;
     w.windowLevel = UIWindowLevelAlert + 100;
     w.backgroundColor = [UIColor clearColor];
-    w.hidden = NO;
+    w.rootViewController = nil;
+    w.hidden = NO;                 // do NOT makeKeyAndVisible — game keeps key
 
-    // Container — pinned to left edge, top portion of screen
+    // ── Log container ─────────────────────────────────────────────
     CGRect hudRect = CGRectMake(8.0, 60.0, kOverlayWidth, kOverlayHeight);
     UIView* container = [[UIView alloc] initWithFrame:hudRect];
     container.backgroundColor = [UIColor colorWithRed:0.02 green:0.02 blue:0.04
@@ -146,15 +185,14 @@ static void build_overlay_window(void) {
     container.autoresizingMask = UIViewAutoresizingFlexibleRightMargin |
                                  UIViewAutoresizingFlexibleBottomMargin;
 
-    // Title strip
-    UILabel* title = [[UILabel alloc] initWithFrame:CGRectMake(10, 4, kOverlayWidth - 20, 18)];
+    UILabel* title = [[UILabel alloc] initWithFrame:
+                      CGRectMake(10, 4, kOverlayWidth - 60, 18)];
     title.text = @"AnoHook — injection log";
     title.textColor = [UIColor colorWithWhite:0.85 alpha:1.0];
     title.font = [UIFont boldSystemFontOfSize:11.0];
     title.textAlignment = NSTextAlignmentLeft;
     [container addSubview:title];
 
-    // Log view
     UITextView* tv = [[UITextView alloc] initWithFrame:
                       CGRectMake(6, 24, kOverlayWidth - 12, kOverlayHeight - 30)];
     tv.backgroundColor = [UIColor clearColor];
@@ -166,20 +204,39 @@ static void build_overlay_window(void) {
     tv.textContainerInset = UIEdgeInsetsMake(4, 4, 4, 4);
     tv.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                           UIViewAutoresizingFlexibleHeight;
-    tv.userInteractionEnabled = YES;   // lets you scroll manually
+    tv.userInteractionEnabled = YES;
     [container addSubview:tv];
 
+    // ── Toggle button — sibling of container, stays visible when log hidden ──
+    CGFloat bx = 8.0 + kOverlayWidth - kButtonSize - 6.0;  // top-right of HUD
+    CGFloat by = 60.0 + 6.0;
+    UIButton* btn = [UIButton buttonWithType:UIButtonTypeCustom];
+    btn.frame = CGRectMake(bx, by, kButtonSize, kButtonSize);
+    btn.backgroundColor = [UIColor colorWithRed:0.05 green:0.1 blue:0.15 alpha:0.85];
+    btn.layer.cornerRadius = kButtonSize / 2.0;
+    btn.layer.borderWidth = 1.0;
+    btn.layer.borderColor = [UIColor colorWithRed:0.3 green:0.8 blue:1.0
+                                            alpha:0.85].CGColor;
+    btn.layer.masksToBounds = YES;
+    btn.titleLabel.font = [UIFont boldSystemFontOfSize:11.0];
+    [btn setTitle:@"×" forState:UIControlStateNormal];
+    [btn setTitleColor:[UIColor colorWithRed:0.7 green:0.95 blue:1.0 alpha:1.0]
+               forState:UIControlStateNormal];
+    btn.userInteractionEnabled = YES;
+    btn.exclusiveTouch = YES;
+    [btn addTarget:nil
+              action:@selector(__anohook_toggle)
+    forControlEvents:UIControlEventTouchUpInside];
+
     [w addSubview:container];
-    [w makeKeyAndVisible];
+    [w addSubview:btn];
 
-    // The original key window must stay reachable — send touches through
-    // the areas outside the HUD by making only the container interactive.
-    w.userInteractionEnabled = YES;
-
-    g_window = w;
+    g_window    = w;
+    g_container = container;
     g_text_view = tv;
+    g_button    = btn;
 
-    // Flush whatever's already buffered
+    // Flush buffered lines
     pthread_mutex_lock(&g_buffer_lock);
     NSAttributedString* seed = [g_buffer copy];
     pthread_mutex_unlock(&g_buffer_lock);
@@ -191,27 +248,46 @@ static void build_overlay_window(void) {
 }
 
 // ============================================================
-// Public — retries on main until a scene exists
+// Button target — selector shim so we don't need an ObjC class
+// ============================================================
+@interface AnoHookButtonTarget : NSObject
+- (void)__anohook_toggle;
+@end
+@implementation AnoHookButtonTarget
+- (void)__anohook_toggle { on_toggle_button(); }
+@end
+
+static AnoHookButtonTarget* g_btn_target = nil;
+
+static void attach_button_target(void) {
+    if (!g_button || g_btn_target) return;
+    g_btn_target = [[AnoHookButtonTarget alloc] init];
+    [g_button removeTarget:nil action:NULL forControlEvents:UIControlEventAllEvents];
+    [g_button addTarget:g_btn_target
+                 action:@selector(__anohook_toggle)
+       forControlEvents:UIControlEventTouchUpInside];
+}
+
+// ============================================================
+// Public — retries until a scene exists
 // ============================================================
 void install_log_overlay(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         build_overlay_window();
+        attach_button_target();
     });
 
-    // Retry loop — injection can run before a UIWindowScene exists
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         for (int i = 0; i < 60 && !g_window; i++) {
             usleep(250 * 1000);
             dispatch_async(dispatch_get_main_queue(), ^{
                 build_overlay_window();
+                attach_button_target();
             });
         }
     });
 }
 
-// ============================================================
-// Constructor — arm the overlay as soon as the dylib loads
-// ============================================================
 __attribute__((constructor))
 static void log_overlay_ctor(void) {
     install_log_overlay();
