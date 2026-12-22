@@ -1,23 +1,30 @@
-// language: Objective-C header, file: log_overlay.h, target: iOS arm64
+// log_overlay.h — enhanced log with stats + categories
+#ifndef LOG_OVERLAY_H
+#define LOG_OVERLAY_H
+
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// Arm the overlay. Safe to call from constructor or later — main-thread dispatched.
 void install_log_overlay(void);
-
-// Feed the overlay. Formats printf-style, does NSLog too.
-// level: 'I' info (cyan), 'O' ok (green), 'W' warn (yellow), 'E' error (red)
 void HUDLog(int level, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void HUDSetStats(uint32_t hits, uint32_t images, uint32_t patches, uint32_t alerts);
 
-#define HUD_INFO(...) HUDLog('I', __VA_ARGS__)
-#define HUD_OK(...)   HUDLog('O', __VA_ARGS__)
-#define HUD_WARN(...) HUDLog('W', __VA_ARGS__)
-#define HUD_ERR(...)  HUDLog('E', __VA_ARGS__)
+// Category codes — single char, passed as `level`
+#define HUD_INFO  'I'   // cyan
+#define HUD_OK    'O'   // green
+#define HUD_WARN  'W'   // yellow
+#define HUD_ERR   'E'   // red
+#define HUD_HIT   'H'   // magenta
+#define HUD_PATCH 'P'   // lime
+#define HUD_DYLIB 'D'   // amber
+#define HUD_ALERT 'A'   // red, bold
 
 #ifdef __cplusplus
 }
+#endif
 #endif
