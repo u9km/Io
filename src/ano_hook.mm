@@ -1,4 +1,7 @@
-// ano_hook.mm — hybrid: 14 known in hook mode (observable) + auto-discovered + imports in patch mode
+// ano_hook.mm — patch-only: 14 known + auto-discovered + AnoSDK + imports
+// All in patch mode (`ret` for internal, `movz x0,#0; ret` for exports/imports).
+// No hook mode → no NULL target_replace → no crash.
+
 #import <Foundation/Foundation.h>
 #import "PatchNonJB.h"
 #import "log_overlay.h"
@@ -13,29 +16,12 @@
 #include <string.h>
 #include <stdint.h>
 
-// Externs from runtime_monitor.mm
-extern "C" void* rm_cb_for(int id);
-extern "C" int   rm_bind_known(uint64_t rvas[14]);
-extern "C" void  rm_set_patch_count(uint32_t n);
-extern "C" void  rm_alert(const char* msg);
+extern "C" void rm_set_patch_count(uint32_t n);
+extern "C" void rm_alert(const char* msg);
 
 static const char* PATCH_RET  = "C0035FD6";
 static const char* PATCH_ZERO = "000080D2C0035FD6";
 
-// ============================================================
-// Known 14 — ChaCha20
-// ============================================================
-static uint32_t g_known_rvas[14] = {0};
-
-static void decrypt_known(void) {
-    memcpy(g_known_rvas, kEncOffsets, sizeof(g_known_rvas));
-    chacha20_xor((uint8_t*)g_known_rvas, sizeof(g_known_rvas),
-                 kOffsetsKey, kOffsetsNonce);
-}
-
-// ============================================================
-// Slot table (for patch-mode targets)
-// ============================================================
 struct Slot {
     uint64_t    rva;
     char        image[32];
@@ -58,39 +44,20 @@ static int add_slot(uint64_t rva, const char* image, const char* tag, const char
     return 1;
 }
 
-static bool is_known_rva(uint64_t rva) {
-    for (int i = 0; i < 14; i++)
-        if (g_known_rvas[i] == (uint32_t)rva) return true;
-    return false;
+// ============================================================
+// 14 known anogs offsets — ChaCha20
+// ============================================================
+static void decrypt_known(void) {
+    uint32_t known[kOffsetsCount];
+    memcpy(known, kEncOffsets, sizeof(known));
+    chacha20_xor((uint8_t*)known, sizeof(known), kOffsetsKey, kOffsetsNonce);
+    for (uint32_t i = 0; i < kOffsetsCount; i++)
+        add_slot(known[i], "anogs", "known14", PATCH_RET);
+    memset(known, 0, sizeof(known));
 }
 
 // ============================================================
-// Has __HOOK_DATA anywhere → PATCHED run
-// ============================================================
-static bool has_hook_data(void) {
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-        const char* path = _dyld_get_image_name(i);
-        if (!path) continue;
-        if (strncmp(path, "/usr/lib/", 9) == 0) continue;
-        if (strncmp(path, "/System/", 8) == 0) continue;
-        const struct mach_header_64* hdr =
-            (const struct mach_header_64*)_dyld_get_image_header(i);
-        if (!hdr || hdr->magic != MH_MAGIC_64) continue;
-        const struct load_command* cmd = (const struct load_command*)(hdr + 1);
-        for (uint32_t j = 0; j < hdr->ncmds; j++) {
-            if (cmd->cmd == LC_SEGMENT_64) {
-                const struct segment_command_64* seg =
-                    (const struct segment_command_64*)cmd;
-                if (strcmp(seg->segname, "__HOOK_DATA") == 0) return true;
-            }
-            cmd = (const struct load_command*)((const char*)cmd + cmd->cmdsize);
-        }
-    }
-    return false;
-}
-
-// ============================================================
-// Runtime stub scan (LC_DYSYMTAB)
+// Runtime stub scan
 // ============================================================
 static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
                               uint64_t* out, int max_out)
@@ -101,7 +68,6 @@ static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
         if (!path) continue;
         if (strncmp(path, "/usr/lib/", 9) == 0 || strncmp(path, "/System/", 8) == 0) continue;
         if (image_filter && !strstr(path, image_filter)) continue;
-
         const struct mach_header_64* hdr =
             (const struct mach_header_64*)_dyld_get_image_header(i);
         if (!hdr || hdr->magic != MH_MAGIC_64) continue;
@@ -164,7 +130,7 @@ static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
 }
 
 // ============================================================
-// Disk Mach-O scanner (same structure as before)
+// Disk Mach-O scanner
 // ============================================================
 struct StubSec { uint64_t vmaddr; uint32_t count; uint32_t stub_size; uint32_t ind_base; };
 struct StrSec  { uint64_t addr; uint64_t size; uint64_t offset; };
@@ -360,9 +326,6 @@ static int find_calls_to(MachO* m, uint64_t stub_va, const char* tag) {
     return found;
 }
 
-// ============================================================
-// Target lists (same as before)
-// ============================================================
 static const char* kStrKeywords[] = {
     "TuringShieldWrapper", "TuringShield", "ReportAntiCheat", "AntiCheat",
     "SecItemCopyMatching", "SecItemAdd", "Keychain", "keychain",
@@ -400,9 +363,6 @@ static const char* kImportNames[] = {
     "_getmntinfo", "_proc_regionfilename", "_dladdr",
 };
 
-// ============================================================
-// Discovery (patch mode targets — NOT known 14)
-// ============================================================
 static void discover_patch_targets(void) {
     MachO anogs;
     bool have_anogs = load_macho("anogs", &anogs);
@@ -424,7 +384,6 @@ static void discover_patch_targets(void) {
         }
     }
 
-    // Runtime stub scan for imports (ST + anogs if loaded)
     for (size_t i = 0; i < sizeof(kImportNames)/sizeof(kImportNames[0]); i++) {
         for (uint32_t j = 0; j < _dyld_image_count(); j++) {
             const char* p = _dyld_get_image_name(j);
@@ -438,7 +397,6 @@ static void discover_patch_targets(void) {
         }
     }
 
-    // AnoSDK exports in ShadowTrackerExtra
     for (size_t i = 0; i < sizeof(kAnoSDKNames)/sizeof(kAnoSDKNames[0]); i++) {
         uint64_t rvas[4];
         int n = runtime_stub_rvas("ShadowTrackerExtra", kAnoSDKNames[i], rvas, 4);
@@ -446,71 +404,38 @@ static void discover_patch_targets(void) {
             add_slot(rvas[k], "ShadowTrackerExtra", kAnoSDKNames[i], PATCH_ZERO);
     }
 
-    HUDLog(HUD_INFO, "discovery: %d str + %d stub → %d patch slots",
+    HUDLog(HUD_INFO, "discovery: %d str + %d stub → %d slots",
            str_hits, stub_hits, g_slot_n);
 }
 
-// ============================================================
-// Install
-// ============================================================
 static void install_all(void) {
     decrypt_known();
-    bool patched_run = has_hook_data();
+    discover_patch_targets();
 
-    HUDLog(patched_run ? HUD_OK : HUD_INFO,
-           "===== start: %s run =====", patched_run ? "PATCHED" : "FRESH");
+    HUDLog(HUD_INFO, "install: %d total slots", g_slot_n);
 
-    if (patched_run) {
-        // Run 2: bind callbacks for known 14
-        int bound = rm_bind_known((uint64_t*)g_known_rvas);
-        HUDLog(HUD_OK, "bound %d/14 known callbacks", bound);
-        rm_set_patch_count(14);
-    } else {
-        // Run 1: write hook blocks for known 14 (hook mode, NULL patch)
-        int ok = 0, fail = 0;
-        for (int i = 0; i < 14; i++) {
-            NSString* res = InitOffsetForPatchHook("anogs", g_known_rvas[i], NULL);
-            if (!res) {
-                ok++;
-                HUDLog(HUD_OK, "hookmode known[%02d] rva=0x%x", i, g_known_rvas[i]);
-            } else {
-                fail++;
-                HUDLog(HUD_ERR, "hookmode known[%02d] FAIL 0x%x -- %s",
-                       i, g_known_rvas[i], res.UTF8String);
-            }
+    int ok = 0, fail = 0;
+    for (int i = 0; i < g_slot_n; i++) {
+        NSString* res = InitOffsetForPatchHook(g_slots[i].image,
+                                               g_slots[i].rva,
+                                               g_slots[i].patch);
+        if (!res) {
+            ok++;
+        } else {
+            fail++;
+            HUDLog(HUD_ERR, "FAIL [%s] 0x%llx [%s] -- %s",
+                   g_slots[i].image, g_slots[i].rva,
+                   g_slots[i].tag, res.UTF8String);
         }
-
-        // Auto-discovery + imports + AnoSDK → patch mode
-        discover_patch_targets();
-
-        int pok = 0, pfail = 0;
-        for (int i = 0; i < g_slot_n; i++) {
-            // Skip known 14 (already done in hook mode)
-            if (strcmp(g_slots[i].image, "anogs") == 0 &&
-                is_known_rva(g_slots[i].rva)) continue;
-
-            NSString* res = InitOffsetForPatchHook(g_slots[i].image,
-                                                   g_slots[i].rva,
-                                                   g_slots[i].patch);
-            if (!res) {
-                pok++;
-            } else {
-                pfail++;
-                HUDLog(HUD_ERR, "PATCH [%s] 0x%llx [%s] -- %s",
-                       g_slots[i].image, g_slots[i].rva,
-                       g_slots[i].tag, res.UTF8String);
-            }
-        }
-
-        int flushed = FlushPatchHook();
-        HUDLog(HUD_OK, "flush=%d  hook=%d/%d  patch=%d/%d",
-               flushed, ok, fail, pok, pfail);
-
-        if (ok + pok > 0) {
-            HUDLog(HUD_WARN, "RESTART REQUIRED — run 2 will bind callbacks");
-        }
-        rm_set_patch_count(ok + pok);
     }
+
+    int flushed = FlushPatchHook();
+    rm_set_patch_count(ok);
+
+    HUDLog(ok > 0 ? HUD_OK : HUD_WARN,
+           "===== patched=%d failed=%d flushed=%d =====",
+           ok, fail, flushed);
+    if (ok > 0) HUDLog(HUD_WARN, "RESTART REQUIRED");
 }
 
 extern "C" void install_anosdk_hooks(void) {
