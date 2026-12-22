@@ -1,6 +1,11 @@
 // ano_hook.mm — complete AnoSDK hook via PatchNonJB framework
-// Fixes: import stub resolution via LC_DYSYMTAB, all-image symbol search,
-//        all-image has_hook_data, two-phase resolve-then-install (dladdr safe)
+// Run 1: InitOffsetForPatchHook (nil = success) + FlushPatchHook (once).
+// Run 2: HookOffset binds callbacks to already-patched hook blocks.
+// Resolution:
+//   defined exports -> dlsym (export trie), symtab walk fallback
+//   imports         -> LC_DYSYMTAB indirect symbol table (__stubs)
+//   sub_* in anogs  -> direct RVAs from static analysis
+// Filters: only user images (skips /usr/lib, /System); waits for images.
 
 #import <Foundation/Foundation.h>
 #import "PatchNonJB.h"
@@ -11,6 +16,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <dlfcn.h>
+#include <unistd.h>
+#include <dispatch/dispatch.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <mach-o/dyld.h>
@@ -55,86 +62,117 @@ extern "C" int cb_vm_read_overwrite(uint32_t target_task, uintptr_t address, siz
 }
 
 // ============================================================
-// Symbol cache
-// ============================================================
-struct SymEntry {
-    char     name[64];
-    uint64_t rva;
-};
-static SymEntry g_cache[128];
-static int      g_cache_count = 0;
-
-static uint64_t cached_rva(const char* name) {
-    for (int i = 0; i < g_cache_count; i++)
-        if (strcmp(g_cache[i].name, name) == 0)
-            return g_cache[i].rva;
-    return 0;
-}
-
-static void cache_rva(const char* name, uint64_t rva) {
-    if (g_cache_count >= 128) return;
-    strncpy(g_cache[g_cache_count].name, name, 63);
-    g_cache[g_cache_count].name[63] = 0;
-    g_cache[g_cache_count].rva = rva;
-    g_cache_count++;
-}
-
-// ============================================================
-// Resolved (rva, image basename) pair
+// Resolved slot + cache
 // ============================================================
 struct Resolved {
     uint64_t rva;
     char     image[64];
 };
 
-static const char* basename_of(const char* path) {
-    if (!path) return "";
-    const char* s = strrchr(path, '/');
-    return s ? s + 1 : path;
+struct CacheEntry {
+    char     name[64];
+    Resolved res;
+};
+
+static CacheEntry g_cache[160];
+static int        g_cache_n = 0;
+
+static bool cache_get(const char* name, Resolved* out) {
+    for (int i = 0; i < g_cache_n; i++) {
+        if (strcmp(g_cache[i].name, name) == 0) {
+            *out = g_cache[i].res;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void cache_put(const char* name, uint64_t rva, const char* image) {
+    if (g_cache_n >= 160) return;
+    strncpy(g_cache[g_cache_n].name, name, 63);
+    g_cache[g_cache_n].name[63] = 0;
+    g_cache[g_cache_n].res.rva = rva;
+    strncpy(g_cache[g_cache_n].res.image, image, 63);
+    g_cache[g_cache_n].res.image[63] = 0;
+    g_cache_n++;
 }
 
 // ============================================================
-// Resolve DEFINED symbol — dlsym first (any image), then
-// symtab walk across ALL images (no image filter).
+// Image helpers
+// ============================================================
+static bool is_user_image(const char* path) {
+    if (!path) return false;
+    if (strncmp(path, "/usr/lib/", 9) == 0) return false;
+    if (strncmp(path, "/System/", 8) == 0) return false;
+    return true;
+}
+
+static bool image_loaded_by_name(const char* name) {
+    size_t nlen = strlen(name);
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char* p = _dyld_get_image_name(i);
+        if (!p) continue;
+        const char* b = strrchr(p, '/');
+        b = b ? b + 1 : p;
+        if (strcmp(b, name) == 0) return true;
+        if (strncmp(b, name, nlen) == 0 &&
+            strcmp(b + nlen, ".dylib") == 0) return true;
+    }
+    return false;
+}
+
+// ============================================================
+// resolve_defined — dlsym first (export trie, no underscore),
+// symtab walk fallback across all user images.
 // ============================================================
 static bool resolve_defined(const char* sym_name, Resolved* out) {
-    // 1) dlsym — Darwin strips the leading '_' itself
-    const char* no_us = (sym_name[0] == '_') ? sym_name + 1 : sym_name;
-    void* addr = dlsym(RTLD_DEFAULT, no_us);
+    if (cache_get(sym_name, out)) return true;
+
+    // 1) dlsym — Darwin wants no leading underscore
+    const char* plain = (sym_name[0] == '_') ? sym_name + 1 : sym_name;
+    void* addr = dlsym(RTLD_DEFAULT, plain);
     if (addr) {
-        // find which image contains this address, compute RVA
+        uint64_t a = (uint64_t)addr;
         for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+            const char* path = _dyld_get_image_name(i);
+            if (!is_user_image(path)) continue;
             const struct mach_header_64* hdr =
                 (const struct mach_header_64*)_dyld_get_image_header(i);
             if (!hdr || hdr->magic != MH_MAGIC_64) continue;
+
             intptr_t slide = _dyld_get_image_vmaddr_slide(i);
             uint64_t text_vmaddr = 0, text_vmsize = 0;
             const struct load_command* cmd = (const struct load_command*)(hdr + 1);
             for (uint32_t j = 0; j < hdr->ncmds; j++) {
                 if (cmd->cmd == LC_SEGMENT_64) {
-                    struct segment_command_64* seg = (struct segment_command_64*)cmd;
+                    const struct segment_command_64* seg =
+                        (const struct segment_command_64*)cmd;
                     if (seg->fileoff == 0 && seg->filesize > 0) {
                         text_vmaddr = seg->vmaddr;
                         text_vmsize = seg->vmsize;
+                        break;
                     }
                 }
                 cmd = (const struct load_command*)((const char*)cmd + cmd->cmdsize);
             }
             if (!text_vmaddr) continue;
+
             uint64_t start = text_vmaddr + slide;
-            uint64_t a = (uint64_t)addr;
             if (a >= start && a < start + text_vmsize) {
                 out->rva = a - start;
-                strncpy(out->image, basename_of(_dyld_get_image_name(i)), 63);
+                const char* base = strrchr(path, '/');
+                strncpy(out->image, base ? base + 1 : path, 63);
                 out->image[63] = 0;
-                cache_rva(sym_name, out->rva);
+                cache_put(sym_name, out->rva, out->image);
                 return true;
             }
         }
     }
 
-    // 2) symtab walk — all images
+    // 2) symtab walk (N_SECT only)
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char* path = _dyld_get_image_name(i);
+        if (!is_user_image(path)) continue;
         const struct mach_header_64* hdr =
             (const struct mach_header_64*)_dyld_get_image_header(i);
         if (!hdr || hdr->magic != MH_MAGIC_64) continue;
@@ -168,11 +206,11 @@ static bool resolve_defined(const char* sym_name, Resolved* out) {
             if (syms[k].n_un.n_strx == 0) continue;
             if ((syms[k].n_type & N_TYPE) != N_SECT) continue;
             if (strcmp(strs + syms[k].n_un.n_strx, sym_name) == 0) {
-                uint64_t rva = syms[k].n_value - text_vmaddr;
-                out->rva = rva;
-                strncpy(out->image, basename_of(_dyld_get_image_name(i)), 63);
+                out->rva = syms[k].n_value - text_vmaddr;
+                const char* base = strrchr(path, '/');
+                strncpy(out->image, base ? base + 1 : path, 63);
                 out->image[63] = 0;
-                cache_rva(sym_name, rva);
+                cache_put(sym_name, out->rva, out->image);
                 return true;
             }
         }
@@ -181,15 +219,16 @@ static bool resolve_defined(const char* sym_name, Resolved* out) {
 }
 
 // ============================================================
-// Resolve ALL import stubs for sym_name across every image,
-// using LC_DYSYMTAB indirect symbol table (no dlsym, no lazy-
-// binding issues). Returns how many (rva, image) entries filled.
+// resolve_import_stubs — LC_DYSYMTAB indirect symbol table
+// across all user images. No dlsym, no lazy-bind issues.
+// Returns number of slots filled (may be >1 across images).
 // ============================================================
 static int resolve_import_stubs(const char* sym_name, Resolved* out, int max_out) {
     int found = 0;
 
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-        if (found >= max_out) break;
+    for (uint32_t i = 0; i < _dyld_image_count() && found < max_out; i++) {
+        const char* path = _dyld_get_image_name(i);
+        if (!is_user_image(path)) continue;
 
         const struct mach_header_64* hdr =
             (const struct mach_header_64*)_dyld_get_image_header(i);
@@ -200,19 +239,15 @@ static int resolve_import_stubs(const char* sym_name, Resolved* out, int max_out
         struct symtab_command* symtab = nullptr;
         struct dysymtab_command* dysymtab = nullptr;
         struct segment_command_64* linkedit = nullptr;
-        uint64_t stubs_vmaddr = 0;
-        uint64_t stubs_size = 0;
-        uint32_t stub_size = 12;
-        uint32_t stubs_indirect_base = 0;
+        uint64_t stubs_vmaddr = 0, stubs_size = 0;
+        uint32_t stub_size = 12, stubs_indirect_base = 0;
 
         const struct load_command* cmd = (const struct load_command*)(hdr + 1);
         for (uint32_t j = 0; j < hdr->ncmds; j++) {
             if (cmd->cmd == LC_SEGMENT_64) {
                 struct segment_command_64* seg = (struct segment_command_64*)cmd;
-                if (seg->fileoff == 0 && seg->filesize > 0)
-                    text_vmaddr = seg->vmaddr;
-                if (strcmp(seg->segname, "__LINKEDIT") == 0)
-                    linkedit = seg;
+                if (seg->fileoff == 0 && seg->filesize > 0) text_vmaddr = seg->vmaddr;
+                if (strcmp(seg->segname, "__LINKEDIT") == 0) linkedit = seg;
                 if (strcmp(seg->segname, "__TEXT") == 0) {
                     struct section_64* sec = (struct section_64*)(seg + 1);
                     for (uint32_t k = 0; k < seg->nsects; k++) {
@@ -243,20 +278,19 @@ static int resolve_import_stubs(const char* sym_name, Resolved* out, int max_out
             (linkedit_base + (dysymtab->indirectsymoff - linkedit->fileoff));
 
         uint32_t stub_count = (uint32_t)(stubs_size / stub_size);
-
         for (uint32_t idx = 0; idx < stub_count && found < max_out; idx++) {
             uint32_t ind_idx = stubs_indirect_base + idx;
             if (ind_idx >= dysymtab->nindirectsyms) break;
             uint32_t sym_idx = indirect[ind_idx];
-            if (sym_idx & 0xC0000000) continue;          // LOCAL / ABS sentinel
+            if (sym_idx & 0xC0000000) continue;
             if (sym_idx >= symtab->nsyms) continue;
 
             const char* sname = strs + syms[sym_idx].n_un.n_strx;
             if (strcmp(sname, sym_name) != 0) continue;
 
-            uint64_t rva = (stubs_vmaddr + idx * stub_size) - text_vmaddr;
-            out[found].rva = rva;
-            strncpy(out[found].image, basename_of(_dyld_get_image_name(i)), 63);
+            out[found].rva = (stubs_vmaddr + idx * stub_size) - text_vmaddr;
+            const char* base = strrchr(path, '/');
+            strncpy(out[found].image, base ? base + 1 : path, 63);
             out[found].image[63] = 0;
             found++;
         }
@@ -265,14 +299,16 @@ static int resolve_import_stubs(const char* sym_name, Resolved* out, int max_out
 }
 
 // ============================================================
-// has_hook_data — scan ALL images for __HOOK_DATA section.
-// Run 1 patches anogs (not ShadowTrackerExtra) -> must detect that.
+// has_hook_data — any user image carrying __HOOK_DATA
 // ============================================================
 static bool has_hook_data(void) {
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char* path = _dyld_get_image_name(i);
+        if (!is_user_image(path)) continue;
         const struct mach_header_64* hdr =
             (const struct mach_header_64*)_dyld_get_image_header(i);
         if (!hdr || hdr->magic != MH_MAGIC_64) continue;
+
         const struct load_command* cmd = (const struct load_command*)(hdr + 1);
         for (uint32_t j = 0; j < hdr->ncmds; j++) {
             if (cmd->cmd == LC_SEGMENT_64) {
@@ -296,15 +332,15 @@ static const char* PATCH_MINUS1 = "00008092C0035FD6";  // movn x0,#0 ; ret
 // ============================================================
 struct Target {
     const char* name;
-    const char* image;       // direct_rva only; else resolved dynamically
-    const char* patch;
+    const char* image;       // direct_rva only
+    const char* patch;       // nullptr → hook-only
     void*       callback;
     bool        is_import;
     uint64_t    direct_rva;
 };
 
 static const Target kTargets[] = {
-    // ── AnoSDK exports — searched across all images ───────────────
+    // ── AnoSDK exports ─────────────────────────────────────────────
     { "_AnoSDKGetReportData",          nullptr, nullptr,        (void*)&cb_report, false, 0 },
     { "_AnoSDKGetReportData2",         nullptr, nullptr,        (void*)&cb_report, false, 0 },
     { "_AnoSDKGetReportData3",         nullptr, nullptr,        (void*)&cb_report, false, 0 },
@@ -326,7 +362,7 @@ static const Target kTargets[] = {
     { "_AnoSDKIoctl",                  nullptr, PATCH_MINUS1,   (void*)&cb_error,  false, 0 },
     { "_AnoSDKIoctlOld",               nullptr, PATCH_MINUS1,   (void*)&cb_error,  false, 0 },
 
-    // ── Imports — resolved via LC_DYSYMTAB across all images ──────
+    // ── Imports ────────────────────────────────────────────────────
     { "_ptrace",                       nullptr, PATCH_ZERO,     (void*)&cb_zero,              true, 0 },
     { "_vm_read",                      nullptr, PATCH_ZERO,     (void*)&cb_vm_read,           true, 0 },
     { "_vm_read_overwrite",            nullptr, PATCH_ZERO,     (void*)&cb_vm_read_overwrite, true, 0 },
@@ -340,59 +376,63 @@ static const Target kTargets[] = {
     { "_proc_regionfilename",          nullptr, PATCH_MINUS1,   (void*)&cb_error,             true, 0 },
     { "_dladdr",                       nullptr, PATCH_ZERO,     (void*)&cb_zero,              true, 0 },
 
-    // ── Direct-RVA sub_ patches inside anogs ───────────────────────
-    { "sub_3D2B8",   "anogs", PATCH_ZERO,   (void*)&cb_zero, false, 0x3D2B8  },
-    { "sub_F11E4",   "anogs", PATCH_ZERO,   (void*)&cb_zero, false, 0xF11E4  },
-    { "sub_222474",  "anogs", PATCH_ZERO,   (void*)&cb_zero, false, 0x222474 },
-    { "sub_22ADE4",  "anogs", PATCH_ZERO,   (void*)&cb_zero, false, 0x22ADE4 },
-    { "sub_23387C",  "anogs", PATCH_ZERO,   (void*)&cb_zero, false, 0x23387C },
-    { "sub_23F818",  "anogs", PATCH_ZERO,   (void*)&cb_zero, false, 0x23F818 },
-    { "sub_2479AC",  "anogs", PATCH_ZERO,   (void*)&cb_zero, false, 0x2479AC },
-    { "sub_AC224",   "anogs", PATCH_ZERO,   (void*)&cb_zero, false, 0xAC224  },
-    { "sub_1576F4",  "anogs", PATCH_ZERO,   (void*)&cb_zero, false, 0x1576F4 },
-    { "sub_215D88",  "anogs", PATCH_ZERO,   (void*)&cb_zero, false, 0x215D88 },
-    { "sub_2169B0",  "anogs", PATCH_ZERO,   (void*)&cb_zero, false, 0x2169B0 },
-    { "sub_E1E44",   "anogs", PATCH_ZERO,   (void*)&cb_zero, false, 0xE1E44  },
-    { "sub_ED22C",   "anogs", PATCH_ZERO,   (void*)&cb_zero, false, 0xED22C  },
-    { "sub_7E360",   "anogs", PATCH_ZERO,   (void*)&cb_zero, false, 0x7E360  },
+    // ── Direct RVAs in anogs ───────────────────────────────────────
+    { "sub_3D2B8",   "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0x3D2B8  },
+    { "sub_F11E4",   "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0xF11E4  },
+    { "sub_222474",  "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0x222474 },
+    { "sub_22ADE4",  "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0x22ADE4 },
+    { "sub_23387C",  "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0x23387C },
+    { "sub_23F818",  "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0x23F818 },
+    { "sub_2479AC",  "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0x2479AC },
+    { "sub_AC224",   "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0xAC224  },
+    { "sub_1576F4",  "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0x1576F4 },
+    { "sub_215D88",  "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0x215D88 },
+    { "sub_2169B0",  "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0x2169B0 },
+    { "sub_E1E44",   "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0xE1E44  },
+    { "sub_ED22C",   "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0xED22C  },
+    { "sub_7E360",   "anogs", PATCH_ZERO, (void*)&cb_zero, false, 0x7E360  },
 };
 
 static constexpr size_t kTargetCount = sizeof(kTargets) / sizeof(kTargets[0]);
 
 // ============================================================
-// Install — two-phase (resolve all, then hook all) so that
-// hooking _dladdr doesn't break subsequent resolutions.
+// install_now — two phases: resolve all, then install.
 // ============================================================
-void install_anosdk_hooks(void) {
+static void install_now(void) {
     bool patched = has_hook_data();
     HUDLog(patched ? 'O' : 'I',
-           "===== injection start -- %s run (__HOOK_DATA=%s) =====",
+           "===== start -- %s run (__HOOK_DATA=%s) =====",
            patched ? "PATCHED" : "FRESH",
            patched ? "yes" : "no");
 
-    // ── Phase 1: resolve everything ──────────────────────────────
+    // ── Phase 1: resolve ──────────────────────────────────────────
     static Resolved resolved[kTargetCount * 8];
     static int      resolved_count[kTargetCount];
     memset(resolved_count, 0, sizeof(resolved_count));
 
+    int resolved_total = 0;
     for (size_t i = 0; i < kTargetCount; i++) {
         const Target& t = kTargets[i];
-
         if (t.direct_rva) {
             resolved[i * 8].rva = t.direct_rva;
-            strncpy(resolved[i * 8].image, t.image ? t.image : "", 63);
+            strncpy(resolved[i * 8].image, t.image, 63);
             resolved[i * 8].image[63] = 0;
             resolved_count[i] = 1;
         } else if (t.is_import) {
-            int n = resolve_import_stubs(t.name, &resolved[i * 8], 8);
-            resolved_count[i] = n;
+            resolved_count[i] = resolve_import_stubs(t.name, &resolved[i * 8], 8);
         } else {
-            if (resolve_defined(t.name, &resolved[i * 8]))
+            Resolved r;
+            if (resolve_defined(t.name, &r)) {
+                resolved[i * 8] = r;
                 resolved_count[i] = 1;
+            }
         }
+        resolved_total += resolved_count[i];
     }
+    HUDLog('I', "resolve: %d slot(s) across %zu target(s)",
+           resolved_total, kTargetCount);
 
-    // ── Phase 2: install ─────────────────────────────────────────
+    // ── Phase 2: install ──────────────────────────────────────────
     int hooked = 0, patched_cnt = 0, missed = 0;
 
     for (size_t i = 0; i < kTargetCount; i++) {
@@ -415,31 +455,58 @@ void install_anosdk_hooks(void) {
                 if (orig) {
                     HUDLog('O', "HOOK  %-32s [%s] rva=0x%llx", t.name, img, rva);
                     hooked++;
-                    continue;
+                } else {
+                    HUDLog('E', "FAIL  %-32s [%s] rva=0x%llx -- HookOffset nil",
+                           t.name, img, rva);
+                    missed++;
                 }
-                HUDLog('E', "FAIL  %-32s [%s] rva=0x%llx -- HookOffset nil",
-                       t.name, img, rva);
-                missed++;
-                continue;
-            }
-
-            NSString* res = InitOffsetForPatchHook(img, rva, t.patch);
-            if (res) {
-                HUDLog('O', "PATCH %-32s [%s] rva=0x%llx", t.name, img, rva);
             } else {
-                HUDLog('W', "PATCH %-32s [%s] rva=0x%llx -- returned nil",
-                       t.name, img, rva);
+                NSString* res = InitOffsetForPatchHook(img, rva, t.patch);
+                if (!res) {
+                    HUDLog('O', "PATCH %-32s [%s] rva=0x%llx", t.name, img, rva);
+                    patched_cnt++;
+                } else {
+                    HUDLog('E', "FAIL  %-32s [%s] rva=0x%llx -- %s",
+                           t.name, img, rva, res.UTF8String);
+                    missed++;
+                }
             }
-            patched_cnt++;
         }
+    }
+
+    if (!patched) {
+        int flushed = FlushPatchHook();
+        HUDLog('I', "flush: %d file(s) -> Documents/PATCH-NONJB/", flushed);
     }
 
     HUDLog('I', "===== summary: hooked=%d patched=%d missed=%d =====",
            hooked, patched_cnt, missed);
 
-    if (patched_cnt > 0 && hooked == 0) {
+    if (!patched && patched_cnt > 0) {
         HUDLog('W', "patches installed -- RESTART REQUIRED for hooks to activate");
     }
+}
+
+// ============================================================
+// Public entry — waits for the app images, then installs.
+// ============================================================
+void install_anosdk_hooks(void) {
+    static bool g_started = false;
+    if (g_started) return;
+    g_started = true;
+
+    if (image_loaded_by_name("ShadowTrackerExtra") || image_loaded_by_name("anogs")) {
+        install_now();
+        return;
+    }
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (int i = 0; i < 200; i++) {          // up to 10 s
+            if (image_loaded_by_name("ShadowTrackerExtra")) break;
+            usleep(50 * 1000);
+        }
+        install_now();
+    });
 }
 
 bool anosdk_hooks_active(void) {
