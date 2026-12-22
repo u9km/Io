@@ -1,4 +1,4 @@
-// runtime_monitor.mm — dyld observer + periodic status + per-target callbacks
+// runtime_monitor.mm — dyld observer + callbacks + stats
 #import <Foundation/Foundation.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -10,14 +10,22 @@
 #include "PatchNonJB.h"
 #include "log_overlay.h"
 
+// Forward decls — must appear BEFORE CB macro
+extern "C" void rm_hit(int id);
+extern "C" void HUDSetStats(uint32_t hits, uint32_t images,
+                            uint32_t patches, uint32_t alerts);
+
 // ============================================================
 // Known 14 target callbacks — each returns a0 (ret-equivalent)
 // ============================================================
 #define CB(N) \
     static void* cb_known_##N(void* a0, void* a1, void* a2, void* a3, \
                               void* a4, void* a5, void* a6, void* a7) { \
+        (void)a1; (void)a2; (void)a3; (void)a4; \
+        (void)a5; (void)a6; (void)a7; \
         rm_hit(N); return a0; \
     }
+
 CB(0) CB(1) CB(2) CB(3) CB(4) CB(5) CB(6) CB(7)
 CB(8) CB(9) CB(10) CB(11) CB(12) CB(13)
 
@@ -42,6 +50,7 @@ struct HitRec {
     uint64_t last_log_ms;
     uint64_t first_ms;
 };
+
 static HitRec g_hits[14];
 static uint64_t g_known_rvas[14] = {0};
 static uint32_t g_total_hits = 0;
@@ -77,35 +86,40 @@ extern "C" void rm_hit(int id) {
     }
 
     uint32_t delta = r->count - r->last_logged_count;
+    uint32_t total = r->count;
     if (log_now) {
         r->last_log_ms = now;
-        r->last_logged_count = r->count;
+        r->last_logged_count = total;
     }
     pthread_mutex_unlock(&g_hits_lock);
 
     if (log_now) {
         HUDLog(HUD_HIT, "known[%02d] 0x%llx  +%u  total=%u",
-               id, (unsigned long long)g_known_rvas[id], delta, r->count);
+               id,
+               (unsigned long long)g_known_rvas[id],
+               delta, total);
     }
+
     HUDSetStats(g_total_hits, _dyld_image_count(),
                 g_total_patches, g_total_alerts);
 }
 
 // ============================================================
 // Bind known callbacks on run 2
+//   rvas: uint32_t[14] — matches g_known_rvas type in ano_hook.mm
 // ============================================================
-extern "C" int rm_bind_known(uint64_t rvas[14]) {
+extern "C" int rm_bind_known(uint32_t rvas[14]) {
     int bound = 0;
     for (int i = 0; i < 14; i++) {
-        g_known_rvas[i] = rvas[i];
-        void* orig = HookOffset("anogs", rvas[i], g_known_cbs[i]);
+        g_known_rvas[i] = rvas[i];   // uint64_t ← uint32_t (safe)
+        void* orig = HookOffset("anogs", (uint64_t)rvas[i], g_known_cbs[i]);
         if (orig) {
             bound++;
-            HUDLog(HUD_OK, "bound known[%02d] rva=0x%llx orig=%p",
-                   i, (unsigned long long)rvas[i], orig);
+            HUDLog(HUD_OK, "bound known[%02d] rva=0x%x orig=%p",
+                   i, rvas[i], orig);
         } else {
-            HUDLog(HUD_WARN, "bind known[%02d] FAILED rva=0x%llx",
-                   i, (unsigned long long)rvas[i]);
+            HUDLog(HUD_WARN, "bind known[%02d] FAILED rva=0x%x",
+                   i, rvas[i]);
         }
     }
     g_total_patches = 14;
@@ -129,7 +143,6 @@ static void on_image_added(const struct mach_header* mh, intptr_t slide) {
     }
     if (!name) return;
 
-    // Filter: user images only
     if (strncmp(name, "/usr/lib/", 9) == 0) return;
     if (strncmp(name, "/System/", 8) == 0) return;
 
@@ -148,7 +161,7 @@ static void on_image_added(const struct mach_header* mh, intptr_t slide) {
 }
 
 // ============================================================
-// Periodic tick — updates status bar with current image count
+// Periodic tick
 // ============================================================
 static void tick_loop(void) {
     static int counter = 0;
@@ -157,7 +170,6 @@ static void tick_loop(void) {
     HUDSetStats(g_total_hits, _dyld_image_count(),
                 g_total_patches, g_total_alerts);
 
-    // Every 10s: log heartbeat with current state
     if (counter % 10 == 0) {
         uint32_t up_s = (uint32_t)((now_ms() - g_start_ms) / 1000ULL);
         HUDLog(HUD_INFO, "heartbeat up=%us hits=%u images=%u",
@@ -185,7 +197,7 @@ static void rm_ctor(void) {
 }
 
 // ============================================================
-// Alert helper (optional)
+// Alert helper
 // ============================================================
 extern "C" void rm_alert(const char* msg) {
     g_total_alerts++;
