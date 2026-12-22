@@ -16,7 +16,9 @@ OUT        := build/AnoHook.dylib
 
 SRCS := src/PatchNonJB.mm \
         src/ano_hook.mm \
+        src/runtime_monitor.mm \
         src/log_overlay.mm \
+        src/self_hide.mm \
         src/main.mm
 OBJS := $(patsubst src/%.mm,build/obj/%.o,$(SRCS))
 
