@@ -1,5 +1,5 @@
 // PatchNonJB.h — static inline hook framework for non-jailbroken iOS
-// Compile: PatchNonJB.mm + dobby (arm64) + ano_hook.mm + log_overlay.mm together
+// Compile: PatchNonJB.mm + dobby (arm64) + ano_hook.mm + log_overlay.mm + anticheat_hooks.mm
 
 #ifndef PATCH_NON_JB_H
 #define PATCH_NON_JB_H
@@ -13,60 +13,34 @@
 extern "C" {
 #endif
 
-// ============================================================
-// Static inline hook block — lives in the injected __HOOK_DATA segment.
-// One instance per hooked function. Written on disk in run 1 by
-// InitOffsetForPatchHook, read back at runtime in run 2 by HookOffset.
-// ============================================================
 typedef struct {
-    uint64_t hook_vaddr;         // original function RVA
-    uint64_t hook_size;          // bytes consumed by the trampoline
-    uint64_t code_vaddr;         // RVA of the injected code chunk
-    uint64_t code_size;          // bytes used by the injected code
+    uint64_t hook_vaddr;
+    uint64_t hook_size;
+    uint64_t code_vaddr;
+    uint64_t code_size;
 
-    uint64_t patched_vaddr;      // RVA of the patched branch target
-    uint64_t original_vaddr;     // RVA of the trampoline that calls the original
-    uint64_t instrument_vaddr;   // RVA of the instrument bridge (callback mode)
+    uint64_t patched_vaddr;
+    uint64_t original_vaddr;
+    uint64_t instrument_vaddr;
 
-    uint64_t patch_size;         // inline byte patch size (0 = hook-only)
-    uint64_t patch_hash;         // hash of original bytes for verification
+    uint64_t patch_size;
+    uint64_t patch_hash;
 
-    void *target_replace;        // runtime callback pointer
-    void *instrument_handler;    // reserved
+    void *target_replace;
+    void *instrument_handler;
 } StaticInlineHookBlock;
 
-// ============================================================
-// Public API
-// ============================================================
-
-// Patch a function on disk. Caches the modified Mach-O in memory;
-// call FlushPatchHook() once at the end of the install loop to write.
-//
-// Returns nil on success, or a human-readable error message on failure.
-//
-//   machoPath  — basename (e.g. "ShadowTrackerExtra", "anogs"),
-//                framework-relative ("Frameworks/anogs.dylib"),
-//                or an absolute path
-//   vaddr      — RVA of the function (must be 4-byte aligned)
-//   patch      — hex string, e.g. "000080D2C0035FD6" (movz x0,#0; ret).
-//                NULL or "" = hook-only (callback mode, no inline bytes)
+// Returns nil on success, error message on failure.
 NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const char* patch);
 
-// Write every cached, patched Mach-O to Documents/PATCH-NONJB/<rel path>.
-// Call once after all Init calls. Returns the number of files written.
+// Write all cached patched machos to Documents/PATCH-NONJB/<rel>.
+// Call once after all Init calls. Returns files written.
 int FlushPatchHook(void);
 
-// Runtime toggle for an already-installed inline patch (run 2+).
-// patch_hash must match. Returns YES on success.
 BOOL PatchOffset(const char* machoPath, uint64_t vaddr, const char* patch, bool isOn);
-
-// Bind a callback to an already-patched hook block (run 2+).
-// Returns the original trampoline pointer, or NULL if not found.
 void* HookOffset(const char* machoPath, uint64_t vaddr, void* replace);
 
-// ============================================================
-// Internals — not for external use.
-// ============================================================
+// Internals
 uint64_t va2rva(struct mach_header_64* header, uint64_t va);
 void*    rva2data(struct mach_header_64* header, uint64_t rva);
 NSMutableData* load_macho_data(NSString* path);
