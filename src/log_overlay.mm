@@ -1,58 +1,111 @@
-// log_overlay.mm — detailed HUD logger (stable & throttled)
+// log_overlay.mm — AnoHook Pro Telemetry HUD (Zero CoreGraphics external symbols)
 #import "log_overlay.h"
 #import <UIKit/UIKit.h>
 #import <os/log.h>
 #import <pthread.h>
 #import <stdarg.h>
-#import <stdatomic.h>
-#import <sys/time.h>
-#import <string.h>
+#import <stdio.h>
 #import <stdlib.h>
+#import <string.h>
+#import <unistd.h>
+#import <sys/time.h>
+#import <sys/stat.h>
+#import <dlfcn.h>
+#import <execinfo.h>
+#import <mach/mach.h>
+#include <atomic>
 
-static const NSUInteger kMaxLines      = 800;
-static const CGFloat    kOverlayWidth  = 540.0;
-static const CGFloat    kOverlayHeight = 440.0;
-static const CGFloat    kHeaderHeight  = 34.0;
-static const CGFloat    kButtonSize    = 36.0;
+static const NSUInteger kMaxEntries       = 1200;
+static const size_t     kMaxHexBytes      = 1024;
+static const size_t     kMaxLogFileBytes  = 2 * 1024 * 1024; // 2 MB لكل ملف
+static const CGFloat    kDefaultWidth     = 520.0;
+static const CGFloat    kDefaultHeight    = 430.0;
+static const CGFloat    kMinWidth         = 270.0;
+static const CGFloat    kMinHeight        = 190.0;
+static const CGFloat    kHeaderH          = 28.0;
+static const CGFloat    kToolbarH         = 26.0;
+static const CGFloat    kSearchH          = 26.0;
+static const CGFloat    kStatusH          = 20.0;
+static const CGFloat    kToggleSize       = 36.0;
+static const CGFloat    kResizeSize       = 24.0;
 
 typedef NS_ENUM(NSInteger, HUDFilterMode) {
     HUDFilterAll = 0,
     HUDFilterWarnErr,
     HUDFilterErrOnly,
     HUDFilterHookOnly,
+    HUDFilterDbgOnly,
     HUDFilterCount
 };
 
+static inline CGFloat hud_clamp(CGFloat v, CGFloat lo, CGFloat hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
 @interface AnoLogEntry : NSObject
+@property (nonatomic, assign) uint64_t seq;
 @property (nonatomic, assign) int level;
+@property (nonatomic, assign) uint32_t repeatCount;
+@property (nonatomic, assign) double monoSec;
+@property (nonatomic, copy)   NSString* dedupKey;
+@property (nonatomic, copy)   NSString* metaPrefix;
+@property (nonatomic, copy)   NSString* tagPrefix;
+@property (nonatomic, copy)   NSString* locPrefix;
+@property (nonatomic, copy)   NSString* bodyText;
 @property (nonatomic, copy)   NSString* plainText;
 @property (nonatomic, copy)   NSAttributedString* attrText;
 @end
 @implementation AnoLogEntry @end
 
+// --- الحالة المشتركة ---
 static NSMutableArray<AnoLogEntry*>* g_entries = nil;
-static pthread_mutex_t               g_buffer_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t               g_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t                      g_seq = 0;
-static uint64_t                      g_count_ok = 0;
-static uint64_t                      g_count_wrn = 0;
-static uint64_t                      g_count_err = 0;
-static uint64_t                      g_count_hok = 0;
+static uint64_t                      g_cnt_ok = 0;
+static uint64_t                      g_cnt_wrn = 0;
+static uint64_t                      g_cnt_err = 0;
+static uint64_t                      g_cnt_hok = 0;
+static uint64_t                      g_cnt_dbg = 0;
 static struct timespec               g_t0 = {0, 0};
 static struct timespec               g_last_ts = {0, 0};
-static BOOL                          g_dirty = NO;
+
 static BOOL                          g_flush_scheduled = NO;
 static HUDFilterMode                 g_filter = HUDFilterAll;
+static NSString*                     g_search_query = @"";
 static BOOL                          g_auto_scroll = YES;
-static _Atomic bool                  g_window_ready = false;
+static BOOL                          g_selectable = NO;
+static NSInteger                     g_alpha_idx = 0;
+static const CGFloat                 kAlphaLevels[3] = {0.86, 0.55, 0.96};
 
-static UITextView*                   g_text_view = nil;
-static UILabel*                      g_title_label = nil;
+static std::atomic<bool>             g_window_ready{false};
+
+// تسجيل الملفات
+static FILE*                         g_log_fp = NULL;
+static size_t                        g_log_file_bytes = 0;
+static int                           g_log_part = 1;
+static char                          g_log_path[512] = {0};
+
+// عناصر الواجهة
 static UIWindow*                     g_window = nil;
 static UIView*                       g_container = nil;
+static UIView*                       g_header = nil;
+static UIView*                       g_toolbar = nil;
+static UIView*                       g_search_bar = nil;
+static UIView*                       g_status_bar = nil;
+static UILabel*                      g_title_label = nil;
+static UILabel*                      g_status_label = nil;
+static UITextField*                  g_search_field = nil;
+static UITextView*                   g_text_view = nil;
+static UIView*                       g_resize_handle = nil;
 static UIButton*                     g_toggle_btn = nil;
 static UIButton*                     g_filter_btn = nil;
 static UIButton*                     g_pause_btn = nil;
 static UIButton*                     g_copy_btn = nil;
+static UIButton*                     g_sel_btn = nil;
+static UIButton*                     g_alpha_btn = nil;
+static UIButton*                     g_path_btn = nil;
+static UIButton*                     g_clr_btn = nil;
+static dispatch_source_t             g_telemetry_timer = nil;
 
 @interface PassthroughWindow : UIWindow @end
 @implementation PassthroughWindow
@@ -62,7 +115,9 @@ static UIButton*                     g_copy_btn = nil;
 }
 @end
 
-static UIFont* mono_font(CGFloat size, BOOL bold) {
+// --- أدوات التنسيق والألوان ---
+
+static UIFont* hud_mono_font(CGFloat size, BOOL bold) {
     if (bold) {
         return [UIFont fontWithName:@"Menlo-Bold" size:size]
                ?: [UIFont monospacedSystemFontOfSize:size weight:UIFontWeightBold];
@@ -73,12 +128,12 @@ static UIFont* mono_font(CGFloat size, BOOL bold) {
 
 static UIColor* color_for_level(int level) {
     switch (level) {
-        case 'O': return [UIColor colorWithRed:0.35 green:1.00 blue:0.55 alpha:1.0]; // OK
-        case 'W': return [UIColor colorWithRed:1.00 green:0.85 blue:0.30 alpha:1.0]; // WRN
-        case 'E': return [UIColor colorWithRed:1.00 green:0.38 blue:0.38 alpha:1.0]; // ERR
-        case 'D': return [UIColor colorWithRed:0.74 green:0.65 blue:1.00 alpha:1.0]; // DBG
-        case 'H': return [UIColor colorWithRed:1.00 green:0.62 blue:0.28 alpha:1.0]; // HOK
-        default:  return [UIColor colorWithRed:0.50 green:0.90 blue:1.00 alpha:1.0]; // INF
+        case 'O': return [UIColor colorWithRed:0.32 green:1.00 blue:0.55 alpha:1.0]; // OK
+        case 'W': return [UIColor colorWithRed:1.00 green:0.84 blue:0.28 alpha:1.0]; // WRN
+        case 'E': return [UIColor colorWithRed:1.00 green:0.36 blue:0.36 alpha:1.0]; // ERR
+        case 'D': return [UIColor colorWithRed:0.75 green:0.65 blue:1.00 alpha:1.0]; // DBG
+        case 'H': return [UIColor colorWithRed:1.00 green:0.60 blue:0.24 alpha:1.0]; // HOK
+        default:  return [UIColor colorWithRed:0.48 green:0.90 blue:1.00 alpha:1.0]; // INF
     }
 }
 
@@ -93,57 +148,242 @@ static const char* tag_for_level(int level) {
     }
 }
 
-static BOOL entry_matches_filter(int level, HUDFilterMode mode) {
-    switch (mode) {
-        case HUDFilterWarnErr:  return (level == 'W' || level == 'E');
-        case HUDFilterErrOnly:  return (level == 'E');
-        case HUDFilterHookOnly: return (level == 'H');
-        default:                return YES;
-    }
-}
-
 static NSString* filter_title(HUDFilterMode mode) {
     switch (mode) {
         case HUDFilterWarnErr:  return @"W+E";
         case HUDFilterErrOnly:  return @"ERR";
         case HUDFilterHookOnly: return @"HOK";
+        case HUDFilterDbgOnly:  return @"DBG";
         default:                return @"ALL";
     }
 }
 
+static BOOL entry_matches(AnoLogEntry* e, HUDFilterMode mode, NSString* query) {
+    BOOL lvlOk = YES;
+    switch (mode) {
+        case HUDFilterWarnErr:  lvlOk = (e.level == 'W' || e.level == 'E'); break;
+        case HUDFilterErrOnly:  lvlOk = (e.level == 'E'); break;
+        case HUDFilterHookOnly: lvlOk = (e.level == 'H'); break;
+        case HUDFilterDbgOnly:  lvlOk = (e.level == 'D'); break;
+        default:                lvlOk = YES; break;
+    }
+    if (!lvlOk) return NO;
+    if (query.length == 0) return YES;
+    return ([e.plainText rangeOfString:query options:NSCaseInsensitiveSearch].location != NSNotFound);
+}
+
+// --- أدوات النظام والذاكرة و dladdr ---
+
+static double current_memory_mb(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+        return (double)info.phys_footprint / (1024.0 * 1024.0);
+    }
+    return 0.0;
+}
+
+static void format_dladdr(const void* addr, char* out, size_t outSize) {
+    if (!addr || outSize == 0) {
+        if (outSize > 0) out[0] = '\0';
+        return;
+    }
+    Dl_info dli;
+    memset(&dli, 0, sizeof(dli));
+    if (dladdr(addr, &dli) && dli.dli_fname) {
+        const char* slash = strrchr(dli.dli_fname, '/');
+        const char* img = slash ? (slash + 1) : dli.dli_fname;
+        uintptr_t rel = (uintptr_t)addr - (uintptr_t)dli.dli_fbase;
+        if (dli.dli_sname) {
+            uintptr_t symOff = (uintptr_t)addr - (uintptr_t)dli.dli_saddr;
+            snprintf(out, outSize, "%s+0x%lx (%s+0x%lx)",
+                     img, (unsigned long)rel, dli.dli_sname, (unsigned long)symOff);
+        } else {
+            snprintf(out, outSize, "%s+0x%lx", img, (unsigned long)rel);
+        }
+    } else {
+        snprintf(out, outSize, "%p", addr);
+    }
+}
+
+static void format_dladdr_short(const void* addr, char* out, size_t outSize) {
+    if (!addr || outSize == 0) {
+        if (outSize > 0) out[0] = '\0';
+        return;
+    }
+    Dl_info dli;
+    memset(&dli, 0, sizeof(dli));
+    if (dladdr(addr, &dli) && dli.dli_fname) {
+        const char* slash = strrchr(dli.dli_fname, '/');
+        const char* img = slash ? (slash + 1) : dli.dli_fname;
+        uintptr_t rel = (uintptr_t)addr - (uintptr_t)dli.dli_fbase;
+        snprintf(out, outSize, "%s+0x%lx", img, (unsigned long)rel);
+    } else {
+        snprintf(out, outSize, "%p", addr);
+    }
+}
+
+// --- تسجيل الملفات التلقائي مع التدوير (تحت القفل g_lock) ---
+
+static void open_or_rotate_logfile_locked(void) {
+    if (g_log_fp && g_log_file_bytes < kMaxLogFileBytes) return;
+
+    if (g_log_fp) {
+        fclose(g_log_fp);
+        g_log_fp = NULL;
+        g_log_part++;
+    }
+
+    NSArray<NSString*>* docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                                   NSUserDomainMask,
+                                                                   YES);
+    if (docs.count == 0) return;
+
+    NSString* dir = [docs.firstObject stringByAppendingPathComponent:@"AnoHook_Logs"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    struct tm tm_now;
+    localtime_r(&tv.tv_sec, &tm_now);
+
+    snprintf(g_log_path, sizeof(g_log_path),
+             "%s/anohook_%d_%04d%02d%02d_%02d%02d%02d_p%d.log",
+             dir.UTF8String,
+             (int)getpid(),
+             tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+             tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
+             g_log_part);
+
+    g_log_fp = fopen(g_log_path, "a");
+    g_log_file_bytes = 0;
+    if (g_log_fp) {
+        char banner[256];
+        int n = snprintf(banner, sizeof(banner),
+                         "=== AnoHook Log Session | PID=%d | Part=%d ===\n",
+                         (int)getpid(), g_log_part);
+        if (n > 0) {
+            fwrite(banner, 1, (size_t)n, g_log_fp);
+            fflush(g_log_fp);
+            g_log_file_bytes += (size_t)n;
+        }
+    }
+}
+
+static void write_to_logfile_locked(const char* utf8Line) {
+    if (!utf8Line) return;
+    open_or_rotate_logfile_locked();
+    if (!g_log_fp) return;
+    size_t len = strlen(utf8Line);
+    fwrite(utf8Line, 1, len, g_log_fp);
+    fflush(g_log_fp);
+    g_log_file_bytes += len;
+}
+
+const char* HUDLogGetFilePath(void) {
+    return g_log_path[0] ? g_log_path : "(not initialized)";
+}
+
+// --- بناء النص المنسق للسطر ---
+
+static NSAttributedString* build_entry_attr(AnoLogEntry* e) {
+    static UIFont* s_reg = nil;
+    static UIFont* s_bold = nil;
+    static dispatch_once_t onceFont;
+    dispatch_once(&onceFont, ^{
+        s_reg  = hud_mono_font(10.0, NO);
+        s_bold = hud_mono_font(10.0, YES);
+    });
+
+    UIColor* metaColor = [UIColor colorWithWhite:0.55 alpha:1.0];
+    UIColor* locColor  = [UIColor colorWithRed:0.52 green:0.78 blue:0.98 alpha:0.95];
+    UIColor* dupColor  = [UIColor colorWithRed:1.00 green:0.92 blue:0.45 alpha:1.0];
+    UIColor* lvlColor  = color_for_level(e.level);
+
+    NSMutableAttributedString* rich = [[NSMutableAttributedString alloc] init];
+    [rich appendAttributedString:[[NSAttributedString alloc] initWithString:e.metaPrefix attributes:@{
+        NSFontAttributeName: s_reg,
+        NSForegroundColorAttributeName: metaColor,
+    }]];
+    [rich appendAttributedString:[[NSAttributedString alloc] initWithString:e.tagPrefix attributes:@{
+        NSFontAttributeName: s_bold,
+        NSForegroundColorAttributeName: lvlColor,
+    }]];
+    if (e.locPrefix.length > 0) {
+        [rich appendAttributedString:[[NSAttributedString alloc] initWithString:e.locPrefix attributes:@{
+            NSFontAttributeName: s_reg,
+            NSForegroundColorAttributeName: locColor,
+        }]];
+    }
+    if (e.repeatCount > 1) {
+        NSString* badge = [NSString stringWithFormat:@"[×%u] ", e.repeatCount];
+        [rich appendAttributedString:[[NSAttributedString alloc] initWithString:badge attributes:@{
+            NSFontAttributeName: s_bold,
+            NSForegroundColorAttributeName: dupColor,
+        }]];
+    }
+    [rich appendAttributedString:[[NSAttributedString alloc] initWithString:e.bodyText attributes:@{
+        NSFontAttributeName: s_reg,
+        NSForegroundColorAttributeName: lvlColor,
+    }]];
+    return rich;
+}
+
+// --- تحديث الواجهة المجمع (Throttled UI Flush) ---
+
+static void update_telemetry_status(NSUInteger visibleCount, NSUInteger bufferedCount) {
+    if (!g_status_label) return;
+    double memMB = current_memory_mb();
+
+    pthread_mutex_lock(&g_lock);
+    uint64_t total = g_seq;
+    uint64_t ok = g_cnt_ok, wrn = g_cnt_wrn, err = g_cnt_err, hok = g_cnt_hok, dbg = g_cnt_dbg;
+    struct timespec t0 = g_t0;
+    pthread_mutex_unlock(&g_lock);
+
+    double up = 0.0;
+    if (t0.tv_sec != 0) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        up = (now.tv_sec - t0.tv_sec) + (now.tv_nsec - t0.tv_nsec) / 1e9;
+    }
+
+    g_status_label.text = [NSString stringWithFormat:
+                           @"PID:%d | RAM:%.1fMB | UP:%.0fs | %lu/%lu (#%llu) | O:%llu W:%llu E:%llu H:%llu D:%llu",
+                           (int)getpid(), memMB, up,
+                           (unsigned long)visibleCount,
+                           (unsigned long)bufferedCount,
+                           (unsigned long long)total,
+                           (unsigned long long)ok,
+                           (unsigned long long)wrn,
+                           (unsigned long long)err,
+                           (unsigned long long)hok,
+                           (unsigned long long)dbg];
+}
+
 static void flush_ui_now(void) {
     NSMutableAttributedString* combined = [[NSMutableAttributedString alloc] init];
-    uint64_t total = 0, ok = 0, wrn = 0, err = 0, hok = 0;
     NSUInteger shown = 0;
+    NSUInteger buffered = 0;
 
-    pthread_mutex_lock(&g_buffer_lock);
-    g_dirty = NO;
+    pthread_mutex_lock(&g_lock);
     g_flush_scheduled = NO;
-    total = g_seq;
-    ok = g_count_ok;
-    wrn = g_count_wrn;
-    err = g_count_err;
-    hok = g_count_hok;
     HUDFilterMode mode = g_filter;
+    NSString* query = g_search_query ?: @"";
+    buffered = g_entries.count;
 
     for (AnoLogEntry* e in g_entries) {
-        if (entry_matches_filter(e.level, mode)) {
+        if (entry_matches(e, mode, query)) {
             [combined appendAttributedString:e.attrText];
             shown++;
         }
     }
-    pthread_mutex_unlock(&g_buffer_lock);
+    pthread_mutex_unlock(&g_lock);
 
-    if (g_title_label) {
-        g_title_label.text = [NSString stringWithFormat:
-                              @"AnoHook #%llu (%lu) | OK:%llu W:%llu E:%llu H:%llu",
-                              (unsigned long long)total,
-                              (unsigned long)shown,
-                              (unsigned long long)ok,
-                              (unsigned long long)wrn,
-                              (unsigned long long)err,
-                              (unsigned long long)hok];
-    }
+    update_telemetry_status(shown, buffered);
 
     if (!g_text_view) return;
     g_text_view.attributedText = combined;
@@ -155,29 +395,28 @@ static void flush_ui_now(void) {
 }
 
 static void schedule_ui_flush_locked(void) {
-    g_dirty = YES;
     if (g_flush_scheduled) return;
     g_flush_scheduled = YES;
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_MSEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), ^{
         flush_ui_now();
     });
 }
 
+// --- إدخال السجل الأساسي ---
+
 static void append_detailed_entry(int level,
                                   const char* file,
                                   int line,
                                   const char* func,
+                                  const void* callerAddr,
                                   const char* body) {
-    // 1. الوقت الفعلي بالملي ثانية
     struct timeval tv;
     gettimeofday(&tv, NULL);
     struct tm tm_now;
     localtime_r(&tv.tv_sec, &tm_now);
     int ms = (int)(tv.tv_usec / 1000);
 
-    // 2. معلومات الثريد
     uint64_t tid = 0;
     pthread_threadid_np(NULL, &tid);
     char tname[32] = {0};
@@ -187,25 +426,28 @@ static void append_detailed_entry(int level,
     if ([NSThread isMainThread]) {
         snprintf(thread_buf, sizeof(thread_buf), "MAIN");
     } else if (tname[0] != '\0') {
-        snprintf(thread_buf, sizeof(thread_buf), "T:%llx/%.10s",
+        snprintf(thread_buf, sizeof(thread_buf), "T:%04llx/%.10s",
                  (unsigned long long)(tid & 0xFFFF), tname);
     } else {
         snprintf(thread_buf, sizeof(thread_buf), "T:%04llx",
                  (unsigned long long)(tid & 0xFFFF));
     }
 
-    // 3. استخراج اسم الملف فقط بدون المسار الكامل
     const char* short_file = NULL;
     if (file && file[0] != '\0') {
         const char* slash = strrchr(file, '/');
         short_file = slash ? (slash + 1) : file;
     }
 
-    // 4. حساب الزمن المنقضي والفارق الزمني بشكل آمن للثريدات
+    char caller_buf[96] = {0};
+    if (callerAddr) {
+        format_dladdr_short(callerAddr, caller_buf, sizeof(caller_buf));
+    }
+
     struct timespec now_mono;
     clock_gettime(CLOCK_MONOTONIC, &now_mono);
 
-    pthread_mutex_lock(&g_buffer_lock);
+    pthread_mutex_lock(&g_lock);
     if (g_t0.tv_sec == 0 && g_t0.tv_nsec == 0) {
         g_t0 = now_mono;
         g_last_ts = now_mono;
@@ -218,10 +460,11 @@ static void append_detailed_entry(int level,
     g_last_ts = now_mono;
 
     uint64_t seq = ++g_seq;
-    if (level == 'O') g_count_ok++;
-    else if (level == 'W') g_count_wrn++;
-    else if (level == 'E') g_count_err++;
-    else if (level == 'H') g_count_hok++;
+    if (level == 'O') g_cnt_ok++;
+    else if (level == 'W') g_cnt_wrn++;
+    else if (level == 'E') g_cnt_err++;
+    else if (level == 'H') g_cnt_hok++;
+    else if (level == 'D') g_cnt_dbg++;
 
     NSString* metaStr = [NSString stringWithFormat:
                          @"#%04llu %02d:%02d:%02d.%03d +%6.3fs Δ%5.1fms [%s] ",
@@ -231,69 +474,66 @@ static void append_detailed_entry(int level,
 
     NSString* tagStr = [NSString stringWithFormat:@"[%s] ", tag_for_level(level)];
 
-    NSString* locStr = @"";
+    NSMutableString* locStr = [[NSMutableString alloc] init];
     if (short_file && func) {
-        locStr = [NSString stringWithFormat:@"<%s:%d %s> ", short_file, line, func];
-    } else if (short_file) {
-        locStr = [NSString stringWithFormat:@"<%s:%d> ", short_file, line];
+        [locStr appendFormat:@"<%s:%d %s", short_file, line, func];
+        if (caller_buf[0]) [locStr appendFormat:@" @ %s", caller_buf];
+        [locStr appendString:@"> "];
+    } else if (caller_buf[0]) {
+        [locStr appendFormat:@"<@ %s> ", caller_buf];
     }
 
-    NSString* bodyStr = [NSString stringWithFormat:@"%s\n", body ? body : "(null)"];
+    const char* safeBody = body ? body : "(null)";
+    NSString* bodyStr = [NSString stringWithFormat:@"%s\n", safeBody];
+    NSString* dedupKey = [NSString stringWithFormat:@"%d|%@|%@", level, locStr, bodyStr];
 
-    static UIFont* s_reg = nil;
-    static UIFont* s_bold = nil;
-    static dispatch_once_t onceFont;
-    dispatch_once(&onceFont, ^{
-        s_reg  = mono_font(10.5, NO);
-        s_bold = mono_font(10.5, YES);
-    });
+    if (!g_entries) g_entries = [[NSMutableArray alloc] initWithCapacity:kMaxEntries + 16];
 
-    UIColor* metaColor = [UIColor colorWithWhite:0.58 alpha:1.0];
-    UIColor* locColor  = [UIColor colorWithRed:0.55 green:0.75 blue:0.95 alpha:0.95];
-    UIColor* lvlColor  = color_for_level(level);
+    // دمج التكرار الذكي إذا تطابقت آخر رسالة خلال ثانيتين
+    AnoLogEntry* last = g_entries.lastObject;
+    NSString* fileLine = nil;
+    if (last && [last.dedupKey isEqualToString:dedupKey] && (elapsed - last.monoSec) <= 2.0) {
+        last.repeatCount += 1;
+        last.monoSec = elapsed;
+        last.metaPrefix = metaStr;
+        last.plainText = [NSString stringWithFormat:@"%@%@%@[×%u] %@",
+                          last.metaPrefix, last.tagPrefix, last.locPrefix,
+                          last.repeatCount, last.bodyText];
+        last.attrText = build_entry_attr(last);
+        fileLine = last.plainText;
+    } else {
+        AnoLogEntry* entry = [[AnoLogEntry alloc] init];
+        entry.seq = seq;
+        entry.level = level;
+        entry.repeatCount = 1;
+        entry.monoSec = elapsed;
+        entry.dedupKey = dedupKey;
+        entry.metaPrefix = metaStr;
+        entry.tagPrefix = tagStr;
+        entry.locPrefix = locStr;
+        entry.bodyText = bodyStr;
+        entry.plainText = [NSString stringWithFormat:@"%@%@%@%@", metaStr, tagStr, locStr, bodyStr];
+        entry.attrText = build_entry_attr(entry);
 
-    NSMutableAttributedString* rich = [[NSMutableAttributedString alloc] init];
-    [rich appendAttributedString:[[NSAttributedString alloc] initWithString:metaStr attributes:@{
-        NSFontAttributeName: s_reg,
-        NSForegroundColorAttributeName: metaColor,
-    }]];
-    [rich appendAttributedString:[[NSAttributedString alloc] initWithString:tagStr attributes:@{
-        NSFontAttributeName: s_bold,
-        NSForegroundColorAttributeName: lvlColor,
-    }]];
-    if (locStr.length > 0) {
-        [rich appendAttributedString:[[NSAttributedString alloc] initWithString:locStr attributes:@{
-            NSFontAttributeName: s_reg,
-            NSForegroundColorAttributeName: locColor,
-        }]];
-    }
-    [rich appendAttributedString:[[NSAttributedString alloc] initWithString:bodyStr attributes:@{
-        NSFontAttributeName: s_reg,
-        NSForegroundColorAttributeName: lvlColor,
-    }]];
-
-    AnoLogEntry* entry = [[AnoLogEntry alloc] init];
-    entry.level = level;
-    entry.plainText = [NSString stringWithFormat:@"%@%@%@%@", metaStr, tagStr, locStr, bodyStr];
-    entry.attrText = rich;
-
-    if (!g_entries) g_entries = [[NSMutableArray alloc] initWithCapacity:kMaxLines + 16];
-    [g_entries addObject:entry];
-    while (g_entries.count > kMaxLines) {
-        [g_entries removeObjectAtIndex:0];
+        [g_entries addObject:entry];
+        while (g_entries.count > kMaxEntries) {
+            [g_entries removeObjectAtIndex:0];
+        }
+        fileLine = entry.plainText;
     }
 
+    write_to_logfile_locked(fileLine.UTF8String);
     schedule_ui_flush_locked();
-    pthread_mutex_unlock(&g_buffer_lock);
+    pthread_mutex_unlock(&g_lock);
 
-    NSLog(@"[AnoHook][%s][%s] %@%s",
-          tag_for_level(level), thread_buf, locStr, body ? body : "(null)");
+    NSLog(@"[AnoHook][%s][%s] %@%s", tag_for_level(level), thread_buf, locStr, safeBody);
 }
 
 static void hud_log_v(int level,
                       const char* file,
                       int line,
                       const char* func,
+                      const void* callerAddr,
                       const char* fmt,
                       va_list ap) {
     char stack_buf[1024];
@@ -302,23 +542,25 @@ static void hud_log_v(int level,
     int needed = vsnprintf(stack_buf, sizeof(stack_buf), fmt, ap);
 
     if (needed >= 0 && (size_t)needed < sizeof(stack_buf)) {
-        append_detailed_entry(level, file, line, func, stack_buf);
+        append_detailed_entry(level, file, line, func, callerAddr, stack_buf);
     } else {
         char* heap_buf = NULL;
         if (vasprintf(&heap_buf, fmt, ap_copy) >= 0 && heap_buf) {
-            append_detailed_entry(level, file, line, func, heap_buf);
+            append_detailed_entry(level, file, line, func, callerAddr, heap_buf);
             free(heap_buf);
         } else {
-            append_detailed_entry(level, file, line, func, stack_buf);
+            append_detailed_entry(level, file, line, func, callerAddr, stack_buf);
         }
     }
     va_end(ap_copy);
 }
 
+// --- الدوال العامة (Public API) ---
+
 void HUDLog(int level, const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    hud_log_v(level, NULL, 0, NULL, fmt, ap);
+    hud_log_v(level, NULL, 0, NULL, __builtin_return_address(0), fmt, ap);
     va_end(ap);
 }
 
@@ -326,48 +568,140 @@ void HUDLogEx(int level,
               const char* file,
               int line,
               const char* func,
+              const void* callerAddr,
               const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    hud_log_v(level, file, line, func, fmt, ap);
+    hud_log_v(level, file, line, func, callerAddr, fmt, ap);
     va_end(ap);
+}
+
+void HUDLogAddr(int level, const char* label, const void* addr) {
+    char info[256];
+    format_dladdr(addr, info, sizeof(info));
+    Dl_info dli;
+    memset(&dli, 0, sizeof(dli));
+    if (addr && dladdr(addr, &dli) && dli.dli_fbase) {
+        uintptr_t slideBase = (uintptr_t)dli.dli_fbase;
+        uintptr_t rel = (uintptr_t)addr - slideBase;
+        HUDLogEx(level, NULL, 0, NULL, NULL,
+                 "ADDR [%s] ptr=%p | base=0x%lx | offset=0x%lx | %s",
+                 label ? label : "PTR",
+                 addr,
+                 (unsigned long)slideBase,
+                 (unsigned long)rel,
+                 info);
+    } else {
+        HUDLogEx(level, NULL, 0, NULL, NULL,
+                 "ADDR [%s] ptr=%p (unmapped/dynamic)",
+                 label ? label : "PTR", addr);
+    }
+}
+
+void HUDLogBacktrace(int level, const char* reason, int maxFrames) {
+    if (maxFrames <= 0) maxFrames = 12;
+    if (maxFrames > 48) maxFrames = 48;
+
+    void* frames[48];
+    int count = backtrace(frames, maxFrames);
+    NSMutableString* out = [NSMutableString stringWithFormat:
+                            "BACKTRACE (%s) [%d frames]:",
+                            reason ? reason : "trace", count];
+
+    for (int i = 1; i < count; i++) {
+        char sym[256];
+        format_dladdr(frames[i], sym, sizeof(sym));
+        [out appendFormat:@"\n  #%02d %p  %s", i - 1, frames[i], sym];
+    }
+    append_detailed_entry(level, NULL, 0, NULL, NULL, out.UTF8String);
 }
 
 void HUDLogHex(int level, const char* label, const void* data, size_t len) {
     if (!data || len == 0) {
-        HUDLog(level, "%s: <empty len=%zu>", label ? label : "HEX", len);
+        HUDLogEx(level, NULL, 0, NULL, NULL, "%s: <empty len=%zu>", label ? label : "HEX", len);
         return;
     }
 
+    size_t capped = (len > kMaxHexBytes) ? kMaxHexBytes : len;
     const uint8_t* bytes = (const uint8_t*)data;
-    NSMutableString* out = [NSMutableString stringWithFormat:@"%s (%zu bytes):\n",
-                            label ? label : "HEX", len];
+    NSMutableString* out = [NSMutableString stringWithFormat:
+                            "%s @ %p (%zu bytes%s):\n",
+                            label ? label : "HEX",
+                            data,
+                            len,
+                            (len > capped) ? ", truncated" : ""];
 
-    for (size_t i = 0; i < len; i += 16) {
+    for (size_t i = 0; i < capped; i += 16) {
         [out appendFormat:@"  %04zx: ", i];
         for (size_t j = 0; j < 16; j++) {
-            if (i + j < len) [out appendFormat:@"%02X ", bytes[i + j]];
-            else             [out appendString:@"   "];
+            if (i + j < capped) [out appendFormat:@"%02X ", bytes[i + j]];
+            else                [out appendString:@"   "];
+            if (j == 7) [out appendString:@" "];
         }
         [out appendString:@"| "];
-        for (size_t j = 0; j < 16 && (i + j) < len; j++) {
+        for (size_t j = 0; j < 16 && (i + j) < capped; j++) {
             uint8_t c = bytes[i + j];
             [out appendFormat:@"%c", (c >= 32 && c <= 126) ? c : '.'];
         }
-        if (i + 16 < len) [out appendString:@"\n"];
+        if (i + 16 < capped) [out appendString:@"\n"];
     }
-    append_detailed_entry(level, NULL, 0, NULL, out.UTF8String);
+    append_detailed_entry(level, NULL, 0, NULL, NULL, out.UTF8String);
 }
 
-// --- واجهة التحكم والتفاعل ---
+// --- تخطيط الواجهة (بدون أي رمز خارجي من CoreGraphics) ---
 
-@interface AnoHookControls : NSObject
+static void layout_hud_subviews(void) {
+    if (!g_container) return;
+    CGRect cf = g_container.frame;
+    CGFloat w = cf.size.width;
+    CGFloat h = cf.size.height;
+
+    g_header.frame     = CGRectMake(0, 0, w, kHeaderH);
+    g_title_label.frame = CGRectMake(8, 0, w - kToggleSize - 16.0, kHeaderH);
+
+    g_toolbar.frame = CGRectMake(0, kHeaderH, w, kToolbarH);
+    NSArray<UIButton*>* btns = @[g_clr_btn, g_copy_btn, g_filter_btn, g_pause_btn,
+                                 g_sel_btn, g_alpha_btn, g_path_btn];
+    CGFloat pad = 4.0;
+    CGFloat usableW = w - pad * (CGFloat)(btns.count + 1);
+    CGFloat bw = usableW / (CGFloat)btns.count;
+    for (NSUInteger i = 0; i < btns.count; i++) {
+        btns[i].frame = CGRectMake(pad + (CGFloat)i * (bw + pad), 3.0, bw, kToolbarH - 6.0);
+    }
+
+    CGFloat searchY = kHeaderH + kToolbarH;
+    g_search_bar.frame   = CGRectMake(0, searchY, w, kSearchH);
+    g_search_field.frame = CGRectMake(6, 3, w - 12, kSearchH - 6);
+
+    CGFloat tvY = searchY + kSearchH;
+    CGFloat tvH = h - tvY - kStatusH;
+    if (tvH < 20.0) tvH = 20.0;
+    g_text_view.frame = CGRectMake(3, tvY, w - 6, tvH);
+
+    g_status_bar.frame   = CGRectMake(0, h - kStatusH, w, kStatusH);
+    g_status_label.frame = CGRectMake(6, 0, w - kResizeSize - 10, kStatusH);
+    g_resize_handle.frame = CGRectMake(w - kResizeSize, h - kResizeSize, kResizeSize, kResizeSize);
+
+    if (g_toggle_btn) {
+        CGFloat rightX = cf.origin.x + cf.size.width - kToggleSize - 4.0;
+        g_toggle_btn.frame = CGRectMake(rightX, cf.origin.y - 4.0, kToggleSize, kToggleSize);
+    }
+}
+
+// --- التحكم والتفاعل ---
+
+@interface AnoHookControls : NSObject <UITextFieldDelegate>
 - (void)onToggle;
 - (void)onClear;
 - (void)onCopy;
 - (void)onFilter;
 - (void)onPause;
-- (void)onPan:(UIPanGestureRecognizer*)pan;
+- (void)onSelectToggle;
+- (void)onAlpha;
+- (void)onCopyPath;
+- (void)onSearchChanged:(UITextField*)tf;
+- (void)onDragHeader:(UIPanGestureRecognizer*)pan;
+- (void)onResizeCorner:(UIPanGestureRecognizer*)pan;
 @end
 
 @implementation AnoHookControls
@@ -376,45 +710,55 @@ void HUDLogHex(int level, const char* label, const void* data, size_t len) {
     if (!g_container || !g_toggle_btn) return;
     BOOL show = g_container.hidden;
     g_container.hidden = !show;
+    if (!show) [g_search_field resignFirstResponder];
     [g_toggle_btn setTitle:(show ? @"×" : @"LOG") forState:UIControlStateNormal];
 }
 
 - (void)onClear {
-    pthread_mutex_lock(&g_buffer_lock);
+    pthread_mutex_lock(&g_lock);
     [g_entries removeAllObjects];
-    g_count_ok = g_count_wrn = g_count_err = g_count_hok = 0;
-    pthread_mutex_unlock(&g_buffer_lock);
+    g_cnt_ok = g_cnt_wrn = g_cnt_err = g_cnt_hok = g_cnt_dbg = 0;
+    pthread_mutex_unlock(&g_lock);
     flush_ui_now();
 }
 
 - (void)onCopy {
     NSMutableString* dump = [[NSMutableString alloc] init];
-    pthread_mutex_lock(&g_buffer_lock);
+    pthread_mutex_lock(&g_lock);
     HUDFilterMode mode = g_filter;
+    NSString* query = g_search_query ?: @"";
     for (AnoLogEntry* e in g_entries) {
-        if (entry_matches_filter(e.level, mode)) {
+        if (entry_matches(e, mode, query)) {
             [dump appendString:e.plainText];
         }
     }
-    pthread_mutex_unlock(&g_buffer_lock);
+    pthread_mutex_unlock(&g_lock);
 
     UIPasteboard.generalPasteboard.string = dump;
-    if (g_copy_btn) {
-        [g_copy_btn setTitle:@"✓" forState:UIControlStateNormal];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(900 * NSEC_PER_MSEC)),
-                       dispatch_get_main_queue(), ^{
-            [g_copy_btn setTitle:@"CPY" forState:UIControlStateNormal];
-        });
-    }
+    [g_copy_btn setTitle:@"✓" forState:UIControlStateNormal];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        [g_copy_btn setTitle:@"CPY" forState:UIControlStateNormal];
+    });
+}
+
+- (void)onCopyPath {
+    NSString* path = [NSString stringWithUTF8String:HUDLogGetFilePath()];
+    UIPasteboard.generalPasteboard.string = path;
+    [g_path_btn setTitle:@"✓" forState:UIControlStateNormal];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        [g_path_btn setTitle:@"PTH" forState:UIControlStateNormal];
+    });
 }
 
 - (void)onFilter {
-    pthread_mutex_lock(&g_buffer_lock);
+    pthread_mutex_lock(&g_lock);
     g_filter = (HUDFilterMode)((g_filter + 1) % HUDFilterCount);
-    HUDFilterMode current = g_filter;
-    pthread_mutex_unlock(&g_buffer_lock);
+    HUDFilterMode cur = g_filter;
+    pthread_mutex_unlock(&g_lock);
 
-    [g_filter_btn setTitle:filter_title(current) forState:UIControlStateNormal];
+    [g_filter_btn setTitle:filter_title(cur) forState:UIControlStateNormal];
     flush_ui_now();
 }
 
@@ -424,38 +768,78 @@ void HUDLogHex(int level, const char* label, const void* data, size_t len) {
     if (g_auto_scroll) flush_ui_now();
 }
 
-- (void)onPan:(UIPanGestureRecognizer*)pan {
+- (void)onSelectToggle {
+    g_selectable = !g_selectable;
+    g_text_view.selectable = g_selectable;
+    g_sel_btn.backgroundColor = g_selectable
+        ? [UIColor colorWithRed:0.18 green:0.45 blue:0.65 alpha:0.95]
+        : [UIColor colorWithRed:0.10 green:0.15 blue:0.22 alpha:0.92];
+}
+
+- (void)onAlpha {
+    g_alpha_idx = (g_alpha_idx + 1) % 3;
+    g_container.alpha = kAlphaLevels[g_alpha_idx];
+}
+
+- (void)onSearchChanged:(UITextField*)tf {
+    NSString* q = tf.text ?: @"";
+    pthread_mutex_lock(&g_lock);
+    g_search_query = [q copy];
+    pthread_mutex_unlock(&g_lock);
+    flush_ui_now();
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField*)textField {
+    [textField resignFirstResponder];
+    return YES;
+}
+
+- (void)onDragHeader:(UIPanGestureRecognizer*)pan {
     if (!g_container || !g_window) return;
     CGPoint delta = [pan translationInView:g_window];
-    [pan setTranslation:CGPointZero inView:g_window];
+    [pan setTranslation:CGPointMake(0, 0) inView:g_window];
 
     CGRect bounds = g_window.bounds;
-    CGRect frame = g_container.frame;
-    frame.origin.x = MAX(4.0, MIN(bounds.size.width - frame.size.width - 4.0, frame.origin.x + delta.x));
-    frame.origin.y = MAX(24.0, MIN(bounds.size.height - kHeaderHeight - 4.0, frame.origin.y + delta.y));
-    g_container.frame = frame;
+    CGRect f = g_container.frame;
+    CGFloat maxX = bounds.size.width - f.size.width - 4.0;
+    CGFloat maxY = bounds.size.height - kHeaderH - 8.0;
+    if (maxX < 4.0) maxX = 4.0;
+    if (maxY < 24.0) maxY = 24.0;
 
-    if (g_toggle_btn) {
-        g_toggle_btn.frame = CGRectMake(CGRectGetMaxX(frame) - kButtonSize - 4.0,
-                                        frame.origin.y - 2.0,
-                                        kButtonSize,
-                                        kButtonSize);
-    }
+    f.origin.x = hud_clamp(f.origin.x + delta.x, 4.0, maxX);
+    f.origin.y = hud_clamp(f.origin.y + delta.y, 24.0, maxY);
+    g_container.frame = f;
+    layout_hud_subviews();
+}
+
+- (void)onResizeCorner:(UIPanGestureRecognizer*)pan {
+    if (!g_container || !g_window) return;
+    CGPoint delta = [pan translationInView:g_window];
+    [pan setTranslation:CGPointMake(0, 0) inView:g_window];
+
+    CGRect bounds = g_window.bounds;
+    CGRect f = g_container.frame;
+    CGFloat maxW = bounds.size.width - f.origin.x - 4.0;
+    CGFloat maxH = bounds.size.height - f.origin.y - 8.0;
+
+    f.size.width  = hud_clamp(f.size.width + delta.x,  kMinWidth,  (maxW > kMinWidth ? maxW : kMinWidth));
+    f.size.height = hud_clamp(f.size.height + delta.y, kMinHeight, (maxH > kMinHeight ? maxH : kMinHeight));
+    g_container.frame = f;
+    layout_hud_subviews();
 }
 @end
 
 static AnoHookControls* g_controls = nil;
 
-static UIButton* make_mini_button(CGRect frame, NSString* title, SEL action) {
+static UIButton* make_tool_btn(NSString* title, SEL action) {
     UIButton* b = [UIButton buttonWithType:UIButtonTypeCustom];
-    b.frame = frame;
-    b.backgroundColor = [UIColor colorWithRed:0.10 green:0.16 blue:0.22 alpha:0.90];
-    b.layer.cornerRadius = 5.0;
-    b.layer.borderWidth = 0.8;
-    b.layer.borderColor = [UIColor colorWithRed:0.30 green:0.80 blue:1.00 alpha:0.55].CGColor;
+    b.backgroundColor = [UIColor colorWithRed:0.10 green:0.15 blue:0.22 alpha:0.92];
+    b.layer.cornerRadius = 4.0;
+    b.layer.borderWidth = 0.7;
+    b.layer.borderColor = [UIColor colorWithRed:0.30 green:0.78 blue:1.00 alpha:0.45].CGColor;
     b.titleLabel.font = [UIFont boldSystemFontOfSize:9.5];
     [b setTitle:title forState:UIControlStateNormal];
-    [b setTitleColor:[UIColor colorWithRed:0.80 green:0.95 blue:1.00 alpha:1.0]
+    [b setTitleColor:[UIColor colorWithRed:0.82 green:0.95 blue:1.00 alpha:1.0]
             forState:UIControlStateNormal];
     [b addTarget:g_controls action:action forControlEvents:UIControlEventTouchUpInside];
     return b;
@@ -475,6 +859,29 @@ static UIWindowScene* active_window_scene(void) {
     return nil;
 }
 
+static void start_telemetry_timer(void) {
+    if (g_telemetry_timer) return;
+    g_telemetry_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(g_telemetry_timer,
+                              dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
+                              1 * NSEC_PER_SEC,
+                              200 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(g_telemetry_timer, ^{
+        if (!g_container || g_container.hidden) return;
+        pthread_mutex_lock(&g_lock);
+        NSUInteger buffered = g_entries.count;
+        HUDFilterMode mode = g_filter;
+        NSString* q = g_search_query ?: @"";
+        NSUInteger shown = 0;
+        for (AnoLogEntry* e in g_entries) {
+            if (entry_matches(e, mode, q)) shown++;
+        }
+        pthread_mutex_unlock(&g_lock);
+        update_telemetry_status(shown, buffered);
+    });
+    dispatch_resume(g_telemetry_timer);
+}
+
 static void build_overlay_window(void) {
     if (g_window) return;
     UIWindowScene* scene = active_window_scene();
@@ -483,8 +890,10 @@ static void build_overlay_window(void) {
     if (!g_controls) g_controls = [[AnoHookControls alloc] init];
 
     CGRect screen = scene.coordinateSpace.bounds;
-    CGFloat w = MIN(kOverlayWidth, screen.size.width - 16.0);
-    CGFloat h = MIN(kOverlayHeight, screen.size.height - 120.0);
+    CGFloat w = (kDefaultWidth < screen.size.width - 16.0) ? kDefaultWidth : (screen.size.width - 16.0);
+    CGFloat h = (kDefaultHeight < screen.size.height - 110.0) ? kDefaultHeight : (screen.size.height - 110.0);
+    if (w < kMinWidth) w = screen.size.width - 12.0;
+    if (h < kMinHeight) h = screen.size.height - 90.0;
 
     PassthroughWindow* win = [[PassthroughWindow alloc] initWithWindowScene:scene];
     win.frame = screen;
@@ -492,86 +901,129 @@ static void build_overlay_window(void) {
     win.backgroundColor = [UIColor clearColor];
     win.hidden = NO;
 
-    CGRect hudRect = CGRectMake(8.0, 56.0, w, h);
-    UIView* container = [[UIView alloc] initWithFrame:hudRect];
-    container.backgroundColor = [UIColor colorWithRed:0.03 green:0.03 blue:0.06 alpha:0.82];
+    UIView* container = [[UIView alloc] initWithFrame:CGRectMake(8.0, 52.0, w, h)];
+    container.backgroundColor = [UIColor colorWithRed:0.025 green:0.03 blue:0.055 alpha:0.94];
+    container.alpha = kAlphaLevels[g_alpha_idx];
     container.layer.cornerRadius = 9.0;
     container.layer.borderWidth = 1.0;
-    container.layer.borderColor = [UIColor colorWithRed:0.30 green:0.80 blue:1.00 alpha:0.55].CGColor;
+    container.layer.borderColor = [UIColor colorWithRed:0.28 green:0.80 blue:1.00 alpha:0.60].CGColor;
     container.layer.masksToBounds = YES;
-    container.userInteractionEnabled = YES;
 
-    // الشريط العلوي (قابل للسحب)
-    UIView* header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, kHeaderHeight)];
-    header.backgroundColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.14 alpha:0.92];
-    UIPanGestureRecognizer* pan = [[UIPanGestureRecognizer alloc] initWithTarget:g_controls
-                                                                          action:@selector(onPan:)];
-    [header addGestureRecognizer:pan];
-    [container addSubview:header];
+    // 1. الشريط العلوي القابل للسحب
+    g_header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, kHeaderH)];
+    g_header.backgroundColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.15 alpha:1.0];
+    UIPanGestureRecognizer* dragPan = [[UIPanGestureRecognizer alloc] initWithTarget:g_controls
+                                                                              action:@selector(onDragHeader:)];
+    [g_header addGestureRecognizer:dragPan];
+    [container addSubview:g_header];
 
-    CGFloat btnW = 34.0;
-    CGFloat btnH = 22.0;
-    CGFloat btnY = (kHeaderHeight - btnH) / 2.0;
-    CGFloat rightEdge = w - kButtonSize - 10.0;
+    g_title_label = [[UILabel alloc] initWithFrame:CGRectMake(8, 0, w - 50, kHeaderH)];
+    g_title_label.text = @"AnoHook Pro — Telemetry & Injection HUD";
+    g_title_label.textColor = [UIColor colorWithRed:0.75 green:0.93 blue:1.0 alpha:1.0];
+    g_title_label.font = [UIFont boldSystemFontOfSize:10.5];
+    [g_header addSubview:g_title_label];
 
-    g_pause_btn  = make_mini_button(CGRectMake(rightEdge - btnW * 1 - 4,  btnY, btnW, btnH), @"⏸",   @selector(onPause));
-    g_filter_btn = make_mini_button(CGRectMake(rightEdge - btnW * 2 - 8,  btnY, btnW, btnH), @"ALL", @selector(onFilter));
-    g_copy_btn   = make_mini_button(CGRectMake(rightEdge - btnW * 3 - 12, btnY, btnW, btnH), @"CPY", @selector(onCopy));
-    UIButton* clrBtn = make_mini_button(CGRectMake(rightEdge - btnW * 4 - 16, btnY, btnW, btnH), @"CLR", @selector(onClear));
+    // 2. شريط الأدوات
+    g_toolbar = [[UIView alloc] initWithFrame:CGRectMake(0, kHeaderH, w, kToolbarH)];
+    g_toolbar.backgroundColor = [UIColor colorWithRed:0.045 green:0.065 blue:0.105 alpha:1.0];
+    g_clr_btn    = make_tool_btn(@"CLR", @selector(onClear));
+    g_copy_btn   = make_tool_btn(@"CPY", @selector(onCopy));
+    g_filter_btn = make_tool_btn(@"ALL", @selector(onFilter));
+    g_pause_btn  = make_tool_btn(@"⏸",   @selector(onPause));
+    g_sel_btn    = make_tool_btn(@"SEL", @selector(onSelectToggle));
+    g_alpha_btn  = make_tool_btn(@"α",   @selector(onAlpha));
+    g_path_btn   = make_tool_btn(@"PTH", @selector(onCopyPath));
 
-    [header addSubview:g_pause_btn];
-    [header addSubview:g_filter_btn];
-    [header addSubview:g_copy_btn];
-    [header addSubview:clrBtn];
+    [g_toolbar addSubview:g_clr_btn];
+    [g_toolbar addSubview:g_copy_btn];
+    [g_toolbar addSubview:g_filter_btn];
+    [g_toolbar addSubview:g_pause_btn];
+    [g_toolbar addSubview:g_sel_btn];
+    [g_toolbar addSubview:g_alpha_btn];
+    [g_toolbar addSubview:g_path_btn];
+    [container addSubview:g_toolbar];
 
-    CGFloat titleW = MAX(60.0, CGRectGetMinX(clrBtn.frame) - 12.0);
-    UILabel* title = [[UILabel alloc] initWithFrame:CGRectMake(8, 0, titleW, kHeaderHeight)];
-    title.text = @"AnoHook — log";
-    title.textColor = [UIColor colorWithWhite:0.90 alpha:1.0];
-    title.font = [UIFont boldSystemFontOfSize:10.0];
-    title.adjustsFontSizeToFitWidth = YES;
-    title.minimumScaleFactor = 0.75;
-    [header addSubview:title];
+    // 3. شريط البحث الفوري
+    g_search_bar = [[UIView alloc] initWithFrame:CGRectMake(0, kHeaderH + kToolbarH, w, kSearchH)];
+    g_search_bar.backgroundColor = [UIColor colorWithRed:0.035 green:0.05 blue:0.08 alpha:1.0];
+    g_search_field = [[UITextField alloc] initWithFrame:CGRectMake(6, 3, w - 12, kSearchH - 6)];
+    g_search_field.backgroundColor = [UIColor colorWithRed:0.08 green:0.11 blue:0.16 alpha:1.0];
+    g_search_field.textColor = [UIColor whiteColor];
+    g_search_field.font = hud_mono_font(10.0, NO);
+    g_search_field.layer.cornerRadius = 4.0;
+    g_search_field.autocorrectionType = UITextAutocorrectionTypeNo;
+    g_search_field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    g_search_field.returnKeyType = UIReturnKeyDone;
+    g_search_field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    g_search_field.delegate = g_controls;
+    g_search_field.attributedPlaceholder = [[NSAttributedString alloc]
+        initWithString:@" Filter keyword / symbol / offset..."
+            attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.48 alpha:1.0]}];
+    [g_search_field addTarget:g_controls
+                       action:@selector(onSearchChanged:)
+             forControlEvents:UIControlEventEditingChanged];
+    [g_search_bar addSubview:g_search_field];
+    [container addSubview:g_search_bar];
 
-    UITextView* tv = [[UITextView alloc] initWithFrame:
-                      CGRectMake(4, kHeaderHeight + 2, w - 8, h - kHeaderHeight - 6)];
-    tv.backgroundColor = [UIColor clearColor];
-    tv.editable = NO;
-    tv.selectable = NO;
-    tv.scrollEnabled = YES;
-    tv.showsVerticalScrollIndicator = YES;
-    tv.indicatorStyle = UIScrollViewIndicatorStyleWhite;
-    tv.textContainerInset = UIEdgeInsetsMake(4, 4, 4, 4);
-    tv.textContainer.lineFragmentPadding = 2.0;
-    [container addSubview:tv];
+    // 4. منطقة عرض السجلات
+    g_text_view = [[UITextView alloc] initWithFrame:CGRectMake(0, 0, w, 100)];
+    g_text_view.backgroundColor = [UIColor clearColor];
+    g_text_view.editable = NO;
+    g_text_view.selectable = NO;
+    g_text_view.scrollEnabled = YES;
+    g_text_view.showsVerticalScrollIndicator = YES;
+    g_text_view.indicatorStyle = UIScrollViewIndicatorStyleWhite;
+    g_text_view.textContainerInset = UIEdgeInsetsMake(4, 4, 4, 4);
+    g_text_view.textContainer.lineFragmentPadding = 2.0;
+    [container addSubview:g_text_view];
 
-    // زر الإظهار / الإخفاء الدائري
-    UIButton* btn = [UIButton buttonWithType:UIButtonTypeCustom];
-    btn.frame = CGRectMake(CGRectGetMaxX(hudRect) - kButtonSize - 4.0,
-                           hudRect.origin.y - 2.0,
-                           kButtonSize,
-                           kButtonSize);
-    btn.backgroundColor = [UIColor colorWithRed:0.05 green:0.10 blue:0.16 alpha:0.92];
-    btn.layer.cornerRadius = kButtonSize / 2.0;
-    btn.layer.borderWidth = 1.0;
-    btn.layer.borderColor = [UIColor colorWithRed:0.30 green:0.80 blue:1.00 alpha:0.85].CGColor;
-    btn.titleLabel.font = [UIFont boldSystemFontOfSize:11.0];
-    [btn setTitle:@"×" forState:UIControlStateNormal];
-    [btn setTitleColor:[UIColor colorWithRed:0.70 green:0.95 blue:1.00 alpha:1.0]
-              forState:UIControlStateNormal];
-    btn.exclusiveTouch = YES;
-    [btn addTarget:g_controls action:@selector(onToggle) forControlEvents:UIControlEventTouchUpInside];
+    // 5. شريط الحالة والتيليمتري السفلي
+    g_status_bar = [[UIView alloc] initWithFrame:CGRectMake(0, h - kStatusH, w, kStatusH)];
+    g_status_bar.backgroundColor = [UIColor colorWithRed:0.05 green:0.08 blue:0.13 alpha:1.0];
+    g_status_label = [[UILabel alloc] initWithFrame:CGRectMake(6, 0, w - 30, kStatusH)];
+    g_status_label.textColor = [UIColor colorWithRed:0.65 green:0.85 blue:0.95 alpha:1.0];
+    g_status_label.font = hud_mono_font(8.8, NO);
+    g_status_label.adjustsFontSizeToFitWidth = YES;
+    g_status_label.minimumScaleFactor = 0.7;
+    [g_status_bar addSubview:g_status_label];
+    [container addSubview:g_status_bar];
+
+    // 6. مقبض تغيير الحجم بالزاوية السفلية اليمنى
+    g_resize_handle = [[UIView alloc] initWithFrame:CGRectMake(w - kResizeSize, h - kResizeSize, kResizeSize, kResizeSize)];
+    g_resize_handle.backgroundColor = [UIColor clearColor];
+    UILabel* grip = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, kResizeSize, kResizeSize)];
+    grip.text = @"◢";
+    grip.textAlignment = NSTextAlignmentCenter;
+    grip.font = [UIFont systemFontOfSize:13.0];
+    grip.textColor = [UIColor colorWithRed:0.35 green:0.85 blue:1.0 alpha:0.85];
+    [g_resize_handle addSubview:grip];
+    UIPanGestureRecognizer* resizePan = [[UIPanGestureRecognizer alloc] initWithTarget:g_controls
+                                                                                action:@selector(onResizeCorner:)];
+    [g_resize_handle addGestureRecognizer:resizePan];
+    [container addSubview:g_resize_handle];
+
+    // 7. زر الإظهار والإخفاء العائم
+    g_toggle_btn = [UIButton buttonWithType:UIButtonTypeCustom];
+    g_toggle_btn.backgroundColor = [UIColor colorWithRed:0.05 green:0.10 blue:0.18 alpha:0.95];
+    g_toggle_btn.layer.cornerRadius = kToggleSize / 2.0;
+    g_toggle_btn.layer.borderWidth = 1.0;
+    g_toggle_btn.layer.borderColor = [UIColor colorWithRed:0.30 green:0.82 blue:1.00 alpha:0.85].CGColor;
+    g_toggle_btn.titleLabel.font = [UIFont boldSystemFontOfSize:11.0];
+    [g_toggle_btn setTitle:@"×" forState:UIControlStateNormal];
+    [g_toggle_btn setTitleColor:[UIColor colorWithRed:0.75 green:0.95 blue:1.0 alpha:1.0]
+                       forState:UIControlStateNormal];
+    g_toggle_btn.exclusiveTouch = YES;
+    [g_toggle_btn addTarget:g_controls action:@selector(onToggle) forControlEvents:UIControlEventTouchUpInside];
 
     [win addSubview:container];
-    [win addSubview:btn];
+    [win addSubview:g_toggle_btn];
 
     g_window = win;
     g_container = container;
-    g_text_view = tv;
-    g_title_label = title;
-    g_toggle_btn = btn;
-    atomic_store(&g_window_ready, true);
+    layout_hud_subviews();
+    g_window_ready.store(true);
 
+    start_telemetry_timer();
     flush_ui_now();
 }
 
@@ -580,7 +1032,7 @@ void install_log_overlay(void) {
         build_overlay_window();
     });
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        for (int i = 0; i < 60 && !atomic_load(&g_window_ready); i++) {
+        for (int i = 0; i < 60 && !g_window_ready.load(); i++) {
             usleep(250 * 1000);
             dispatch_async(dispatch_get_main_queue(), ^{
                 build_overlay_window();
