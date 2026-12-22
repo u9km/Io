@@ -1,6 +1,7 @@
 // PatchNonJB.mm — static inline hook framework for non-jailbroken iOS
-// Uses Dobby for trampoline creation; patches Mach-O on disk so the
-// kernel loads a valid (re-signed) image without code-signing issues.
+// Fixes: framework/dylib path resolution, return semantics (nil=success),
+//        arm64e fat-binary support, in-memory cache + deferred flush
+// Uses Dobby for trampoline creation.
 
 #include "dobby.h"
 #include "PatchNonJB.h"
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <cstdint>
+#include <pthread.h>
 
 #pragma GCC diagnostic ignored "-Warc-performSelector-leaks"
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -28,7 +30,6 @@
 #define NSSENCRYPT(str) @str
 #endif
 
-// C++ declarations matching symbols in lib/libdobby.a
 int dobby_create_instrument_bridge(void *targetData);
 bool dobby_static_inline_hook(StaticInlineHookBlock *hookBlock,
                               StaticInlineHookBlock *hookBlockRVA,
@@ -42,6 +43,13 @@ bool dobby_static_inline_hook(StaticInlineHookBlock *hookBlock,
 
 #define STATIC_HOOK_CODEPAGE_SIZE PAGE_SIZE
 #define STATIC_HOOK_DATAPAGE_SIZE PAGE_SIZE
+
+// ============================================================
+// Process-wide caches (thread-safe via g_lock)
+// ============================================================
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSString*, NSMutableData*>* gCache = nil;      // fullPath -> macho data
+static NSMutableDictionary<NSString*, NSString*>* gSavePaths = nil;       // fullPath -> save path
 
 // ============================================================
 // RVA ↔ data helpers
@@ -100,9 +108,61 @@ void* rva2data(struct mach_header_64* header, uint64_t rva)
 }
 
 // ============================================================
-// Load Mach-O (extract arm64 slice from fat if needed)
+// Image path resolution
+//   - relative path with '/' → bundlePath + rel, existence-checked
+//   - basename (no '/') → walk loaded images, match basename;
+//     fallback to well-known framework/dylib patterns
+// Fixes: "anogs" → ".../Frameworks/anogs.framework/anogs"
 // ============================================================
-NSMutableData* load_macho_data(NSString* path)
+static NSString* resolve_image_path(const char* name_or_path)
+{
+    if (!name_or_path || !name_or_path[0]) return nil;
+    NSString* bundle = NSBundle.mainBundle.bundlePath;
+
+    if (strchr(name_or_path, '/')) {
+        NSString* full = [bundle stringByAppendingPathComponent:
+                          [NSString stringWithUTF8String:name_or_path]];
+        if ([NSFileManager.defaultManager fileExistsAtPath:full]) return full;
+        return nil;
+    }
+
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char* full = _dyld_get_image_name(i);
+        if (!full) continue;
+        const char* base = strrchr(full, '/');
+        if (base && strcmp(base + 1, name_or_path) == 0)
+            return [NSString stringWithUTF8String:full];
+    }
+
+    NSString* name = [NSString stringWithUTF8String:name_or_path];
+    NSArray<NSString*>* patterns = @[
+        [NSString stringWithFormat:@"Frameworks/%@.framework/%@", name, name],
+        [NSString stringWithFormat:@"Frameworks/%@.dylib", name],
+        name,
+    ];
+    for (NSString* pat in patterns) {
+        NSString* full = [bundle stringByAppendingPathComponent:pat];
+        if ([NSFileManager.defaultManager fileExistsAtPath:full]) return full;
+    }
+    return nil;
+}
+
+static NSString* relative_from_bundle(NSString* full_path)
+{
+    NSString* bundle = NSBundle.mainBundle.bundlePath;
+    if ([full_path hasPrefix:bundle]) {
+        NSString* rel = [full_path substringFromIndex:bundle.length];
+        if ([rel hasPrefix:@"/"]) rel = [rel substringFromIndex:1];
+        return rel;
+    }
+    return [full_path lastPathComponent];
+}
+
+// ============================================================
+// Load Mach-O (extract first arm64 slice from fat)
+//   accepts arm64 and arm64e (any CPU_SUBTYPE)
+// ============================================================
+static NSMutableData* load_macho_data(NSString* path)
 {
     NSMutableData* macho = [NSMutableData dataWithContentsOfFile:path];
     if (!macho) return nil;
@@ -111,17 +171,29 @@ NSMutableData* load_macho_data(NSString* path)
     if (magic == FAT_CIGAM) {
         struct fat_header* fathdr = (struct fat_header*)macho.mutableBytes;
         struct fat_arch* archdr = (struct fat_arch*)((UInt64)fathdr + sizeof(*fathdr));
-        if (NXSwapLong(fathdr->nfat_arch) != 1) return nil;
-        if (NXSwapLong(archdr->cputype) != CPU_TYPE_ARM64 || archdr->cpusubtype != 0) return nil;
-        macho = [NSMutableData dataWithData:
-                 [macho subdataWithRange:NSMakeRange(NXSwapLong(archdr->offset), NXSwapLong(archdr->size))]];
+        uint32_t n = NXSwapLong(fathdr->nfat_arch);
+        for (uint32_t i = 0; i < n; i++) {
+            if (NXSwapLong(archdr[i].cputype) == CPU_TYPE_ARM64) {
+                return [NSMutableData dataWithData:
+                        [macho subdataWithRange:NSMakeRange(
+                            NXSwapLong(archdr[i].offset),
+                            NXSwapLong(archdr[i].size))]];
+            }
+        }
+        return nil;
     } else if (magic == FAT_CIGAM_64) {
         struct fat_header* fathdr = (struct fat_header*)macho.mutableBytes;
         struct fat_arch_64* archdr = (struct fat_arch_64*)((UInt64)fathdr + sizeof(*fathdr));
-        if (NXSwapLong(fathdr->nfat_arch) != 1) return nil;
-        if (NXSwapLong(archdr->cputype) != CPU_TYPE_ARM64 || archdr->cpusubtype != 0) return nil;
-        macho = [NSMutableData dataWithData:
-                 [macho subdataWithRange:NSMakeRange(NXSwapLong(archdr->offset), NXSwapLong(archdr->size))]];
+        uint32_t n = NXSwapLong(fathdr->nfat_arch);
+        for (uint32_t i = 0; i < n; i++) {
+            if (NXSwapLong(archdr[i].cputype) == CPU_TYPE_ARM64) {
+                return [NSMutableData dataWithData:
+                        [macho subdataWithRange:NSMakeRange(
+                            NXSwapLong64(archdr[i].offset),
+                            NXSwapLong64(archdr[i].size))]];
+            }
+        }
+        return nil;
     } else if (magic != MH_MAGIC_64) {
         return nil;
     }
@@ -129,7 +201,7 @@ NSMutableData* load_macho_data(NSString* path)
 }
 
 // ============================================================
-// Append __HOOK_TEXT and __HOOK_DATA segments to the Mach-O
+// Append __HOOK_TEXT and __HOOK_DATA segments
 // ============================================================
 NSMutableData* add_hook_section(NSMutableData* macho)
 {
@@ -189,9 +261,9 @@ NSMutableData* add_hook_section(NSMutableData* macho)
         .cmdsize = sizeof(struct segment_command_64) + sizeof(struct section_64),
         .segname = {"__HOOK_DATA"},
         .vmaddr = text_seg.vmaddr + text_seg.vmsize,
-        .vmsize = STATIC_HOOK_CODEPAGE_SIZE,
+        .vmsize = STATIC_HOOK_DATAPAGE_SIZE,
         .fileoff = text_seg.fileoff + text_seg.filesize,
-        .filesize = STATIC_HOOK_CODEPAGE_SIZE,
+        .filesize = STATIC_HOOK_DATAPAGE_SIZE,
         .maxprot = VM_PROT_READ | VM_PROT_WRITE,
         .initprot = VM_PROT_READ | VM_PROT_WRITE,
         .nsects = 1,
@@ -309,22 +381,36 @@ uint64_t calc_patch_hash(uint64_t vaddr, const char* patch)
 }
 
 // ============================================================
-// InitOffsetForPatchHook — patch on disk (run 1)
+// InitOffsetForPatchHook — patch in memory (run 1)
+//   Returns nil on success, error message on failure.
+//   File is NOT written here — call FlushPatchHook() at the end.
 // ============================================================
 NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const char* patch)
 {
-    static NSMutableDictionary* gStaticInlineHookMachO = [[NSMutableDictionary alloc] init];
+    pthread_mutex_lock(&g_lock);
+    if (!gCache) {
+        gCache = [[NSMutableDictionary alloc] init];
+        gSavePaths = [[NSMutableDictionary alloc] init];
+    }
 
-    NSString* path = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:[NSString stringWithUTF8String:machoPath]];
-    NSString* newPath = gStaticInlineHookMachO[path];
-    NSMutableData* macho = nil;
+    NSString* fullPath = resolve_image_path(machoPath);
+    if (!fullPath) {
+        pthread_mutex_unlock(&g_lock);
+        return [NSString stringWithFormat:NSSENCRYPT("Can't resolve image: %s"), machoPath];
+    }
 
-    if (newPath) {
-        macho = load_macho_data(newPath);
-        if (!macho) return [NSString stringWithFormat:NSSENCRYPT("Can't find file:\n Documents/PATCH-NONJB/%s"), machoPath];
-    } else {
-        macho = load_macho_data(path);
-        if (!macho) return [NSString stringWithFormat:NSSENCRYPT("Can't read file:\n.app/%s"), machoPath];
+    NSMutableData* macho = gCache[fullPath];
+    if (!macho) {
+        macho = load_macho_data(fullPath);
+        if (!macho) {
+            pthread_mutex_unlock(&g_lock);
+            return [NSString stringWithFormat:NSSENCRYPT("Can't read file:\n%s"), fullPath.UTF8String];
+        }
+        gCache[fullPath] = macho;
+
+        NSString* rel = relative_from_bundle(fullPath);
+        gSavePaths[fullPath] = [NSString stringWithFormat:NSSENCRYPT("%@/Documents/PATCH-NONJB/%@"),
+                                NSHomeDirectory(), rel];
     }
 
     uint32_t cryptid = 0;
@@ -335,6 +421,9 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
     while (true) {
         header = (struct mach_header_64*)macho.mutableBytes;
         struct load_command* lc = (struct load_command*)((UInt64)header + sizeof(*header));
+        text_seg = NULL;
+        data_seg = NULL;
+        cryptid = 0;
         for (uint32_t i = 0; i < header->ncmds; i++) {
             if (lc->cmd == LC_SEGMENT_64) {
                 struct segment_command_64* seg = (struct segment_command_64*)lc;
@@ -343,21 +432,33 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
             }
             if (lc->cmd == LC_ENCRYPTION_INFO_64) {
                 struct encryption_info_command_64* info = (struct encryption_info_command_64*)lc;
-                if (cryptid == 0) cryptid = info->cryptid;
+                cryptid = info->cryptid;
             }
             lc = (struct load_command*)((char*)lc + lc->cmdsize);
         }
         if (text_seg && data_seg) break;
         macho = add_hook_section(macho);
-        if (!macho) return NSSENCRYPT("add_hook_section error!");
+        if (!macho) {
+            [gCache removeObjectForKey:fullPath];
+            pthread_mutex_unlock(&g_lock);
+            return NSSENCRYPT("add_hook_section error!");
+        }
+        gCache[fullPath] = macho;
     }
 
-    if (cryptid != 0) return NSSENCRYPT("this app is not decrypted!");
-    if (!text_seg || !data_seg) return NSSENCRYPT("can not parse machO file!");
+    if (cryptid != 0) {
+        [gCache removeObjectForKey:fullPath];
+        pthread_mutex_unlock(&g_lock);
+        return NSSENCRYPT("this app is not decrypted!");
+    }
 
     uint64_t funcRVA = vaddr & ~(4 - 1);
     void* funcData = rva2data(header, funcRVA);
-    if (!funcData) return NSSENCRYPT("Invalid offset!");
+    if (!funcData) {
+        [gCache removeObjectForKey:fullPath];
+        pthread_mutex_unlock(&g_lock);
+        return NSSENCRYPT("Invalid offset!");
+    }
 
     NSMutableData* patchBytes = nil;
     void* patch_bytes = NULL;
@@ -371,9 +472,14 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
         patchBytes = [[NSMutableData alloc] initWithLength:patch_size];
         patch_bytes = patchBytes.mutableBytes;
         memcpy(patch_bytes, funcData, patch_size);
-        if (!hex2bytes(patch, (uint8_t*)patch_bytes + vaddr % 4))
+        if (!hex2bytes(patch, (uint8_t*)patch_bytes + vaddr % 4)) {
+            [gCache removeObjectForKey:fullPath];
+            pthread_mutex_unlock(&g_lock);
             return NSSENCRYPT("The bytes to patch are incorrect!");
+        }
     } else if (vaddr % 4) {
+        [gCache removeObjectForKey:fullPath];
+        pthread_mutex_unlock(&g_lock);
         return NSSENCRYPT("The offset is not aligned!");
     }
 
@@ -389,15 +495,19 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
 
     for (size_t i = 0; i < STATIC_HOOK_CODEPAGE_SIZE / sizeof(StaticInlineHookBlock); i++) {
         if (hookBlock[i].hook_vaddr == funcRVA) {
-            if (patch && patch[0] && hookBlock[i].patch_hash != calc_patch_hash(vaddr, patch))
+            if (patch && patch[0] && hookBlock[i].patch_hash != calc_patch_hash(vaddr, patch)) {
+                pthread_mutex_unlock(&g_lock);
                 return NSSENCRYPT("The bytes to patch have changed, revert to original file and try again");
-            if (newPath)
-                return NSSENCRYPT("The offset is already patched");
+            }
+            // Already patched with same bytes → success
+            pthread_mutex_unlock(&g_lock);
+            return nil;
         }
 
         if (funcRVA > hookBlock[i].hook_vaddr &&
             (funcRVA < (hookBlock[i].hook_vaddr + hookBlock[i].hook_size) ||
              funcRVA < (hookBlock[i].hook_vaddr + hookBlock[i].patch_size))) {
+            pthread_mutex_unlock(&g_lock);
             return NSSENCRYPT("The offset is occupied!");
         }
 
@@ -418,11 +528,17 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
         }
     }
 
-    if (!hookBlockRVA) return NSSENCRYPT("HOOK count full!");
+    if (!hookBlockRVA) {
+        pthread_mutex_unlock(&g_lock);
+        return NSSENCRYPT("HOOK count full!");
+    }
 
     if (!dobby_static_inline_hook(hookBlock, hookBlockRVA, funcRVA, funcData,
                                   targetRVA, targetData, InstrumentBridgeRVA,
                                   patch_bytes, (int)patch_size)) {
+        // dobby may have partially modified the buffer — invalidate cache
+        [gCache removeObjectForKey:fullPath];
+        pthread_mutex_unlock(&g_lock);
         return NSSENCRYPT("can not patch the offset");
     }
 
@@ -431,30 +547,51 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
         hookBlock->patch_hash = calc_patch_hash(vaddr, patch);
     }
 
-    NSString* savePath = [NSString stringWithFormat:NSSENCRYPT("%@/Documents/PATCH-NONJB/%s"),
-                          NSHomeDirectory(), machoPath];
-    NSString* saveDir = [savePath stringByDeletingLastPathComponent];
-    [NSFileManager.defaultManager createDirectoryAtPath:saveDir
-                            withIntermediateDirectories:YES attributes:nil error:nil];
-
-    if (![macho writeToFile:savePath atomically:NO])
-        return NSSENCRYPT("can not write to files");
-
-    gStaticInlineHookMachO[path] = savePath;
-    return NSSENCRYPT("The offset has not been patched");
+    pthread_mutex_unlock(&g_lock);
+    return nil;   // success — write deferred to FlushPatchHook
 }
 
 // ============================================================
-// Runtime lookups
+// FlushPatchHook — write all cached macho data to Documents.
+// Call once at the end of the install loop.
+// Returns number of files written.
+// ============================================================
+int FlushPatchHook(void)
+{
+    pthread_mutex_lock(&g_lock);
+    int written = 0;
+    if (gCache && gSavePaths) {
+        for (NSString* fullPath in gCache) {
+            NSString* savePath = gSavePaths[fullPath];
+            if (!savePath) continue;
+            NSMutableData* macho = gCache[fullPath];
+
+            NSString* saveDir = [savePath stringByDeletingLastPathComponent];
+            [NSFileManager.defaultManager createDirectoryAtPath:saveDir
+                                    withIntermediateDirectories:YES
+                                                     attributes:nil
+                                                          error:nil];
+
+            if ([macho writeToFile:savePath atomically:NO]) written++;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return written;
+}
+
+// ============================================================
+// Runtime lookups — resolve basename to loaded image
 // ============================================================
 void* find_module_by_path(const char* machoPath)
 {
-    NSString* path = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:[NSString stringWithUTF8String:machoPath]];
+    NSString* full = resolve_image_path(machoPath);
+    if (!full) return NULL;
+
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const char* fpath = _dyld_get_image_name(i);
-        void* baseaddr = (void*)_dyld_get_image_header(i);
-        if ([path isEqualToString:[NSString stringWithUTF8String:fpath]])
-            return baseaddr;
+        if (!fpath) continue;
+        if ([full isEqualToString:[NSString stringWithUTF8String:fpath]])
+            return (void*)_dyld_get_image_header(i);
     }
     return NULL;
 }
