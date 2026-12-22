@@ -1,21 +1,11 @@
 // self_hide.mm — deep hide this dylib from dyld, dladdr, vm_region, ObjC runtime
 // Layers:
-//   1. scrub Mach-O LC_ID_DYLIB (on-disk-ish header)
-//   2. scrub image path string (covers _dyld_get_image_name, dladdr.dli_fname,
-//      _dyld_get_all_image_infos.infoArray[i].imageFilePath)
-//   3. scrub ObjC class names (PassthroughWindow, AnoHookButtonTarget)
-//   4. remove our entry from dyld_all_image_infos.infoArray (swap with last,
-//      decrement count) — covers _dyld_image_count + _dyld_get_image_* + friends
+//   1. scrub Mach-O LC_ID_DYLIB
+//   2. scrub image path string (dyld image list, dladdr.dli_fname, infoArray)
+//   3. scrub ObjC class names
+//   4. remove our entry from dyld_all_image_infos.infoArray (swap-with-last)
 //   5. hook dladdr: for our addresses return fake libSystem info
-//   6. hook vm_region_64 / vm_region_recurse_64 / mach_vm_region_recurse:
-//      skip our segments when caller walks regions
-//
-// DobbyHook is declared weak — if not in libdobby.a, hooks 5-6 skip silently.
-// Remaining gaps:
-//   - __TEXT contents (direct mmap/read)
-//   - code signature (kernel-enforced)
-//   - memory pages still exist (just not enumerated)
-//   - dli_fbase range check if anti-cheat found the address elsewhere
+//   6. hook vm_region_64 / recurse variants: skip our segments
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -28,7 +18,6 @@
 #include <string.h>
 #include <stdint.h>
 
-// Weak — links to NULL if absent
 extern "C" int DobbyHook(void* address, void* replace_func, void** origin_func)
     __attribute__((weak));
 
@@ -145,7 +134,7 @@ static bool scrub_our_path(void) {
         make_writable((void*)path, old_len + 1);
         memcpy((void*)path, fake, fake_len);
         if (fake_len < old_len)
-            memset((void*)path + fake_len, 0, old_len - fake_len);
+            memset((char*)path + fake_len, 0, old_len - fake_len);
         ((char*)path)[fake_len] = '\0';
         return true;
     }
@@ -165,12 +154,11 @@ static void scrub_class_name(const char* old_name, const char* new_name) {
     make_writable((void*)name, old_len + 1);
     memcpy((void*)name, new_name, new_len);
     if (new_len < old_len)
-        memset((void*)name + new_len, 0, old_len - new_len);
+        memset((char*)name + new_len, 0, old_len - new_len);
 }
 
 // ============================================================
-// 4. Remove from dyld_all_image_infos.infoArray (swap with last)
-//    Preserves anogs and every other image.
+// 4. Remove from dyld_all_image_infos.infoArray
 // ============================================================
 struct dai_image_info {
     const struct mach_header* imageLoadAddress;
@@ -239,7 +227,7 @@ static int my_dladdr(const void* addr, Dl_info* info) {
 }
 
 // ============================================================
-// 6. Hook vm_region_64 / recurse variants — skip our segments
+// 6. Hook vm_region_64 / recurse variants
 // ============================================================
 static kern_return_t my_vm_region_64(
     vm_map_t task, vm_address_t* addr, vm_size_t* size,
@@ -287,7 +275,7 @@ static kern_return_t my_mach_vm_region_recurse(
 }
 
 // ============================================================
-// Install hooks — no-op if DobbyHook weak is unresolved
+// Install hooks
 // ============================================================
 static void install_detection_hooks(void) {
     if (!DobbyHook) return;
