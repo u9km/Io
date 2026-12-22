@@ -1,5 +1,6 @@
-// ano_hook.mm — patch-only anogs + AnoSDK + imports + auto-discovery
-// has_hook_data() guard restored — skip disk writes on patched run (run 2).
+// ano_hook.mm — patch-only: 14 known + auto-discovered + AnoSDK + imports
+// All in patch mode (`ret` for internal, `movz x0,#0; ret` for exports/imports).
+// No hook mode → no NULL target_replace → no crash.
 
 #import <Foundation/Foundation.h>
 #import "PatchNonJB.h"
@@ -15,6 +16,9 @@
 #include <string.h>
 #include <stdint.h>
 
+extern "C" void rm_set_patch_count(uint32_t n);
+extern "C" void rm_alert(const char* msg);
+
 static const char* PATCH_RET  = "C0035FD6";
 static const char* PATCH_ZERO = "000080D2C0035FD6";
 
@@ -26,7 +30,6 @@ struct Slot {
 };
 static Slot g_slots[512];
 static int  g_slot_n = 0;
-static volatile bool g_patched_ok = false;
 
 static int add_slot(uint64_t rva, const char* image, const char* tag, const char* patch) {
     rva &= ~3ULL;
@@ -41,6 +44,9 @@ static int add_slot(uint64_t rva, const char* image, const char* tag, const char
     return 1;
 }
 
+// ============================================================
+// 14 known anogs offsets — ChaCha20
+// ============================================================
 static void decrypt_known(void) {
     uint32_t known[kOffsetsCount];
     memcpy(known, kEncOffsets, sizeof(known));
@@ -50,29 +56,9 @@ static void decrypt_known(void) {
     memset(known, 0, sizeof(known));
 }
 
-static bool has_hook_data(void) {
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-        const char* path = _dyld_get_image_name(i);
-        if (!path) continue;
-        if (strncmp(path, "/usr/lib/", 9) == 0) continue;
-        if (strncmp(path, "/System/", 8) == 0) continue;
-        const struct mach_header_64* hdr =
-            (const struct mach_header_64*)_dyld_get_image_header(i);
-        if (!hdr || hdr->magic != MH_MAGIC_64) continue;
-        const struct load_command* cmd = (const struct load_command*)(hdr + 1);
-        for (uint32_t j = 0; j < hdr->ncmds; j++) {
-            if (cmd->cmd == LC_SEGMENT_64) {
-                const struct segment_command_64* seg =
-                    (const struct segment_command_64*)cmd;
-                if (strcmp(seg->segname, "__HOOK_DATA") == 0) return true;
-            }
-            cmd = (const struct load_command*)((const char*)cmd + cmd->cmdsize);
-        }
-    }
-    return false;
-}
-
+// ============================================================
 // Runtime stub scan
+// ============================================================
 static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
                               uint64_t* out, int max_out)
 {
@@ -143,7 +129,9 @@ static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
     return found;
 }
 
+// ============================================================
 // Disk Mach-O scanner
+// ============================================================
 struct StubSec { uint64_t vmaddr; uint32_t count; uint32_t stub_size; uint32_t ind_base; };
 struct StrSec  { uint64_t addr; uint64_t size; uint64_t offset; };
 struct MachO {
@@ -416,20 +404,15 @@ static void discover_patch_targets(void) {
             add_slot(rvas[k], "ShadowTrackerExtra", kAnoSDKNames[i], PATCH_ZERO);
     }
 
-    HUDLog('I', "discovery: %d str + %d stub -> %d slots",
+    HUDLog(HUD_INFO, "discovery: %d str + %d stub → %d slots",
            str_hits, stub_hits, g_slot_n);
 }
 
 static void install_all(void) {
-    if (has_hook_data()) {
-        HUDLog('O', "===== patched run -- skipping disk writes =====");
-        return;
-    }
-
     decrypt_known();
     discover_patch_targets();
 
-    HUDLog('I', "install: %d total slots", g_slot_n);
+    HUDLog(HUD_INFO, "install: %d total slots", g_slot_n);
 
     int ok = 0, fail = 0;
     for (int i = 0; i < g_slot_n; i++) {
@@ -440,19 +423,19 @@ static void install_all(void) {
             ok++;
         } else {
             fail++;
-            HUDLog('E', "FAIL [%s] 0x%llx [%s] -- %s",
+            HUDLog(HUD_ERR, "FAIL [%s] 0x%llx [%s] -- %s",
                    g_slots[i].image, g_slots[i].rva,
                    g_slots[i].tag, res.UTF8String);
         }
     }
 
     int flushed = FlushPatchHook();
-    g_patched_ok = (ok > 0);
+    rm_set_patch_count(ok);
 
-    HUDLog(ok > 0 ? 'O' : 'W',
+    HUDLog(ok > 0 ? HUD_OK : HUD_WARN,
            "===== patched=%d failed=%d flushed=%d =====",
            ok, fail, flushed);
-    if (ok > 0) HUDLog('W', "RESTART REQUIRED");
+    if (ok > 0) HUDLog(HUD_WARN, "RESTART REQUIRED");
 }
 
 extern "C" void install_anosdk_hooks(void) {
@@ -474,12 +457,8 @@ extern "C" void install_anosdk_hooks(void) {
     });
 }
 
-extern "C" bool anosdk_hooks_active(void) {
-    return g_patched_ok || has_hook_data();
-}
-
 extern "C" void anosdk_force_restart(void) {
-    HUDLog('W', "force exit");
+    HUDLog(HUD_WARN, "force exit");
     exit(0);
 }
 
