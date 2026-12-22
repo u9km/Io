@@ -1,21 +1,21 @@
-// main.mm — dylib entry, runs early via both +load and constructor
+// main.mm — dylib entry, deferred to after dyld finishes loading
+// Removed +load: it runs during dyld image loading, before dependent images
+// finish — dispatching dobby/Mach-O ops at that point races with dyld and
+// triggers an immediate SIGSEGV/SIGBUS.
+// Constructor + 1.5s delay gives dyld and early app init time to settle.
+
 #import <Foundation/Foundation.h>
-#import <UIKit/UIKit.h>
 #import "ano_hook.h"
+#include <dispatch/dispatch.h>
 
-// +load runs before constructors; catches SDK if SDK dylib loads after
-@interface _AHLoader : NSObject @end
-@implementation _AHLoader
-+ (void)load {
-    install_anosdk_hooks();
-}
-@end
-
-// Constructor as backup — runs before main()
-__attribute__((constructor(101)))
+__attribute__((constructor))
 static void mod_ctor(void) {
     @autoreleasepool {
-        // +load may have run already; install_anosdk_hooks is idempotent
-        install_anosdk_hooks();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                install_anosdk_hooks();
+            }
+        });
     }
 }
