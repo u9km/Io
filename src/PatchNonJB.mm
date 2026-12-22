@@ -1,14 +1,4 @@
 // PatchNonJB.mm — static inline hook framework for non-jailbroken iOS
-// Changes over the original:
-//   * nil = success (was: any NSString = success; could not distinguish)
-//   * deferred flush via FlushPatchHook() — one disk write per image,
-//     not per patch (kills ~1.5GB redundant I/O on a 50MB binary)
-//   * thread-safe cache guarded by pthread_mutex
-//   * resolve_image_path handles basename ("anogs"), framework path
-//     ("Frameworks/anogs.framework/anogs" / "anogs.dylib"), and absolute
-//   * fat binaries: accept ARM64 + ARM64E, correct 64-bit fat_arch_64
-//   * add_hook_section: re-fetches buffer pointers after replaceBytes
-//     (NSMutableData can reallocate) and saves sizes before appends
 
 #include "dobby.h"
 #include "PatchNonJB.h"
@@ -37,7 +27,6 @@
 #define NSSENCRYPT(str) @str
 #endif
 
-// C++ declarations matching symbols in lib/libdobby.a
 int dobby_create_instrument_bridge(void *targetData);
 bool dobby_static_inline_hook(StaticInlineHookBlock *hookBlock,
                               StaticInlineHookBlock *hookBlockRVA,
@@ -52,12 +41,9 @@ bool dobby_static_inline_hook(StaticInlineHookBlock *hookBlock,
 #define STATIC_HOOK_CODEPAGE_SIZE PAGE_SIZE
 #define STATIC_HOOK_DATAPAGE_SIZE PAGE_SIZE
 
-// ============================================================
-// Process-wide cache — guarded by g_lock
-// ============================================================
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static NSMutableDictionary<NSString*, NSMutableData*>* gCache = nil;      // fullPath -> macho
-static NSMutableDictionary<NSString*, NSString*>*      gSavePaths = nil; // fullPath -> save path
+static NSMutableDictionary<NSString*, NSMutableData*>* gCache = nil;
+static NSMutableDictionary<NSString*, NSString*>*      gSavePaths = nil;
 
 static void ensure_cache(void)
 {
@@ -68,7 +54,7 @@ static void ensure_cache(void)
 }
 
 // ============================================================
-// RVA ↔ data helpers
+// RVA <-> data helpers
 // ============================================================
 uint64_t va2rva(struct mach_header_64* header, uint64_t va)
 {
@@ -125,10 +111,6 @@ void* rva2data(struct mach_header_64* header, uint64_t rva)
 
 // ============================================================
 // Image path resolution
-//   - absolute path → use as-is
-//   - relative with '/' → bundle + rel, existence-checked
-//   - basename → match loaded images (name or name.dylib);
-//     fallback to bundle patterns (Framework / Frameworks/*.dylib)
 // ============================================================
 static NSString* resolve_image_path(const char* name_or_path)
 {
@@ -187,8 +169,7 @@ static NSString* relative_from_bundle(NSString* full_path)
 }
 
 // ============================================================
-// Load Mach-O (extract first ARM64 slice from fat, if needed)
-// Accepts arm64 and arm64e — checks CPU_TYPE only, not subtype.
+// Load Mach-O (first ARM64 slice from fat, if needed)
 // ============================================================
 NSMutableData* load_macho_data(NSString* path)
 {
@@ -232,7 +213,7 @@ NSMutableData* load_macho_data(NSString* path)
 }
 
 // ============================================================
-// Append __HOOK_TEXT and __HOOK_DATA segments
+// Append __HOOK_TEXT and __HOOK_DATA
 // ============================================================
 NSMutableData* add_hook_section(NSMutableData* macho)
 {
@@ -270,7 +251,6 @@ NSMutableData* add_hook_section(NSMutableData* macho)
     uint32_t orig_ncmds = header->ncmds;
     uint32_t orig_sizeofcmds = header->sizeofcmds;
 
-    // Snapshot load commands BEFORE we mutate anything.
     unsigned char* cmds = (unsigned char*)malloc(orig_sizeofcmds);
     memcpy(cmds, (unsigned char*)header + sizeof(*header), orig_sizeofcmds);
 
@@ -279,7 +259,6 @@ NSMutableData* add_hook_section(NSMutableData* macho)
 
     [macho replaceBytesInRange:linkedit_range withBytes:nil length:0];
 
-    // Re-fetch header after possible buffer reallocation.
     header = (struct mach_header_64*)macho.mutableBytes;
 
     struct segment_command_64 text_seg = {
@@ -387,7 +366,6 @@ NSMutableData* add_hook_section(NSMutableData* macho)
     if (min_section_offset < (sizeof(struct mach_header_64) + header->sizeofcmds))
         return nil;
 
-    // Save sizes BEFORE appends — appends may reallocate the buffer.
     uint64_t text_vmsize = text_seg.vmsize;
     uint64_t data_vmsize = data_seg.vmsize;
 
@@ -430,9 +408,7 @@ uint64_t calc_patch_hash(uint64_t vaddr, const char* patch)
 }
 
 // ============================================================
-// InitOffsetForPatchHook — patch in memory (run 1)
-//   Returns nil on success, error message on failure.
-//   File write is deferred to FlushPatchHook().
+// InitOffsetForPatchHook
 // ============================================================
 NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const char* patch)
 {
@@ -550,7 +526,6 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
                 pthread_mutex_unlock(&g_lock);
                 return NSSENCRYPT("The bytes to patch have changed, revert to original file and try again");
             }
-            // Already patched with the same parameters — idempotent success.
             pthread_mutex_unlock(&g_lock);
             return nil;
         }
@@ -598,12 +573,11 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
     }
 
     pthread_mutex_unlock(&g_lock);
-    return nil;   // success
+    return nil;
 }
 
 // ============================================================
-// FlushPatchHook — write all cached, patched machos to Documents.
-// Call once at the end of the install loop.
+// FlushPatchHook
 // ============================================================
 int FlushPatchHook(void)
 {
