@@ -1,7 +1,14 @@
 // PatchNonJB.mm — static inline hook framework for non-jailbroken iOS
-// Fixes: framework/dylib path resolution, return semantics (nil=success),
-//        arm64e fat-binary support, in-memory cache + deferred flush
-// Uses Dobby for trampoline creation.
+// Changes over the original:
+//   * nil = success (was: any NSString = success; could not distinguish)
+//   * deferred flush via FlushPatchHook() — one disk write per image,
+//     not per patch (kills ~1.5GB redundant I/O on a 50MB binary)
+//   * thread-safe cache guarded by pthread_mutex
+//   * resolve_image_path handles basename ("anogs"), framework path
+//     ("Frameworks/anogs.framework/anogs" / "anogs.dylib"), and absolute
+//   * fat binaries: accept ARM64 + ARM64E, correct 64-bit fat_arch_64
+//   * add_hook_section: re-fetches buffer pointers after replaceBytes
+//     (NSMutableData can reallocate) and saves sizes before appends
 
 #include "dobby.h"
 #include "PatchNonJB.h"
@@ -12,10 +19,10 @@
 #include <mach-o/dyld.h>
 #include <mach/vm_page_size.h>
 #include <Foundation/Foundation.h>
+#include <pthread.h>
 #include <cstring>
 #include <cstdlib>
 #include <cstdint>
-#include <pthread.h>
 
 #pragma GCC diagnostic ignored "-Warc-performSelector-leaks"
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -30,6 +37,7 @@
 #define NSSENCRYPT(str) @str
 #endif
 
+// C++ declarations matching symbols in lib/libdobby.a
 int dobby_create_instrument_bridge(void *targetData);
 bool dobby_static_inline_hook(StaticInlineHookBlock *hookBlock,
                               StaticInlineHookBlock *hookBlockRVA,
@@ -45,11 +53,19 @@ bool dobby_static_inline_hook(StaticInlineHookBlock *hookBlock,
 #define STATIC_HOOK_DATAPAGE_SIZE PAGE_SIZE
 
 // ============================================================
-// Process-wide caches (thread-safe via g_lock)
+// Process-wide cache — guarded by g_lock
 // ============================================================
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static NSMutableDictionary<NSString*, NSMutableData*>* gCache = nil;      // fullPath -> macho data
-static NSMutableDictionary<NSString*, NSString*>* gSavePaths = nil;       // fullPath -> save path
+static NSMutableDictionary<NSString*, NSMutableData*>* gCache = nil;      // fullPath -> macho
+static NSMutableDictionary<NSString*, NSString*>*      gSavePaths = nil; // fullPath -> save path
+
+static void ensure_cache(void)
+{
+    if (!gCache) {
+        gCache = [[NSMutableDictionary alloc] init];
+        gSavePaths = [[NSMutableDictionary alloc] init];
+    }
+}
 
 // ============================================================
 // RVA ↔ data helpers
@@ -109,15 +125,21 @@ void* rva2data(struct mach_header_64* header, uint64_t rva)
 
 // ============================================================
 // Image path resolution
-//   - relative path with '/' → bundlePath + rel, existence-checked
-//   - basename (no '/') → walk loaded images, match basename;
-//     fallback to well-known framework/dylib patterns
-// Fixes: "anogs" → ".../Frameworks/anogs.framework/anogs"
+//   - absolute path → use as-is
+//   - relative with '/' → bundle + rel, existence-checked
+//   - basename → match loaded images (name or name.dylib);
+//     fallback to bundle patterns (Framework / Frameworks/*.dylib)
 // ============================================================
 static NSString* resolve_image_path(const char* name_or_path)
 {
     if (!name_or_path || !name_or_path[0]) return nil;
     NSString* bundle = NSBundle.mainBundle.bundlePath;
+
+    if (name_or_path[0] == '/') {
+        NSString* full = [NSString stringWithUTF8String:name_or_path];
+        if ([NSFileManager.defaultManager fileExistsAtPath:full]) return full;
+        return nil;
+    }
 
     if (strchr(name_or_path, '/')) {
         NSString* full = [bundle stringByAppendingPathComponent:
@@ -126,11 +148,16 @@ static NSString* resolve_image_path(const char* name_or_path)
         return nil;
     }
 
+    size_t nlen = strlen(name_or_path);
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const char* full = _dyld_get_image_name(i);
         if (!full) continue;
         const char* base = strrchr(full, '/');
-        if (base && strcmp(base + 1, name_or_path) == 0)
+        base = base ? base + 1 : full;
+        if (strcmp(base, name_or_path) == 0)
+            return [NSString stringWithUTF8String:full];
+        if (strncmp(base, name_or_path, nlen) == 0 &&
+            strcmp(base + nlen, ".dylib") == 0)
             return [NSString stringWithUTF8String:full];
     }
 
@@ -138,6 +165,7 @@ static NSString* resolve_image_path(const char* name_or_path)
     NSArray<NSString*>* patterns = @[
         [NSString stringWithFormat:@"Frameworks/%@.framework/%@", name, name],
         [NSString stringWithFormat:@"Frameworks/%@.dylib", name],
+        [NSString stringWithFormat:@"Frameworks/%@", name],
         name,
     ];
     for (NSString* pat in patterns) {
@@ -159,45 +187,48 @@ static NSString* relative_from_bundle(NSString* full_path)
 }
 
 // ============================================================
-// Load Mach-O (extract first arm64 slice from fat)
-//   accepts arm64 and arm64e (any CPU_SUBTYPE)
+// Load Mach-O (extract first ARM64 slice from fat, if needed)
+// Accepts arm64 and arm64e — checks CPU_TYPE only, not subtype.
 // ============================================================
-static NSMutableData* load_macho_data(NSString* path)
+NSMutableData* load_macho_data(NSString* path)
 {
     NSMutableData* macho = [NSMutableData dataWithContentsOfFile:path];
     if (!macho) return nil;
 
     UInt32 magic = *(uint32_t*)macho.mutableBytes;
+
     if (magic == FAT_CIGAM) {
         struct fat_header* fathdr = (struct fat_header*)macho.mutableBytes;
         struct fat_arch* archdr = (struct fat_arch*)((UInt64)fathdr + sizeof(*fathdr));
-        uint32_t n = NXSwapLong(fathdr->nfat_arch);
-        for (uint32_t i = 0; i < n; i++) {
-            if (NXSwapLong(archdr[i].cputype) == CPU_TYPE_ARM64) {
+        uint32_t nfat = __builtin_bswap32(fathdr->nfat_arch);
+        for (uint32_t i = 0; i < nfat; i++) {
+            if (__builtin_bswap32(archdr[i].cputype) == CPU_TYPE_ARM64) {
+                uint32_t off = __builtin_bswap32(archdr[i].offset);
+                uint32_t sz  = __builtin_bswap32(archdr[i].size);
                 return [NSMutableData dataWithData:
-                        [macho subdataWithRange:NSMakeRange(
-                            NXSwapLong(archdr[i].offset),
-                            NXSwapLong(archdr[i].size))]];
+                        [macho subdataWithRange:NSMakeRange(off, sz)]];
             }
         }
-        return nil;
-    } else if (magic == FAT_CIGAM_64) {
-        struct fat_header* fathdr = (struct fat_header*)macho.mutableBytes;
-        struct fat_arch_64* archdr = (struct fat_arch_64*)((UInt64)fathdr + sizeof(*fathdr));
-        uint32_t n = NXSwapLong(fathdr->nfat_arch);
-        for (uint32_t i = 0; i < n; i++) {
-            if (NXSwapLong(archdr[i].cputype) == CPU_TYPE_ARM64) {
-                return [NSMutableData dataWithData:
-                        [macho subdataWithRange:NSMakeRange(
-                            NXSwapLong64(archdr[i].offset),
-                            NXSwapLong64(archdr[i].size))]];
-            }
-        }
-        return nil;
-    } else if (magic != MH_MAGIC_64) {
         return nil;
     }
-    return macho;
+
+    if (magic == FAT_CIGAM_64) {
+        struct fat_header* fathdr = (struct fat_header*)macho.mutableBytes;
+        struct fat_arch_64* archdr = (struct fat_arch_64*)((UInt64)fathdr + sizeof(*fathdr));
+        uint32_t nfat = __builtin_bswap32(fathdr->nfat_arch);
+        for (uint32_t i = 0; i < nfat; i++) {
+            if (__builtin_bswap32(archdr[i].cputype) == CPU_TYPE_ARM64) {
+                uint64_t off = __builtin_bswap64(archdr[i].offset);
+                uint64_t sz  = __builtin_bswap64(archdr[i].size);
+                return [NSMutableData dataWithData:
+                        [macho subdataWithRange:NSMakeRange(off, sz)]];
+            }
+        }
+        return nil;
+    }
+
+    if (magic == MH_MAGIC_64) return macho;
+    return nil;
 }
 
 // ============================================================
@@ -209,16 +240,23 @@ NSMutableData* add_hook_section(NSMutableData* macho)
 
     uint64_t vm_end = 0;
     uint64_t min_section_offset = 0;
-    struct segment_command_64* linkedit_seg = NULL;
+    uint64_t linkedit_cmd_offset = 0;
+    uint64_t linkedit_fileoff = 0;
+    uint64_t linkedit_filesize = 0;
+    bool     found_linkedit = false;
 
     struct load_command* lc = (struct load_command*)((UInt64)header + sizeof(*header));
     for (uint32_t i = 0; i < header->ncmds; i++) {
         if (lc->cmd == LC_SEGMENT_64) {
             struct segment_command_64* seg = (struct segment_command_64*)lc;
-            if (strcmp(seg->segname, SEG_LINKEDIT) == 0)
-                linkedit_seg = seg;
-            else if (seg->vmsize && vm_end < (seg->vmaddr + seg->vmsize))
+            if (strcmp(seg->segname, SEG_LINKEDIT) == 0) {
+                linkedit_cmd_offset = (uint64_t)seg - ((uint64_t)header + sizeof(*header));
+                linkedit_fileoff = seg->fileoff;
+                linkedit_filesize = seg->filesize;
+                found_linkedit = true;
+            } else if (seg->vmsize && vm_end < (seg->vmaddr + seg->vmsize)) {
                 vm_end = seg->vmaddr + seg->vmsize;
+            }
 
             struct section_64* sec = (struct section_64*)((uint64_t)seg + sizeof(*seg));
             for (uint32_t j = 0; j < seg->nsects; j++)
@@ -227,82 +265,89 @@ NSMutableData* add_hook_section(NSMutableData* macho)
         }
         lc = (struct load_command*)((char*)lc + lc->cmdsize);
     }
-    if (!min_section_offset || !vm_end || !linkedit_seg) return nil;
+    if (!found_linkedit || !min_section_offset || !vm_end) return nil;
 
-    NSRange linkedit_range = NSMakeRange(linkedit_seg->fileoff, linkedit_seg->filesize);
+    uint32_t orig_ncmds = header->ncmds;
+    uint32_t orig_sizeofcmds = header->sizeofcmds;
+
+    // Snapshot load commands BEFORE we mutate anything.
+    unsigned char* cmds = (unsigned char*)malloc(orig_sizeofcmds);
+    memcpy(cmds, (unsigned char*)header + sizeof(*header), orig_sizeofcmds);
+
+    NSRange linkedit_range = NSMakeRange(linkedit_fileoff, linkedit_filesize);
     NSData* linkedit_data = [macho subdataWithRange:linkedit_range];
+
     [macho replaceBytesInRange:linkedit_range withBytes:nil length:0];
 
+    // Re-fetch header after possible buffer reallocation.
+    header = (struct mach_header_64*)macho.mutableBytes;
+
     struct segment_command_64 text_seg = {
-        .cmd = LC_SEGMENT_64,
-        .cmdsize = sizeof(struct segment_command_64) + sizeof(struct section_64),
-        .segname = {"__HOOK_TEXT"},
-        .vmaddr = vm_end,
-        .vmsize = STATIC_HOOK_CODEPAGE_SIZE,
-        .fileoff = macho.length,
+        .cmd      = LC_SEGMENT_64,
+        .cmdsize  = sizeof(struct segment_command_64) + sizeof(struct section_64),
+        .segname  = {"__HOOK_TEXT"},
+        .vmaddr   = vm_end,
+        .vmsize   = STATIC_HOOK_CODEPAGE_SIZE,
+        .fileoff  = macho.length,
         .filesize = STATIC_HOOK_CODEPAGE_SIZE,
-        .maxprot = VM_PROT_READ | VM_PROT_EXECUTE,
+        .maxprot  = VM_PROT_READ | VM_PROT_EXECUTE,
         .initprot = VM_PROT_READ | VM_PROT_EXECUTE,
-        .nsects = 1,
-        .flags = 0
+        .nsects   = 1,
+        .flags    = 0
     };
     struct section_64 text_sec = {
         .sectname = {"__hook_text"},
-        .segname = {"__HOOK_TEXT"},
-        .addr = text_seg.vmaddr,
-        .size = text_seg.vmsize,
-        .offset = (uint32_t)text_seg.fileoff,
-        .align = 0, .reloff = 0, .nreloc = 0,
-        .flags = S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS,
+        .segname  = {"__HOOK_TEXT"},
+        .addr     = text_seg.vmaddr,
+        .size     = text_seg.vmsize,
+        .offset   = (uint32_t)text_seg.fileoff,
+        .align    = 0, .reloff = 0, .nreloc = 0,
+        .flags    = S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS,
         .reserved1 = 0, .reserved2 = 0, .reserved3 = 0
     };
     struct segment_command_64 data_seg = {
-        .cmd = LC_SEGMENT_64,
-        .cmdsize = sizeof(struct segment_command_64) + sizeof(struct section_64),
-        .segname = {"__HOOK_DATA"},
-        .vmaddr = text_seg.vmaddr + text_seg.vmsize,
-        .vmsize = STATIC_HOOK_DATAPAGE_SIZE,
-        .fileoff = text_seg.fileoff + text_seg.filesize,
+        .cmd      = LC_SEGMENT_64,
+        .cmdsize  = sizeof(struct segment_command_64) + sizeof(struct section_64),
+        .segname  = {"__HOOK_DATA"},
+        .vmaddr   = text_seg.vmaddr + text_seg.vmsize,
+        .vmsize   = STATIC_HOOK_DATAPAGE_SIZE,
+        .fileoff  = text_seg.fileoff + text_seg.filesize,
         .filesize = STATIC_HOOK_DATAPAGE_SIZE,
-        .maxprot = VM_PROT_READ | VM_PROT_WRITE,
+        .maxprot  = VM_PROT_READ | VM_PROT_WRITE,
         .initprot = VM_PROT_READ | VM_PROT_WRITE,
-        .nsects = 1,
-        .flags = 0
+        .nsects   = 1,
+        .flags    = 0
     };
     struct section_64 data_sec = {
         .sectname = {"__hook_data"},
-        .segname = {"__HOOK_DATA"},
-        .addr = data_seg.vmaddr,
-        .size = data_seg.vmsize,
-        .offset = (uint32_t)data_seg.fileoff,
-        .align = 0, .reloff = 0, .nreloc = 0,
-        .flags = 0,
+        .segname  = {"__HOOK_DATA"},
+        .addr     = data_seg.vmaddr,
+        .size     = data_seg.vmsize,
+        .offset   = (uint32_t)data_seg.fileoff,
+        .align    = 0, .reloff = 0, .nreloc = 0,
+        .flags    = 0,
         .reserved1 = 0, .reserved2 = 0, .reserved3 = 0
     };
 
-    uint64_t linkedit_cmd_offset = (uint64_t)linkedit_seg - ((uint64_t)header + sizeof(*header));
-    unsigned char* cmds = (unsigned char*)malloc(header->sizeofcmds);
-    memcpy(cmds, (unsigned char*)header + sizeof(*header), header->sizeofcmds);
     unsigned char* patch = (unsigned char*)header + sizeof(*header) + linkedit_cmd_offset;
-
     memcpy(patch, &text_seg, sizeof(text_seg)); patch += sizeof(text_seg);
     memcpy(patch, &text_sec, sizeof(text_sec)); patch += sizeof(text_sec);
     memcpy(patch, &data_seg, sizeof(data_seg)); patch += sizeof(data_seg);
     memcpy(patch, &data_sec, sizeof(data_sec)); patch += sizeof(data_sec);
-    memcpy(patch, cmds + linkedit_cmd_offset, header->sizeofcmds - linkedit_cmd_offset);
+    memcpy(patch, cmds + linkedit_cmd_offset, orig_sizeofcmds - linkedit_cmd_offset);
     free(cmds);
 
-    linkedit_seg = (struct segment_command_64*)patch;
-    header->ncmds += 2;
-    header->sizeofcmds += text_seg.cmdsize + data_seg.cmdsize;
+    struct segment_command_64* linkedit_seg = (struct segment_command_64*)patch;
+    header->ncmds = orig_ncmds + 2;
+    header->sizeofcmds = orig_sizeofcmds + text_seg.cmdsize + data_seg.cmdsize;
 
     linkedit_seg->fileoff = macho.length + text_seg.filesize + data_seg.filesize;
     linkedit_seg->vmaddr  = vm_end + text_seg.vmsize + data_seg.vmsize;
 
+    uint64_t fixoffset = text_seg.filesize + data_seg.filesize;
     struct load_command* load_cmd = (struct load_command*)((uint64_t)header + sizeof(*header));
     for (uint32_t i = 0; i < header->ncmds;
          i++, load_cmd = (struct load_command*)((uint64_t)load_cmd + load_cmd->cmdsize)) {
-        uint64_t fixoffset = text_seg.filesize + data_seg.filesize;
         switch (load_cmd->cmd) {
             case LC_DYLD_INFO:
             case LC_DYLD_INFO_ONLY: {
@@ -342,14 +387,18 @@ NSMutableData* add_hook_section(NSMutableData* macho)
     if (min_section_offset < (sizeof(struct mach_header_64) + header->sizeofcmds))
         return nil;
 
-    unsigned char* codepage = (unsigned char*)malloc(text_seg.vmsize);
-    memset(codepage, 0xFF, text_seg.vmsize);
-    [macho appendBytes:codepage length:text_seg.vmsize];
+    // Save sizes BEFORE appends — appends may reallocate the buffer.
+    uint64_t text_vmsize = text_seg.vmsize;
+    uint64_t data_vmsize = data_seg.vmsize;
+
+    unsigned char* codepage = (unsigned char*)malloc(text_vmsize);
+    memset(codepage, 0xFF, text_vmsize);
+    [macho appendBytes:codepage length:text_vmsize];
     free(codepage);
 
-    unsigned char* datapage = (unsigned char*)malloc(data_seg.vmsize);
-    memset(datapage, 0, data_seg.vmsize);
-    [macho appendBytes:datapage length:data_seg.vmsize];
+    unsigned char* datapage = (unsigned char*)malloc(data_vmsize);
+    memset(datapage, 0, data_vmsize);
+    [macho appendBytes:datapage length:data_vmsize];
     free(datapage);
 
     [macho appendData:linkedit_data];
@@ -383,15 +432,12 @@ uint64_t calc_patch_hash(uint64_t vaddr, const char* patch)
 // ============================================================
 // InitOffsetForPatchHook — patch in memory (run 1)
 //   Returns nil on success, error message on failure.
-//   File is NOT written here — call FlushPatchHook() at the end.
+//   File write is deferred to FlushPatchHook().
 // ============================================================
 NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const char* patch)
 {
     pthread_mutex_lock(&g_lock);
-    if (!gCache) {
-        gCache = [[NSMutableDictionary alloc] init];
-        gSavePaths = [[NSMutableDictionary alloc] init];
-    }
+    ensure_cache();
 
     NSString* fullPath = resolve_image_path(machoPath);
     if (!fullPath) {
@@ -404,12 +450,14 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
         macho = load_macho_data(fullPath);
         if (!macho) {
             pthread_mutex_unlock(&g_lock);
-            return [NSString stringWithFormat:NSSENCRYPT("Can't read file:\n%s"), fullPath.UTF8String];
+            return [NSString stringWithFormat:NSSENCRYPT("Can't read file:\n%s"),
+                    fullPath.UTF8String];
         }
         gCache[fullPath] = macho;
 
         NSString* rel = relative_from_bundle(fullPath);
-        gSavePaths[fullPath] = [NSString stringWithFormat:NSSENCRYPT("%@/Documents/PATCH-NONJB/%@"),
+        gSavePaths[fullPath] = [NSString stringWithFormat:
+                                NSSENCRYPT("%@/Documents/PATCH-NONJB/%@"),
                                 NSHomeDirectory(), rel];
     }
 
@@ -420,10 +468,11 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
 
     while (true) {
         header = (struct mach_header_64*)macho.mutableBytes;
-        struct load_command* lc = (struct load_command*)((UInt64)header + sizeof(*header));
         text_seg = NULL;
         data_seg = NULL;
         cryptid = 0;
+
+        struct load_command* lc = (struct load_command*)((UInt64)header + sizeof(*header));
         for (uint32_t i = 0; i < header->ncmds; i++) {
             if (lc->cmd == LC_SEGMENT_64) {
                 struct segment_command_64* seg = (struct segment_command_64*)lc;
@@ -431,7 +480,8 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
                 if (strcmp(seg->segname, "__HOOK_DATA") == 0) data_seg = seg;
             }
             if (lc->cmd == LC_ENCRYPTION_INFO_64) {
-                struct encryption_info_command_64* info = (struct encryption_info_command_64*)lc;
+                struct encryption_info_command_64* info =
+                    (struct encryption_info_command_64*)lc;
                 cryptid = info->cryptid;
             }
             lc = (struct load_command*)((char*)lc + lc->cmdsize);
@@ -495,11 +545,12 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
 
     for (size_t i = 0; i < STATIC_HOOK_CODEPAGE_SIZE / sizeof(StaticInlineHookBlock); i++) {
         if (hookBlock[i].hook_vaddr == funcRVA) {
-            if (patch && patch[0] && hookBlock[i].patch_hash != calc_patch_hash(vaddr, patch)) {
+            if (patch && patch[0] &&
+                hookBlock[i].patch_hash != calc_patch_hash(vaddr, patch)) {
                 pthread_mutex_unlock(&g_lock);
                 return NSSENCRYPT("The bytes to patch have changed, revert to original file and try again");
             }
-            // Already patched with same bytes → success
+            // Already patched with the same parameters — idempotent success.
             pthread_mutex_unlock(&g_lock);
             return nil;
         }
@@ -536,7 +587,6 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
     if (!dobby_static_inline_hook(hookBlock, hookBlockRVA, funcRVA, funcData,
                                   targetRVA, targetData, InstrumentBridgeRVA,
                                   patch_bytes, (int)patch_size)) {
-        // dobby may have partially modified the buffer — invalidate cache
         [gCache removeObjectForKey:fullPath];
         pthread_mutex_unlock(&g_lock);
         return NSSENCRYPT("can not patch the offset");
@@ -548,18 +598,18 @@ NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const ch
     }
 
     pthread_mutex_unlock(&g_lock);
-    return nil;   // success — write deferred to FlushPatchHook
+    return nil;   // success
 }
 
 // ============================================================
-// FlushPatchHook — write all cached macho data to Documents.
+// FlushPatchHook — write all cached, patched machos to Documents.
 // Call once at the end of the install loop.
-// Returns number of files written.
 // ============================================================
 int FlushPatchHook(void)
 {
     pthread_mutex_lock(&g_lock);
     int written = 0;
+
     if (gCache && gSavePaths) {
         for (NSString* fullPath in gCache) {
             NSString* savePath = gSavePaths[fullPath];
@@ -575,12 +625,13 @@ int FlushPatchHook(void)
             if ([macho writeToFile:savePath atomically:NO]) written++;
         }
     }
+
     pthread_mutex_unlock(&g_lock);
     return written;
 }
 
 // ============================================================
-// Runtime lookups — resolve basename to loaded image
+// Runtime lookups
 // ============================================================
 void* find_module_by_path(const char* machoPath)
 {
