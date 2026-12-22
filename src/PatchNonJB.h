@@ -1,54 +1,39 @@
-// PatchNonJB.h — static inline hook framework for non-jailbroken iOS
-// Compile: PatchNonJB.mm + dobby (arm64) + ano_hook.mm + log_overlay.mm + anticheat_hooks.mm
+// PatchNonJB.h — minimal after zero-disk refactor
+// The static inline hook framework (dobby) has been removed — ano_hook.mm
+// now patches live memory directly (vm_protect + memcpy + sys_icache_invalidate).
+// Only hex2bytes is retained from the old API.
 
 #ifndef PATCH_NON_JB_H
 #define PATCH_NON_JB_H
 
-#import <Foundation/Foundation.h>
 #include <stdint.h>
 #include <stdbool.h>
-#include <mach-o/loader.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+// Kept for ABI compat — unused in the current runtime-patch flow.
+// Safe to delete if no other module references the type.
 typedef struct {
     uint64_t hook_vaddr;
     uint64_t hook_size;
     uint64_t code_vaddr;
     uint64_t code_size;
-
     uint64_t patched_vaddr;
     uint64_t original_vaddr;
     uint64_t instrument_vaddr;
-
     uint64_t patch_size;
     uint64_t patch_hash;
-
     void *target_replace;
     void *instrument_handler;
 } StaticInlineHookBlock;
 
-// Returns nil on success, error message on failure.
-NSString* InitOffsetForPatchHook(const char* machoPath, uint64_t vaddr, const char* patch);
-
-// Write all cached patched machos to Documents/PATCH-NONJB/<rel>.
-// Call once after all Init calls. Returns files written.
-int FlushPatchHook(void);
-
-BOOL PatchOffset(const char* machoPath, uint64_t vaddr, const char* patch, bool isOn);
-void* HookOffset(const char* machoPath, uint64_t vaddr, void* replace);
-
-// Internals
-uint64_t va2rva(struct mach_header_64* header, uint64_t va);
-void*    rva2data(struct mach_header_64* header, uint64_t rva);
-NSMutableData* load_macho_data(NSString* path);
-NSMutableData* add_hook_section(NSMutableData* macho);
-bool     hex2bytes(const char* bytes, unsigned char* buffer);
-uint64_t calc_patch_hash(uint64_t vaddr, const char* patch);
-void*    find_module_by_path(const char* machoPath);
-StaticInlineHookBlock* find_hook_block(void* base, uint64_t vaddr);
+// Decode hex string → bytes. buffer_size = capacity in bytes.
+// Returns false on invalid hex, odd length, or overflow.
+// Matches ano_hook.mm's call: hex2bytes(patch_hex, bytes, sizeof(bytes))
+bool hex2bytes(const char* hex, unsigned char* buffer, size_t buffer_size);
 
 #ifdef __cplusplus
 }
