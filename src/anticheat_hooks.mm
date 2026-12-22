@@ -1,11 +1,4 @@
 // anticheat_hooks.mm — neutralize anti-cheat classes/selectors in ShadowTrackerExtra
-// Strategy:
-//   * TuringShield selectors + classes exposed to ObjC -> method_setImplementation
-//     with noop_zero (pure runtime; immediate; no restart).
-//   * C++ classes (Unreal UClass names) -> symtab scan for mangled names
-//     containing the class name; patch each via InitOffsetForPatchHook (run 1)
-//     or HookOffset (run 2).
-// Auto-installs via constructor; waits for ShadowTrackerExtra to load first.
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -21,10 +14,6 @@
 #include <mach-o/nlist.h>
 #include <mach-o/dyld.h>
 
-// ============================================================
-// No-op IMP — safe for any void / int / BOOL / ptr return.
-// ARM64: x0 = return; for void, x0 ignored by caller.
-// ============================================================
 static uintptr_t noop_zero(id self, SEL _cmd) { return 0; }
 
 static bool is_essential_sel(SEL sel) {
@@ -40,7 +29,7 @@ static bool is_essential_sel(SEL sel) {
 }
 
 // ============================================================
-// ObjC — swizzle all listed selectors in one pass over classes
+// ObjC — swizzle listed selectors across all classes
 // ============================================================
 static int swizzle_selectors_all(const char* const* names, size_t n_sel)
 {
@@ -50,11 +39,12 @@ static int swizzle_selectors_all(const char* const* names, size_t n_sel)
     for (size_t i = 0; i < n_sel; i++)
         sels[i] = sel_registerName(names[i]);
 
-    int count = 0, class_count = 0;
+    int count = 0;
+    unsigned int class_count = 0;
     Class* classes = objc_copyClassList(&class_count);
     if (!classes) return 0;
 
-    for (int i = 0; i < class_count; i++) {
+    for (unsigned int i = 0; i < class_count; i++) {
         Class c = classes[i];
         for (size_t j = 0; j < n_sel; j++) {
             if (!sels[j]) continue;
@@ -76,8 +66,7 @@ static int swizzle_selectors_all(const char* const* names, size_t n_sel)
 }
 
 // ============================================================
-// ObjC — neutralize all methods of one class
-// Returns: -1 if class not found, else count of swizzled methods
+// ObjC — neutralize one class
 // ============================================================
 static int neutralize_objc_class(const char* cls_name)
 {
@@ -128,7 +117,8 @@ static bool has_hook_data_any(void)
         if (!path) continue;
         if (strncmp(path, "/usr/lib/", 9) == 0) continue;
         if (strncmp(path, "/System/", 8) == 0) continue;
-        const struct mach_header_64* hdr = _dyld_get_image_header(i);
+        const struct mach_header_64* hdr =
+            (const struct mach_header_64*)_dyld_get_image_header(i);
         if (!hdr || hdr->magic != MH_MAGIC_64) continue;
         const struct load_command* cmd = (const struct load_command*)(hdr + 1);
         for (uint32_t j = 0; j < hdr->ncmds; j++) {
@@ -145,7 +135,7 @@ static bool has_hook_data_any(void)
 
 // ============================================================
 // C++ symtab scan — patch every method whose mangled name
-// contains `class_or_method`.
+// contains `name`.
 // ============================================================
 static int patch_cpp_matches(const char* name, const char* patch,
                              bool patched_run, int* out_hooks)
@@ -159,7 +149,8 @@ static int patch_cpp_matches(const char* name, const char* patch,
         if (strncmp(path, "/System/", 8) == 0) continue;
         if (!strstr(path, "ShadowTrackerExtra")) continue;
 
-        const struct mach_header_64* hdr = _dyld_get_image_header(i);
+        const struct mach_header_64* hdr =
+            (const struct mach_header_64*)_dyld_get_image_header(i);
         if (!hdr || hdr->magic != MH_MAGIC_64) continue;
 
         intptr_t slide = _dyld_get_image_vmaddr_slide(i);
@@ -239,7 +230,7 @@ static const char* kClasses[] = {
     "AntiCheatManagerComp",
     "ReportAntiCheatDetailData",
     "CatchReportAntiCheatDetailData",
-    "ReportAntiCheatInfo",          // class for setupByTuringShieldWrapper:
+    "ReportAntiCheatInfo",
 };
 
 static const char* kSelectors[] = {
@@ -249,7 +240,7 @@ static const char* kSelectors[] = {
     "reportByTuringShieldWrapper",
 };
 
-static const char* kPatchBytes = "000080D2C0035FD6";   // movz x0,#0 ; ret
+static const char* kPatchBytes = "000080D2C0035FD6";
 
 // ============================================================
 // ac_install_now
@@ -261,15 +252,13 @@ static void ac_install_now(void)
            "===== anticheat start -- %s run =====",
            patched_run ? "PATCHED" : "FRESH");
 
-    // 1) Selector swizzle (TuringShield) — immediate, runtime only
     int sel_hits = swizzle_selectors_all(kSelectors,
                                          sizeof(kSelectors) / sizeof(kSelectors[0]));
     HUDLog(sel_hits > 0 ? 'O' : 'W',
            "selectors swizzled: %d / %zu",
            sel_hits, sizeof(kSelectors) / sizeof(kSelectors[0]));
 
-    // 2) Class neutralization — ObjC first, C++ symtab fallback
-    int objc_hit = 0, objc_miss = 0;
+    int objc_hit = 0;
     int patched_total = 0, hooked_total = 0;
 
     for (size_t i = 0; i < sizeof(kClasses) / sizeof(kClasses[0]); i++) {
@@ -281,7 +270,6 @@ static void ac_install_now(void)
             objc_hit++;
             continue;
         }
-        objc_miss++;
 
         int hooks = 0;
         int p = patch_cpp_matches(name, kPatchBytes, patched_run, &hooks);
@@ -304,9 +292,6 @@ static void ac_install_now(void)
            objc_hit, sel_hits, patched_total, hooked_total);
 }
 
-// ============================================================
-// Public entry — waits for ShadowTrackerExtra, then installs
-// ============================================================
 static bool image_loaded(const char* name)
 {
     size_t nlen = strlen(name);
