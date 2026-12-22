@@ -96,7 +96,7 @@ static NSAttributedString* build_filtered_view(void) {
         // Determine level from tag inside the line (quick look)
         int detected = 'I';
         if (line.length > 24) {
-            NSString* tag = [[line.string substringWithRange:NSMakeRange(18, 4)] copy];
+            NSString* tag = [[line.string substringWithRange:NSMakeRange(13, 4)] copy];
             if ([tag isEqualToString:@"HIT "]) detected = 'H';
             else if ([tag isEqualToString:@"PTCH"]) detected = 'P';
             else if ([tag isEqualToString:@"DYL "]) detected = 'D';
