@@ -24,29 +24,21 @@
 #pragma GCC diagnostic ignored "-Wformat"
 #pragma GCC diagnostic ignored "-Wunused-but-set-variable"
 
-// إذا كان لديك ملف تشفير نصوص مثل Obfuscate.h قم بتضمينه هنا قبل #ifndef
 #ifndef NSSENCRYPT
 #define NSSENCRYPT(str) @str
 #endif
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
+// C++ declarations matching symbols in lib/libdobby.a
 int dobby_create_instrument_bridge(void *targetData);
 bool dobby_static_inline_hook(StaticInlineHookBlock *hookBlock,
                               StaticInlineHookBlock *hookBlockRVA,
-                              uint64_t funcRVA,
+                              unsigned long long funcRVA,
                               void *funcData,
-                              uint64_t targetRVA,
+                              unsigned long long targetRVA,
                               void *targetData,
-                              uint64_t InstrumentBridgeRVA,
+                              unsigned long long InstrumentBridgeRVA,
                               void *patchBytes,
                               int patchSize);
-
-#ifdef __cplusplus
-}
-#endif
 
 #define STATIC_HOOK_CODEPAGE_SIZE PAGE_SIZE
 #define STATIC_HOOK_DATAPAGE_SIZE PAGE_SIZE
