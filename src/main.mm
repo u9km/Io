@@ -1,8 +1,10 @@
-// main.mm — dylib entry, deferred to after dyld finishes loading
-// Removed +load: it runs during dyld image loading, before dependent images
-// finish — dispatching dobby/Mach-O ops at that point races with dyld and
-// triggers an immediate SIGSEGV/SIGBUS.
-// Constructor + 1.5s delay gives dyld and early app init time to settle.
+// main.mm — dylib entry, deferred retry after dyld finishes loading
+// ano_hook.mm's constructor fires at 0s (dylib load). This 1.5s delayed
+// pass is a retry only — skipped if the 0s attempt already reached
+// INSTALL_COMPLETE (anosdk_hooks_active() == true).
+// For PARTIAL/FAILED, this retries once more after anogs has had time to
+// load — installation is idempotent (add_slot dedupes, patches already
+// applied are skipped), so the retry is safe.
 
 #import <Foundation/Foundation.h>
 #import "ano_hook.h"
@@ -14,7 +16,9 @@ static void mod_ctor(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC),
                        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
-                install_anosdk_hooks();
+                if (!anosdk_hooks_active()) {
+                    install_anosdk_hooks();
+                }
             }
         });
     }
