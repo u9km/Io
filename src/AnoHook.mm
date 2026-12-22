@@ -1,6 +1,7 @@
-// AnoHook.mm — iOS arm64 non-jailbroken GOT hook for AnoSDK functions
-// Technique: fishhook-style rebinding of __la_symbol_ptr / __got
-// Patches data segments only — no code signing issue, no jailbreak needed
+// AnoHook.mm — iOS arm64 non-jailbroken inline patch for AnoSDK functions
+// Called via direct BL from ShadowTrackerExtra (main binary)
+// Technique: replace function prologue with "movz x0, #0 ; ret"
+// Uses VM_PROT_COPY on __TEXT to bypass CS enforcement (works on sideloaded/platform binaries)
 // Build: clang -target arm64-apple-ios14.0 -dynamiclib -framework Foundation
 
 #import <Foundation/Foundation.h>
@@ -9,138 +10,227 @@
 #include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <mach/vm_map.h>
+#include <libkern/OSCacheControl.h>
+#include <dlfcn.h>
 #include <cstring>
 #include <cstdint>
 
-struct rebinding {
-    const char* symbol_name;
-    void*       replacement;
+// ARM64 instruction encodings
+static constexpr uint32_t kInsnMovzX0Zero = 0xD2800000u; // movz x0, #0
+static constexpr uint32_t kInsnRet         = 0xD65F03C0u; // ret
+
+// arm64e PAC lives in bits 47-63; low 48 bits are the real address.
+#define STRIP_PAC(p) ((void*)((uintptr_t)(p) & 0x0000FFFFFFFFFFFFULL))
+
+static const char* const kTargetSymbols[] = {
+    "_AnoSDKGetReportData",
+    "_AnoSDKGetReportData2",
+    "_AnoSDKGetReportData3",
+    "_AnoSDKGetReportData4",
+    "_AnoSDKDelReportData",
+    "_AnoSDKDelReportData3",
+    "_AnoSDKDelReportData4",
+    "_AnoSDKSetUserInfo",
+    "_AnoSDKSetUserInfoWithLicense",
+    "_AnoSDKOnPause",
+    "_AnoSDKOnResume",
+    "_AnoSDKOnRecvSignature",
+    "_AnoSDKRegistInfoListener",
+    "_AnoSDKFree",
+    "_AnoSDKInit",
+    "_AnoSDKInitEx",
+    "_AnoSDKIoctl",
+    "_AnoSDKIoctlOld",
+    "_AnoSDKOnRecvData",
 };
+static constexpr size_t kTargetCount = sizeof(kTargetSymbols) / sizeof(kTargetSymbols[0]);
 
-// Returns 0 in x0 on arm64 — caller reads 0 for int, bool, void*, void.
-extern "C" void* anohook_stub_zero(void) { return nullptr; }
+// ============================================================
+// Verify the page is actually executable before patching
+// ============================================================
+static bool is_executable_page(void* addr) {
+    vm_address_t info_addr = (vm_address_t)addr;
+    vm_size_t info_size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
 
-static const struct rebinding kRebindings[] = {
-    { "_AnoSDKGetReportData",          reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKGetReportData2",         reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKGetReportData3",         reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKGetReportData4",         reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKDelReportData",          reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKDelReportData3",         reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKDelReportData4",         reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKSetUserInfo",            reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKSetUserInfoWithLicense", reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKOnPause",                reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKOnResume",               reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKOnRecvSignature",        reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKRegistInfoListener",     reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKFree",                   reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKInit",                   reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKInitEx",                 reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKIoctl",                  reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKIoctlOld",               reinterpret_cast<void*>(&anohook_stub_zero) },
-    { "_AnoSDKOnRecvData",             reinterpret_cast<void*>(&anohook_stub_zero) },
-};
+    kern_return_t kr = vm_region_64(
+        mach_task_self(), &info_addr, &info_size, VM_REGION_BASIC_INFO_64,
+        (vm_region_info_t)&info, &info_count, &object);
 
-static constexpr size_t kRebindCount = sizeof(kRebindings) / sizeof(kRebindings[0]);
+    if (object != MACH_PORT_NULL)
+        mach_port_deallocate(mach_task_self(), object);
 
-// Make a data page writable via COW — safe on non-jailbroken iOS
-static bool make_writable(void* addr, size_t size) {
-    vm_address_t page = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
-    vm_size_t ps = size + ((vm_address_t)addr - page);
-    ps = (ps + vm_page_size - 1) & ~((vm_address_t)vm_page_size - 1);
-    return vm_protect(mach_task_self(), page, ps, false,
-        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS;
+    return kr == KERN_SUCCESS && (info.protection & VM_PROT_EXECUTE) != 0;
 }
 
-static void process_image(const struct mach_header* mh, intptr_t slide) {
-    const struct mach_header_64* header = (const struct mach_header_64*)mh;
-    if (header->magic != MH_MAGIC_64) return;
+// ============================================================
+// Inline patch: replace prologue with "movz x0, #0 ; ret"
+// ============================================================
+static bool patch_function(void* fn, const char* name) {
+    if (!fn) return false;
 
-    struct symtab_command*    symtab   = nullptr;
-    struct dysymtab_command*  dysymtab = nullptr;
+    void* clean = STRIP_PAC(fn);
+    uint32_t* p = (uint32_t*)clean;
+
+    // Idempotency
+    if (p[0] == kInsnMovzX0Zero && p[1] == kInsnRet) {
+        NSLog(@"[AnoHook] %s already patched @ %p", name, clean);
+        return true;
+    }
+
+    if (!is_executable_page(clean)) {
+        NSLog(@"[AnoHook] %s not in executable memory — skip", name);
+        return false;
+    }
+
+    vm_address_t page = (vm_address_t)clean & ~((vm_address_t)vm_page_size - 1);
+    vm_size_t psize = vm_page_size;
+
+    // Step 1: COW the page to RW (bypasses CS check on the copy)
+    kern_return_t kr = vm_protect(mach_task_self(), page, psize, false,
+        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) {
+        NSLog(@"[AnoHook] vm_protect RW+COPY failed for %s: kr=%d", name, kr);
+        return false;
+    }
+
+    // Step 2: suspend other threads during the write window
+    thread_act_array_t threads = nullptr;
+    mach_msg_type_number_t tc = 0;
+    bool suspended = false;
+    if (task_threads(mach_task_self(), &threads, &tc) == KERN_SUCCESS) {
+        thread_t self_thread = mach_thread_self();
+        for (mach_msg_type_number_t i = 0; i < tc; i++) {
+            if (threads[i] != self_thread) thread_suspend(threads[i]);
+        }
+        mach_port_deallocate(mach_task_self(), self_thread);
+        suspended = true;
+    }
+
+    // Step 3: write patch + flush icache
+    p[0] = kInsnMovzX0Zero;
+    p[1] = kInsnRet;
+    sys_icache_invalidate(clean, 8);
+
+    // Step 4: resume
+    if (suspended) {
+        thread_t self_thread = mach_thread_self();
+        for (mach_msg_type_number_t i = 0; i < tc; i++) {
+            if (threads[i] != self_thread) thread_resume(threads[i]);
+            mach_port_deallocate(mach_task_self(), threads[i]);
+        }
+        mach_port_deallocate(mach_task_self(), self_thread);
+        vm_deallocate(mach_task_self(), (vm_address_t)threads, tc * sizeof(thread_t));
+    }
+
+    // Step 5: re-protect RX
+    kr = vm_protect(mach_task_self(), page, psize, false,
+        VM_PROT_READ | VM_PROT_EXECUTE);
+    if (kr != KERN_SUCCESS) {
+        // Try again with COPY flag — some kernels need it even on anon pages
+        kr = vm_protect(mach_task_self(), page, psize, false,
+            VM_PROT_READ | VM_PROT_EXECUTE | VM_PROT_COPY);
+        if (kr != KERN_SUCCESS) {
+            NSLog(@"[AnoHook] vm_protect RX failed for %s: kr=%d "
+                  "(page left RW — function may fault on next call)", name, kr);
+            return false;
+        }
+    }
+
+    // Verify
+    if (p[0] != kInsnMovzX0Zero || p[1] != kInsnRet) {
+        NSLog(@"[AnoHook] post-write verify failed for %s", name);
+        return false;
+    }
+
+    NSLog(@"[AnoHook] patched %s @ %p", name, clean);
+    return true;
+}
+
+// ============================================================
+// Symbol resolution: dlsym fast path, then Mach-O symtab walk
+// ============================================================
+static void* resolve_symbol(const struct mach_header_64* hdr, intptr_t slide, const char* name) {
+    void* sym = dlsym(RTLD_DEFAULT, name);
+    if (sym) return sym;
+
+    struct symtab_command* symtab = nullptr;
     struct segment_command_64* linkedit = nullptr;
-
-    const struct load_command* cmd = (const struct load_command*)(header + 1);
-    for (uint32_t i = 0; i < header->ncmds; i++) {
-        switch (cmd->cmd) {
-            case LC_SYMTAB:     symtab   = (struct symtab_command*)cmd;   break;
-            case LC_DYSYMTAB:   dysymtab = (struct dysymtab_command*)cmd; break;
-            case LC_SEGMENT_64: {
-                struct segment_command_64* seg = (struct segment_command_64*)cmd;
-                if (strcmp(seg->segname, "__LINKEDIT") == 0) linkedit = seg;
-                break;
-            }
+    const struct load_command* cmd = (const struct load_command*)(hdr + 1);
+    for (uint32_t i = 0; i < hdr->ncmds; i++) {
+        if (cmd->cmd == LC_SYMTAB) {
+            symtab = (struct symtab_command*)cmd;
+        } else if (cmd->cmd == LC_SEGMENT_64) {
+            struct segment_command_64* seg = (struct segment_command_64*)cmd;
+            if (strcmp(seg->segname, "__LINKEDIT") == 0) linkedit = seg;
         }
         cmd = (const struct load_command*)((const char*)cmd + cmd->cmdsize);
     }
-    if (!symtab || !dysymtab || !linkedit) return;
+    if (!symtab || !linkedit) return nullptr;
 
     const char* linkedit_base = (const char*)((uintptr_t)slide + linkedit->vmaddr);
-    const struct nlist_64* sym_table = (const struct nlist_64*)(linkedit_base + symtab->symoff);
-    const char*            str_table = linkedit_base + symtab->stroff;
-    const uint32_t*        ind_table = (const uint32_t*)(linkedit_base + dysymtab->indirectsymoff);
+    const struct nlist_64* syms = (const struct nlist_64*)(linkedit_base + symtab->symoff);
+    const char* strs = linkedit_base + symtab->stroff;
 
-    cmd = (const struct load_command*)(header + 1);
-    for (uint32_t i = 0; i < header->ncmds; i++) {
-        if (cmd->cmd != LC_SEGMENT_64) {
-            cmd = (const struct load_command*)((const char*)cmd + cmd->cmdsize);
-            continue;
-        }
-        struct segment_command_64* seg = (struct segment_command_64*)cmd;
-        if (strcmp(seg->segname, "__DATA") != 0 &&
-            strcmp(seg->segname, "__DATA_CONST") != 0) {
-            cmd = (const struct load_command*)((const char*)cmd + cmd->cmdsize);
-            continue;
-        }
-
-        struct section_64* sect = (struct section_64*)(seg + 1);
-        for (uint32_t j = 0; j < seg->nsects; j++, sect++) {
-            uint32_t type = sect->flags & SECTION_TYPE;
-            if (type != S_LAZY_SYMBOL_POINTERS &&
-                type != S_NON_LAZY_SYMBOL_POINTERS) continue;
-
-            void**   ptrs      = (void**)((uintptr_t)slide + sect->addr);
-            uint32_t n         = (uint32_t)(sect->size / sizeof(void*));
-            uint32_t ind_start = sect->reserved1;
-
-            for (uint32_t k = 0; k < n; k++) {
-                uint32_t sym_idx = ind_table[ind_start + k];
-                if (sym_idx & INDIRECT_SYMBOL_LOCAL) continue;
-                if (sym_idx & INDIRECT_SYMBOL_ABS)   continue;
-
-                const char* sym_name = str_table + sym_table[sym_idx].n_un.n_strx;
-
-                for (size_t r = 0; r < kRebindCount; r++) {
-                    if (strcmp(sym_name, kRebindings[r].symbol_name) != 0) continue;
-                    if (ptrs[k] == kRebindings[r].replacement) continue;
-
-                    void** slot = &ptrs[k];
-                    if (!make_writable(slot, sizeof(void*))) {
-                        NSLog(@"[AnoHook] vm_protect FAILED for %s", sym_name);
-                        continue;
-                    }
-                    void* old_val = *slot;
-                    *slot = kRebindings[r].replacement;
-                    NSLog(@"[AnoHook] rebound %s @ %p  %p -> %p",
-                          sym_name, slot, old_val, kRebindings[r].replacement);
-                }
-            }
-        }
-        cmd = (const struct load_command*)((const char*)cmd + cmd->cmdsize);
+    for (uint32_t i = 0; i < symtab->nsyms; i++) {
+        if (syms[i].n_un.n_strx == 0) continue;
+        const char* sname = strs + syms[i].n_un.n_strx;
+        if (strcmp(sname, name) != 0) continue;
+        uint8_t type = syms[i].n_type & N_TYPE;
+        if (type != N_SECT) continue;
+        return (void*)((uintptr_t)slide + syms[i].n_value);
     }
+    return nullptr;
 }
 
-static void on_image_added(const struct mach_header* mh, intptr_t slide) {
-    @autoreleasepool {
-        process_image(mh, slide);
+// ============================================================
+// Find main binary and patch all targets
+// ============================================================
+static void hook_all(void) {
+    const struct mach_header_64* main_hdr = nullptr;
+    intptr_t main_slide = 0;
+
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char* name = _dyld_get_image_name(i);
+        if (name && strstr(name, "ShadowTrackerExtra")) {
+            main_hdr = (const struct mach_header_64*)_dyld_get_image_header(i);
+            main_slide = _dyld_get_image_vmaddr_slide(i);
+            NSLog(@"[AnoHook] main binary: %s slide=%p", name, (void*)main_slide);
+            break;
+        }
     }
+    if (!main_hdr) {
+        // index 0 is typically the main executable
+        main_hdr = (const struct mach_header_64*)_dyld_get_image_header(0);
+        main_slide = _dyld_get_image_vmaddr_slide(0);
+        NSLog(@"[AnoHook] fallback to image[0], slide=%p", (void*)main_slide);
+    }
+    if (!main_hdr) {
+        NSLog(@"[AnoHook] no main binary found");
+        return;
+    }
+
+    int ok = 0, fail = 0;
+    for (size_t i = 0; i < kTargetCount; i++) {
+        void* fn = resolve_symbol(main_hdr, main_slide, kTargetSymbols[i]);
+        if (!fn) {
+            NSLog(@"[AnoHook] not found: %s", kTargetSymbols[i]);
+            fail++;
+            continue;
+        }
+        if (patch_function(fn, kTargetSymbols[i])) ok++;
+        else fail++;
+    }
+    NSLog(@"[AnoHook] done: %d patched, %d failed", ok, fail);
 }
 
 __attribute__((constructor))
 static void anohook_init(void) {
     @autoreleasepool {
-        NSLog(@"[AnoHook] init — registering image callback");
-        _dyld_register_func_for_add_image(&on_image_added);
+        NSLog(@"[AnoHook] init");
+        hook_all();
     }
 }
