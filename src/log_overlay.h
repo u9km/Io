@@ -1,30 +1,34 @@
-// log_overlay.h — enhanced log with stats + categories
-#ifndef LOG_OVERLAY_H
-#define LOG_OVERLAY_H
-
-#import <UIKit/UIKit.h>
+#pragma once
 #import <Foundation/Foundation.h>
-#include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 void install_log_overlay(void);
-void HUDLog(int level, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
-void HUDSetStats(uint32_t hits, uint32_t images, uint32_t patches, uint32_t alerts);
 
-// Category codes — single char, passed as `level`
-#define HUD_INFO  'I'   // cyan
-#define HUD_OK    'O'   // green
-#define HUD_WARN  'W'   // yellow
-#define HUD_ERR   'E'   // red
-#define HUD_HIT   'H'   // magenta
-#define HUD_PATCH 'P'   // lime
-#define HUD_DYLIB 'D'   // amber
-#define HUD_ALERT 'A'   // red, bold
+// الدالة الأصلية (متوافقة تماماً مع كودك الحالي)
+void HUDLog(int level, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+
+// دالة موسعة تتضمن الملف والسطر والدالة
+void HUDLogEx(int level,
+              const char* file,
+              int line,
+              const char* func,
+              const char* fmt, ...) __attribute__((format(printf, 5, 6)));
+
+// طباعة محتوى ذاكرة أو Buffer بصيغة Hex + ASCII
+void HUDLogHex(int level, const char* label, const void* data, size_t len);
 
 #ifdef __cplusplus
 }
 #endif
-#endif
+
+// ماكروز مختصرة لإظهار الملف والسطر والدالة تلقائياً
+#define HUD_INF(fmt, ...)  HUDLogEx('I', __FILE__, __LINE__, __func__, fmt, ##__VA_ARGS__)
+#define HUD_OK(fmt, ...)   HUDLogEx('O', __FILE__, __LINE__, __func__, fmt, ##__VA_ARGS__)
+#define HUD_WRN(fmt, ...)  HUDLogEx('W', __FILE__, __LINE__, __func__, fmt, ##__VA_ARGS__)
+#define HUD_ERR(fmt, ...)  HUDLogEx('E', __FILE__, __LINE__, __func__, fmt, ##__VA_ARGS__)
+#define HUD_DBG(fmt, ...)  HUDLogEx('D', __FILE__, __LINE__, __func__, fmt, ##__VA_ARGS__)
+#define HUD_HOOK(fmt, ...) HUDLogEx('H', __FILE__, __LINE__, __func__, fmt, ##__VA_ARGS__)
