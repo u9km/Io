@@ -605,7 +605,7 @@ void HUDLogBacktrace(int level, const char* reason, int maxFrames) {
     void* frames[48];
     int count = backtrace(frames, maxFrames);
     NSMutableString* out = [NSMutableString stringWithFormat:
-                            "BACKTRACE (%s) [%d frames]:",
+                            @"BACKTRACE (%s) [%d frames]:",
                             reason ? reason : "trace", count];
 
     for (int i = 1; i < count; i++) {
@@ -625,7 +625,7 @@ void HUDLogHex(int level, const char* label, const void* data, size_t len) {
     size_t capped = (len > kMaxHexBytes) ? kMaxHexBytes : len;
     const uint8_t* bytes = (const uint8_t*)data;
     NSMutableString* out = [NSMutableString stringWithFormat:
-                            "%s @ %p (%zu bytes%s):\n",
+                            @"%s @ %p (%zu bytes%s):\n",
                             label ? label : "HEX",
                             data,
                             len,
