@@ -1,5 +1,8 @@
 # ============================================================
-# Makefile — build AnoHook.dylib for iOS arm64 from Linux
+# Makefile — AnoHook.dylib for iOS arm64
+# Builds: PatchNonJB + ano_hook (14 known + auto-discovery + AnoSDK + imports)
+#         + log_overlay + self_hide + main
+# Auto-generates: src/enc_offsets.h from tools/gen_offsets.py
 # ============================================================
 
 SDK        ?= $(shell ls -d /tmp/sdks/iPhoneOS*.sdk 2>/dev/null | sort -V | tail -1)
@@ -14,7 +17,7 @@ OUT        := build/AnoHook.dylib
 SRCS := src/PatchNonJB.mm \
         src/ano_hook.mm \
         src/log_overlay.mm \
-        src/anticheat_hooks.mm \
+        src/self_hide.mm \
         src/main.mm
 OBJS := $(patsubst src/%.mm,build/obj/%.o,$(SRCS))
 
@@ -43,19 +46,35 @@ LD_FLAGS := -target $(TARGET) \
             -fuse-ld=lld \
             -lc++
 
-.PHONY: all clean check-dobby
+.PHONY: all clean check-dobby FORCE regen
 
 all: $(OUT)
 
+# ── Rebuild enc_offsets.h whenever the generator runs ───────────
+FORCE:
+
+regen:
+	@rm -f src/enc_offsets.h
+
+src/enc_offsets.h: tools/gen_offsets.py FORCE
+	@mkdir -p src
+	@echo "  GEN $@"
+	@python3 tools/gen_offsets.py
+
+build/obj/ano_hook.o: src/enc_offsets.h
+
+# ── Dobby sanity check ──────────────────────────────────────────
 check-dobby:
 	@llvm-nm -g "$(DOBBY_LIB)" 2>/dev/null | grep -iE 'static_inline|instrument_bridge' || \
 	 (echo "ERROR: $(DOBBY_LIB) does not contain StaticInlineHook symbols!"; exit 1)
 
+# ── Compile ─────────────────────────────────────────────────────
 build/obj/%.o: src/%.mm
 	@mkdir -p $(dir $@)
 	@echo "  CC  $<"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
+# ── Link ────────────────────────────────────────────────────────
 $(OUT): $(OBJS)
 	@if [ ! -f "$(DOBBY_LIB)" ]; then \
 	  echo "ERROR: $(DOBBY_LIB) not found"; \
