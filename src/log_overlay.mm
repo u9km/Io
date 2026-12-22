@@ -9,9 +9,6 @@ static const CGFloat    kOverlayWidth   = 520.0;
 static const CGFloat    kOverlayHeight  = 420.0;
 static const CGFloat    kButtonSize     = 44.0;
 
-// ============================================================
-// Buffers
-// ============================================================
 static NSMutableAttributedString* g_buffer = nil;
 static pthread_mutex_t            g_buffer_lock = PTHREAD_MUTEX_INITIALIZER;
 static UITextView*                g_text_view = nil;
@@ -20,9 +17,6 @@ static UIView*                    g_container = nil;
 static UIButton*                  g_button = nil;
 static NSInteger                  g_line_count = 0;
 
-// ============================================================
-// Passthrough window — touches outside our subviews go to the game
-// ============================================================
 @interface PassthroughWindow : UIWindow
 @end
 
@@ -33,9 +27,6 @@ static NSInteger                  g_line_count = 0;
 }
 @end
 
-// ============================================================
-// Colors
-// ============================================================
 static UIColor* color_for_level(int level) {
     switch (level) {
         case 'O': return [UIColor colorWithRed:0.35 green:1.0 blue:0.55 alpha:1.0];
@@ -46,9 +37,6 @@ static UIColor* color_for_level(int level) {
     }
 }
 
-// ============================================================
-// Append
-// ============================================================
 static void append_line(NSString* line, int level) {
     pthread_mutex_lock(&g_buffer_lock);
 
@@ -86,9 +74,6 @@ static void append_line(NSString* line, int level) {
     });
 }
 
-// ============================================================
-// HUDLog
-// ============================================================
 void HUDLog(int level, const char* fmt, ...) {
     char body[1024];
     va_list ap;
@@ -113,32 +98,16 @@ void HUDLog(int level, const char* fmt, ...) {
     NSLog(@"[AnoHook] %s", body);
 }
 
-// ============================================================
-// Toggle
-// ============================================================
-static void set_log_visible(bool visible) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!g_container || !g_button) return;
-        g_container.hidden = !visible;
-        g_button.alpha = 1.0;
-        [g_button setTitle:(visible ? @"×" : @"LOG")
-                  forState:UIControlStateNormal];
-    });
-}
-
 static void on_toggle_button(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!g_container) return;
-        bool next = g_container.hidden;     // hidden -> show; visible -> hide
+        if (!g_container || !g_button) return;
+        bool next = g_container.hidden;
         g_container.hidden = !next;
         [g_button setTitle:(next ? @"×" : @"LOG")
                   forState:UIControlStateNormal];
     });
 }
 
-// ============================================================
-// Scene helpers
-// ============================================================
 static UIWindowScene* active_window_scene(void) {
     for (UIScene* s in UIApplication.sharedApplication.connectedScenes) {
         if (![s isKindOfClass:[UIWindowScene class]]) continue;
@@ -153,9 +122,6 @@ static UIWindowScene* active_window_scene(void) {
     return nil;
 }
 
-// ============================================================
-// Build window + container + button
-// ============================================================
 static void build_overlay_window(void) {
     if (g_window) return;
 
@@ -169,9 +135,8 @@ static void build_overlay_window(void) {
     w.windowLevel = UIWindowLevelAlert + 100;
     w.backgroundColor = [UIColor clearColor];
     w.rootViewController = nil;
-    w.hidden = NO;                 // do NOT makeKeyAndVisible — game keeps key
+    w.hidden = NO;
 
-    // ── Log container ─────────────────────────────────────────────
     CGRect hudRect = CGRectMake(8.0, 60.0, kOverlayWidth, kOverlayHeight);
     UIView* container = [[UIView alloc] initWithFrame:hudRect];
     container.backgroundColor = [UIColor colorWithRed:0.02 green:0.02 blue:0.04
@@ -207,8 +172,7 @@ static void build_overlay_window(void) {
     tv.userInteractionEnabled = YES;
     [container addSubview:tv];
 
-    // ── Toggle button — sibling of container, stays visible when log hidden ──
-    CGFloat bx = 8.0 + kOverlayWidth - kButtonSize - 6.0;  // top-right of HUD
+    CGFloat bx = 8.0 + kOverlayWidth - kButtonSize - 6.0;
     CGFloat by = 60.0 + 6.0;
     UIButton* btn = [UIButton buttonWithType:UIButtonTypeCustom];
     btn.frame = CGRectMake(bx, by, kButtonSize, kButtonSize);
@@ -224,9 +188,6 @@ static void build_overlay_window(void) {
                forState:UIControlStateNormal];
     btn.userInteractionEnabled = YES;
     btn.exclusiveTouch = YES;
-    [btn addTarget:nil
-              action:@selector(__anohook_toggle)
-    forControlEvents:UIControlEventTouchUpInside];
 
     [w addSubview:container];
     [w addSubview:btn];
@@ -236,7 +197,6 @@ static void build_overlay_window(void) {
     g_text_view = tv;
     g_button    = btn;
 
-    // Flush buffered lines
     pthread_mutex_lock(&g_buffer_lock);
     NSAttributedString* seed = [g_buffer copy];
     pthread_mutex_unlock(&g_buffer_lock);
@@ -247,9 +207,6 @@ static void build_overlay_window(void) {
     }
 }
 
-// ============================================================
-// Button target — selector shim so we don't need an ObjC class
-// ============================================================
 @interface AnoHookButtonTarget : NSObject
 - (void)__anohook_toggle;
 @end
@@ -268,9 +225,6 @@ static void attach_button_target(void) {
        forControlEvents:UIControlEventTouchUpInside];
 }
 
-// ============================================================
-// Public — retries until a scene exists
-// ============================================================
 void install_log_overlay(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         build_overlay_window();
