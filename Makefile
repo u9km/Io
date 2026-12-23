@@ -39,16 +39,13 @@ DEPS := $(OBJS:.o=.d)
 
 CC := clang
 
-OPT_FLAGS   := $(if $(filter 1,$(DEBUG)),-O0 -g -DDEBUG=1,-O2 -DNDEBUG)
-ARC_FLAGS   := $(if $(filter 1,$(ARC)),-fobjc-arc,)
-EXTRA_FLAGS :=
+OPT_FLAGS := $(if $(filter 1,$(DEBUG)),-O0 -g -DDEBUG=1,-O2 -DNDEBUG)
+ARC_FLAGS := $(if $(filter 1,$(ARC)),-fobjc-arc,)
 
-# ملاحظة: أزلنا -I$(SDK)/usr/include لأن -isysroot $(SDK) يضيفه تلقائياً
-# بالترتيب الصحيح بعد ترويسات libc++ (<cstdarg>, <cstdio>, <cstring>...)
 CFLAGS := -target $(TARGET) \
           -isysroot $(SDK) \
-          -stdlib=libc++ \
           -F$(SDK)/System/Library/Frameworks \
+          -I$(SDK)/usr/include \
           -Isrc \
           $(OPT_FLAGS) \
           $(ARC_FLAGS) \
@@ -69,14 +66,12 @@ FRAMEWORKS := -framework Foundation \
 
 LD_FLAGS := -target $(TARGET) \
             -isysroot $(SDK) \
-            -stdlib=libc++ \
             -F$(SDK)/System/Library/Frameworks \
             -L$(SDK)/usr/lib \
             -dynamiclib \
             -install_name @rpath/AnoHook.dylib \
             -fuse-ld=lld \
             -lc++ \
-            -lobjc \
             $(if $(filter 0,$(DEBUG)),-Wl,-dead_strip,)
 
 OFFSETS_DEPS := tools/gen_offsets.py
@@ -102,15 +97,10 @@ src/enc_offsets.h: $(OFFSETS_DEPS)
 
 build/obj/ano_hook.o: src/enc_offsets.h
 
-# إجبار ARC وحفظ Frame Pointer في log_overlay لتعمل HUDLogBacktrace
-# بسلاسة مع -O2 وحتى لو تم البناء بـ make ARC=0
-build/obj/log_overlay.o: src/log_overlay.h
-build/obj/log_overlay.o: EXTRA_FLAGS := -fobjc-arc -fno-omit-frame-pointer
-
 build/obj/%.o: src/%.mm
 	@mkdir -p $(dir $@)
 	@echo "  CC  $<"
-	$(Q)$(CC) $(CFLAGS) $(EXTRA_FLAGS) -c $< -o $@
+	$(Q)$(CC) $(CFLAGS) -c $< -o $@
 
 $(OUT): $(OBJS)
 	@mkdir -p $(dir $@)
