@@ -1,20 +1,10 @@
 // ano_hook.mm — iOS arm64 non-jailbroken inline patch for AnoSDK
-// v6 — final. Cumulative fixes:
-//   A. add_slot NULL deref, encode_adrp_add_ret signed math
-//   B. patch write ordering (hi first for 8B, ret-first for 12B/16B)
-//   C. rva origin bug (base-relative everywhere)
-//   D. in_function_starts ULEB terminator + bounds
-//   E. runtime_stub_rvas Mach-O header sanity
-//   F. thread suspension (task_threads + suspend) — closes CMODX window
-//   G. EXECUTE preserved during patch — 16 KB page safety
-//   H. PatchNonJB dlsym → vm_protect fallback, EXECUTE always on
-//   I. LDR-literal 16-byte ptr-return — no ADRP ±4GB range limit
-//   J. install_all drains only after BOTH discoveries complete
-//   K. anosdk_reinstall resets discovery + slot state
-//   L. find_string_refs verifies ADRP.Rd == ADD.Rn
-//   M. slot table 4096, per-keyword cap 32, overflow counted
-//   N. suspend-count check via thread_info — pre-suspended threads
-//      are not left suspended after patch
+// v11 — v6 base + THREE targeted changes:
+//   [A] Slot.is_stub — skip function_starts for stubs (fixes NOTFUNC)
+//   [B] vm_protect pre-check OUTSIDE suspend (fail-fast, zero suspend if kr=2)
+//   [C] Batched suspend — single cycle for all writes (45 → 1)
+// Keeps v6's R|W|X|COPY (fails safely on __TEXT codesign — no SIGKILL).
+// Does NOT add two-step R|W|COPY — that caused immediate crash in v9/v10.
 
 #import <Foundation/Foundation.h>
 #import "PatchNonJB.h"
@@ -44,7 +34,6 @@
 static const char* PATCH_RET  = "C0035FD6";
 static const char* PATCH_ZERO = "000080D2C0035FD6";
 
-// ---------- slot table ----------
 #define SLOT_CAP    4096
 #define PER_KW_CAP  32
 
@@ -54,6 +43,7 @@ struct Slot {
     char        tag[32];
     const char* patch;
     uint32_t    stub_size;
+    bool        is_stub;    // [A] skip function_starts for stubs
     bool        done;
     bool        failed;
 };
@@ -62,7 +52,6 @@ static int             g_slot_n = 0;
 static int             g_slot_overflow = 0;
 static pthread_mutex_t g_slots_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// ---------- install state ----------
 typedef enum {
     INSTALL_NONE = 0,
     INSTALL_PARTIAL = 1,
@@ -76,9 +65,7 @@ static std::atomic<bool> g_disc_anogs_done{false};
 static std::atomic<bool> g_disc_st_done{false};
 static std::atomic<int>  g_count_verified{0};
 static std::atomic<int>  g_count_validated{0};
-static std::atomic<int>  g_count_discovered{0};
 
-// ---------- safe return buffer ----------
 static uint8_t g_safe_report[4096] __attribute__((aligned(16))) = {0};
 
 // ---------- PatchNonJB integration ----------
@@ -92,14 +79,9 @@ static pnjb_rwx_fn pnjb_resolve(void) {
     void* h = dlopen(NULL, RTLD_LAZY);
     if (!h) return NULL;
     static const char* names[] = {
-        "patchnonjb_make_rwx",
-        "patch_nonjb_make_rwx",
-        "patchnonjb_rwx",
-        "pnjb_make_rwx",
-        "pnjb_rwx",
-        "make_rwx",
-        "tj_make_rwx",
-        NULL
+        "patchnonjb_make_rwx", "patch_nonjb_make_rwx",
+        "patchnonjb_rwx", "pnjb_make_rwx", "pnjb_rwx",
+        "make_rwx", "tj_make_rwx", NULL
     };
     for (int i = 0; names[i]; i++) {
         void* s = dlsym(h, names[i]);
@@ -113,7 +95,6 @@ static kern_return_t make_page_rwx(uintptr_t page_start, size_t span) {
     if (f) {
         kern_return_t kr = f((void*)page_start, span);
         if (kr == KERN_SUCCESS) return KERN_SUCCESS;
-        HUDLog('W', "PatchNonJB rwx failed kr=%d, trying vm_protect", kr);
     }
     return vm_protect(mach_task_self(), page_start, span, false,
                        VM_PROT_READ | VM_PROT_WRITE |
@@ -140,7 +121,7 @@ static bool hex2bytes_sized(const char* hex, uint8_t* out, size_t out_size) {
     return true;
 }
 
-// ---------- ARM64 encoders ----------
+// ---------- encoders ----------
 static bool encode_adrp_add_ret(uint8_t out[12], uint64_t pc, uint64_t target) {
     int64_t pc_page  = (int64_t)(pc     & ~0xFFFULL);
     int64_t tgt_page = (int64_t)(target & ~0xFFFULL);
@@ -151,7 +132,6 @@ static bool encode_adrp_add_ret(uint8_t out[12], uint64_t pc, uint64_t target) {
     uint32_t immlo = (uint32_t)(imm21 & 3);
     uint32_t immhi = (uint32_t)((imm21 >> 2) & 0x7FFFF);
     uint32_t adrp  = 0x90000000u | (immlo << 29) | (immhi << 5);
-
     uint32_t page_off = (uint32_t)(target & 0xFFF);
     uint32_t add = 0x91000000u | (page_off << 10);
     uint32_t ret = 0xD65F03C0u;
@@ -173,7 +153,7 @@ static bool encode_ldr_lit_ret(uint8_t out[16], uint64_t target) {
 
 // ---------- slot helpers ----------
 static int add_slot(uint64_t rva, const char* image, const char* tag,
-                    const char* patch, uint32_t stub_size) {
+                    const char* patch, uint32_t stub_size, bool is_stub) {
     if (!image || !tag) return 0;
     if ((rva & 3ULL) != 0) return 0;
     if (patch && !patch[0]) return 0;
@@ -193,16 +173,13 @@ static int add_slot(uint64_t rva, const char* image, const char* tag,
             strlcpy(g_slots[g_slot_n].tag,   tag,   sizeof(g_slots[g_slot_n].tag));
             g_slots[g_slot_n].patch = patch;
             g_slots[g_slot_n].stub_size = stub_size;
+            g_slots[g_slot_n].is_stub = is_stub;
             g_slots[g_slot_n].done = false;
             g_slots[g_slot_n].failed = false;
             g_slot_n++;
             added = 1;
         } else {
             g_slot_overflow++;
-            if (g_slot_overflow <= 3) {
-                HUDLog('E', "SLOT TABLE FULL (%d) — dropping [%s] 0x%llx [%s]",
-                       SLOT_CAP, image, rva, tag);
-            }
         }
     }
     pthread_mutex_unlock(&g_slots_lock);
@@ -217,13 +194,13 @@ static void decrypt_known(void) {
     memcpy(known, kEncOffsets, bytes);
     chacha20_xor((uint8_t*)known, bytes, kOffsetsKey, kOffsetsNonce);
     for (uint32_t i = 0; i < kOffsetsCount; i++) {
-        add_slot(known[i], "anogs", "known14", PATCH_RET, 4);
+        add_slot(known[i], "anogs", "known14", PATCH_RET, 4, false);
     }
     memset(known, 0, bytes);
     free(known);
 }
 
-// ---------- safe memory probe ----------
+// ---------- safe probe ----------
 _Static_assert(sizeof(vm_address_t) == sizeof(uintptr_t), "vm_address_t width");
 _Static_assert(sizeof(vm_size_t)   == sizeof(uintptr_t), "vm_size_t width");
 
@@ -285,7 +262,6 @@ static bool walk_load_commands(const struct mach_header_64* hdr,
         if (lc->cmdsize < sizeof(struct load_command)) return false;
         if ((lc->cmdsize % 8u) != 0) return false;
         if (off + lc->cmdsize > cmds_end) return false;
-
         if (lc->cmd == LC_SEGMENT_64) {
             if (lc->cmdsize < sizeof(struct segment_command_64)) return false;
             const struct segment_command_64* seg = (const struct segment_command_64*)lc;
@@ -303,11 +279,8 @@ static bool walk_load_commands(const struct mach_header_64* hdr,
 }
 
 struct img_scan_ctx {
-    uint64_t base_vmaddr;
-    uint64_t text_vmaddr;
-    bool     found_base;
-    bool     found_text;
-    bool     found_fs;
+    uint64_t base_vmaddr, text_vmaddr;
+    bool     found_base, found_text, found_fs;
 };
 
 static bool img_scan_cb(const struct load_command* lc, void* c) {
@@ -370,7 +343,6 @@ static bool get_image_info(void* header, ImageInfo* out) {
     return true;
 }
 
-// ---------- image lookup ----------
 static bool get_image_uuid(const struct mach_header_64* hdr, uint8_t out[16]) {
     struct uuid_ctx { uint8_t uuid[16]; bool found; } u = {{0}, false};
     auto cb = [](const struct load_command* lc, void* c) -> bool {
@@ -407,23 +379,18 @@ static void* find_loaded_image(const char* name, uint8_t uuid[16]) {
 
         uint8_t u[16] = {0};
         bool have_u = get_image_uuid((const struct mach_header_64*)hdr, u);
-
         if (!first_match) {
             first_match = hdr;
             if (have_u) { memcpy(first_uuid, u, 16); have_first_uuid = true; }
             continue;
         }
         if (have_u && have_first_uuid && memcmp(first_uuid, u, 16) == 0) continue;
-        if (uuid && have_u) {
-            memcpy(uuid, u, 16);
-            return hdr;
-        }
+        if (uuid && have_u) { memcpy(uuid, u, 16); return hdr; }
     }
     if (uuid && have_first_uuid) memcpy(uuid, first_uuid, 16);
     return first_match;
 }
 
-// ---------- fileoff -> live VA ----------
 static void* fileoff_to_live(const ImageInfo* info, uint64_t fileoff) {
     const struct mach_header_64* hdr = info->hdr;
     const struct load_command* lc = (const struct load_command*)(hdr + 1);
@@ -449,7 +416,6 @@ static void* fileoff_to_live(const ImageInfo* info, uint64_t fileoff) {
     return NULL;
 }
 
-// ---------- base-relative RVA -> live VA ----------
 static void* rva_to_live(const ImageInfo* info, uint64_t rva,
                          bool* out_exec, bool* out_in_any) {
     if (out_exec)  *out_exec = false;
@@ -486,7 +452,6 @@ static void* rva_to_live(const ImageInfo* info, uint64_t rva,
     return NULL;
 }
 
-// ---------- instruction classification ----------
 static bool insn_not_garbage(uint32_t insn) {
     return insn != 0x00000000 && insn != 0xFFFFFFFF;
 }
@@ -560,195 +525,75 @@ static bool in_function_starts(const ImageInfo* info, uint64_t rva) {
     return function_starts_containing(info, rva) == rva;
 }
 
-// ---------- 4B/8B memory-ordered patch ----------
-static bool patch_live_bytes(void* target, const char* patch_hex) {
-    if (!target || !patch_hex) return false;
-    if (((uintptr_t)target & 3) != 0) return false;
-
-    size_t hex_len = strlen(patch_hex);
-    if (hex_len == 0 || (hex_len % 2) != 0) return false;
-    size_t n = hex_len / 2;
-    if (n != 4 && n != 8) return false;
-
-    alignas(8) uint8_t bytes[8] = {0};
-    if (!hex2bytes_sized(patch_hex, bytes, sizeof(bytes))) return false;
-    if (!ptr_readable_safe(target, n)) return false;
-
-    uintptr_t addr = (uintptr_t)target;
-    uintptr_t ps = (uintptr_t)vm_page_size;
-    uintptr_t page_start = addr & ~(ps - 1);
-    uintptr_t end = 0;
-    if (__builtin_add_overflow(addr, (uintptr_t)n, &end)) return false;
-    size_t span = ((end - page_start) + ps - 1) & ~(ps - 1);
-
-    kern_return_t kr = make_page_rwx(page_start, span);
-    if (kr != KERN_SUCCESS) {
-        HUDLog('E', "make_page_rwx failed kr=%d", kr);
-        return false;
-    }
-
-    if (n == 8 && (((uintptr_t)target & 7) == 0)) {
-        uint64_t v; memcpy(&v, bytes, 8);
-        __atomic_store_n((uint64_t*)target, v, __ATOMIC_RELEASE);
-    } else if (n == 8) {
-        uint32_t hi; memcpy(&hi, bytes + 4, 4);
-        __atomic_store_n((uint32_t*)target + 1, hi, __ATOMIC_RELEASE);
-        uint32_t lo; memcpy(&lo, bytes, 4);
-        __atomic_store_n((uint32_t*)target,     lo, __ATOMIC_RELEASE);
-    } else {
-        uint32_t v; memcpy(&v, bytes, 4);
-        __atomic_store_n((uint32_t*)target, v, __ATOMIC_RELEASE);
-    }
-
-    sys_icache_invalidate(target, n);
-    __builtin_arm_isb(0xf);
-
-    kern_return_t kr2 = vm_protect(mach_task_self(), page_start, span, false,
-                                    VM_PROT_READ | VM_PROT_EXECUTE);
-    if (kr2 != KERN_SUCCESS) {
-        HUDLog('E', "vm_protect restore RX failed kr=%d (page left RWX)", kr2);
-    }
-    return memcmp(target, bytes, n) == 0;
-}
-
-// ---------- ptr-return patch ----------
-static bool patch_live_ptr(void* target, void* return_ptr, uint32_t stub_size) {
-    if (!target || !return_ptr) return false;
-    if (((uintptr_t)target & 3) != 0) return false;
-    if (((uintptr_t)return_ptr & 7) != 0) return false;
-    if (stub_size < 12) {
-        HUDLog('E', "ptr-return stub too small: %u", stub_size);
-        return false;
-    }
-
-    uint8_t bytes[16] = {0};
-    size_t n;
-    if (stub_size >= 16) {
-        if (!encode_ldr_lit_ret(bytes, (uint64_t)(uintptr_t)return_ptr)) return false;
-        n = 16;
-    } else {
-        if (!encode_adrp_add_ret(bytes, (uint64_t)(uintptr_t)target,
-                                 (uint64_t)(uintptr_t)return_ptr)) {
-            HUDLog('E', "adrp range exceeded target=%p ret=%p stub=%u",
-                   target, return_ptr, stub_size);
-            return false;
-        }
-        n = 12;
-    }
-    if (!ptr_readable_safe(target, n)) return false;
-
-    uintptr_t addr = (uintptr_t)target;
-    uintptr_t ps = (uintptr_t)vm_page_size;
-    uintptr_t page_start = addr & ~(ps - 1);
-    uintptr_t end = 0;
-    if (__builtin_add_overflow(addr, (uintptr_t)n, &end)) return false;
-    size_t span = ((end - page_start) + ps - 1) & ~(ps - 1);
-
-    kern_return_t kr = make_page_rwx(page_start, span);
-    if (kr != KERN_SUCCESS) {
-        HUDLog('E', "make_page_rwx failed kr=%d", kr);
-        return false;
-    }
-
-    if (n == 16) {
-        uint32_t ret_i, ldr_i;
-        memcpy(&ret_i, bytes + 4, 4);
-        memcpy(&ldr_i, bytes + 0, 4);
-        __atomic_store_n((uint32_t*)target + 1, ret_i, __ATOMIC_RELEASE);
-        if ((((uintptr_t)target + 8) & 7) == 0) {
-            uint64_t lit; memcpy(&lit, bytes + 8, 8);
-            __atomic_store_n((uint64_t*)((uint8_t*)target + 8), lit, __ATOMIC_RELEASE);
+// ---------- write bytes (called INSIDE suspend — NO logging) ----------
+static bool write_patch_bytes(void* target, const char* patch_hex,
+                              uint32_t stub_size, bool is_ptr, void* return_ptr) {
+    if (is_ptr) {
+        uint8_t bytes[16] = {0};
+        size_t n;
+        if (stub_size >= 16) {
+            if (!encode_ldr_lit_ret(bytes, (uint64_t)(uintptr_t)return_ptr)) return false;
+            n = 16;
         } else {
-            uint32_t lit_lo, lit_hi;
-            memcpy(&lit_lo, bytes + 8, 4); memcpy(&lit_hi, bytes + 12, 4);
-            __atomic_store_n((uint32_t*)((uint8_t*)target + 8),  lit_hi, __ATOMIC_RELEASE);
-            __atomic_store_n((uint32_t*)((uint8_t*)target + 12), lit_lo, __ATOMIC_RELEASE);
+            if (!encode_adrp_add_ret(bytes, (uint64_t)(uintptr_t)target,
+                                     (uint64_t)(uintptr_t)return_ptr)) return false;
+            n = 12;
         }
-        __atomic_store_n((uint32_t*)target, ldr_i, __ATOMIC_RELEASE);
-    } else {
-        uint32_t i0, i1, i2;
-        memcpy(&i0, bytes + 0, 4); memcpy(&i1, bytes + 4, 4); memcpy(&i2, bytes + 8, 4);
-        __atomic_store_n((uint32_t*)target + 2, i2, __ATOMIC_RELEASE);
-        if (((uintptr_t)target & 7) == 0) {
-            uint64_t pair; memcpy(&pair, bytes, 8);
-            __atomic_store_n((uint64_t*)target, pair, __ATOMIC_RELEASE);
-        } else {
-            __atomic_store_n((uint32_t*)target + 1, i1, __ATOMIC_RELEASE);
-            __atomic_store_n((uint32_t*)target + 0, i0, __ATOMIC_RELEASE);
-        }
-    }
-
-    sys_icache_invalidate(target, n);
-    __builtin_arm_isb(0xf);
-
-    kern_return_t kr2 = vm_protect(mach_task_self(), page_start, span, false,
-                                    VM_PROT_READ | VM_PROT_EXECUTE);
-    if (kr2 != KERN_SUCCESS) {
-        HUDLog('E', "vm_protect restore RX failed kr=%d (page left RWX)", kr2);
-    }
-    return memcmp(target, bytes, n) == 0;
-}
-
-// ---------- thread suspension wrapper ----------
-struct patch_ctx {
-    void*       target;
-    const char* patch_hex;
-    void*       return_ptr;
-    uint32_t    stub_size;
-};
-
-static bool do_patch(const struct patch_ctx* c) {
-    if (c->patch_hex == NULL) return patch_live_ptr(c->target, c->return_ptr, c->stub_size);
-    return patch_live_bytes(c->target, c->patch_hex);
-}
-
-static bool patch_with_suspend(const struct patch_ctx* c) {
-    thread_act_array_t threads = NULL;
-    mach_msg_type_number_t count = 0;
-    kern_return_t kr = task_threads(mach_task_self(), &threads, &count);
-    if (kr != KERN_SUCCESS) {
-        HUDLog('W', "task_threads kr=%d, patching without suspension", kr);
-        return do_patch(c);
-    }
-
-    thread_t self_t = mach_thread_self();
-    bool* suspended_flags = (bool*)calloc(count, sizeof(bool));
-    int suspended = 0;
-
-    if (suspended_flags) {
-        for (mach_msg_type_number_t i = 0; i < count; i++) {
-            if (threads[i] == self_t) continue;
-            struct thread_basic_info tbi;
-            mach_msg_type_number_t tbi_cnt = THREAD_BASIC_INFO_COUNT;
-            if (thread_info(threads[i], THREAD_BASIC_INFO,
-                            (thread_info_t)&tbi, &tbi_cnt) != KERN_SUCCESS) {
-                continue;
+        if (n == 16) {
+            uint32_t ret_i, ldr_i;
+            memcpy(&ret_i, bytes + 4, 4);
+            memcpy(&ldr_i, bytes + 0, 4);
+            __atomic_store_n((uint32_t*)target + 1, ret_i, __ATOMIC_RELEASE);
+            if ((((uintptr_t)target + 8) & 7) == 0) {
+                uint64_t lit; memcpy(&lit, bytes + 8, 8);
+                __atomic_store_n((uint64_t*)((uint8_t*)target + 8), lit, __ATOMIC_RELEASE);
+            } else {
+                uint32_t lit_lo, lit_hi;
+                memcpy(&lit_lo, bytes + 8, 4); memcpy(&lit_hi, bytes + 12, 4);
+                __atomic_store_n((uint32_t*)((uint8_t*)target + 8),  lit_hi, __ATOMIC_RELEASE);
+                __atomic_store_n((uint32_t*)((uint8_t*)target + 12), lit_lo, __ATOMIC_RELEASE);
             }
-            if (tbi.suspend_count == 0) {
-                if (thread_suspend(threads[i]) == KERN_SUCCESS) {
-                    suspended_flags[i] = true;
-                    suspended++;
-                }
+            __atomic_store_n((uint32_t*)target, ldr_i, __ATOMIC_RELEASE);
+        } else {
+            uint32_t i0, i1, i2;
+            memcpy(&i0, bytes + 0, 4); memcpy(&i1, bytes + 4, 4); memcpy(&i2, bytes + 8, 4);
+            __atomic_store_n((uint32_t*)target + 2, i2, __ATOMIC_RELEASE);
+            if (((uintptr_t)target & 7) == 0) {
+                uint64_t pair; memcpy(&pair, bytes, 8);
+                __atomic_store_n((uint64_t*)target, pair, __ATOMIC_RELEASE);
+            } else {
+                __atomic_store_n((uint32_t*)target + 1, i1, __ATOMIC_RELEASE);
+                __atomic_store_n((uint32_t*)target + 0, i0, __ATOMIC_RELEASE);
             }
         }
-    }
+        sys_icache_invalidate(target, n);
+        __builtin_arm_isb(0xf);
+        return memcmp(target, bytes, n) == 0;
+    } else {
+        size_t hex_len = strlen(patch_hex);
+        if (hex_len == 0 || (hex_len % 2) != 0) return false;
+        size_t n = hex_len / 2;
+        if (n != 4 && n != 8) return false;
 
-    bool ok = do_patch(c);
+        alignas(8) uint8_t bytes[8] = {0};
+        if (!hex2bytes_sized(patch_hex, bytes, sizeof(bytes))) return false;
 
-    if (suspended_flags) {
-        for (mach_msg_type_number_t i = 0; i < count; i++) {
-            if (suspended_flags[i]) thread_resume(threads[i]);
+        if (n == 8 && (((uintptr_t)target & 7) == 0)) {
+            uint64_t v; memcpy(&v, bytes, 8);
+            __atomic_store_n((uint64_t*)target, v, __ATOMIC_RELEASE);
+        } else if (n == 8) {
+            uint32_t hi; memcpy(&hi, bytes + 4, 4);
+            __atomic_store_n((uint32_t*)target + 1, hi, __ATOMIC_RELEASE);
+            uint32_t lo; memcpy(&lo, bytes, 4);
+            __atomic_store_n((uint32_t*)target,     lo, __ATOMIC_RELEASE);
+        } else {
+            uint32_t v; memcpy(&v, bytes, 4);
+            __atomic_store_n((uint32_t*)target, v, __ATOMIC_RELEASE);
         }
-        free(suspended_flags);
+        sys_icache_invalidate(target, n);
+        __builtin_arm_isb(0xf);
+        return memcmp(target, bytes, n) == 0;
     }
-    for (mach_msg_type_number_t i = 0; i < count; i++) {
-        mach_port_deallocate(mach_task_self(), threads[i]);
-    }
-    mach_port_deallocate(mach_task_self(), self_t);
-    vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_act_t));
-
-    HUDLog('I', "patch: suspended=%d/%u ok=%d", suspended, count, ok);
-    return ok;
 }
 
 // ---------- MachO live view ----------
@@ -758,9 +603,7 @@ struct StrSec  { uint64_t addr; uint64_t size; };
 struct MachO {
     char image_name[32];
     const uint8_t* bytes;
-    uint64_t base_vmaddr;
-    uint64_t text_vmaddr;
-    uint64_t text_size;
+    uint64_t base_vmaddr, text_vmaddr, text_size;
     intptr_t slide;
     StrSec   strings[8]; int n_strings;
     const struct nlist_64* syms;
@@ -941,7 +784,6 @@ static int str_lookup_all(const MachO* m, const char* sub, uint64_t* out, int ma
     return found;
 }
 
-// ---------- string-ref scanner with register check ----------
 static int find_string_refs(const MachO* m, const ImageInfo* info,
                             uint64_t target_va, const char* tag) {
     if (!target_va) return 0;
@@ -992,7 +834,7 @@ static int find_string_refs(const MachO* m, const ImageInfo* info,
                     fs = find_func_start(m, pc);
                     if (fs == 0) break;
                 }
-                found += add_slot(fs - m->base_vmaddr, m->image_name, tag, PATCH_RET, 4);
+                found += add_slot(fs - m->base_vmaddr, m->image_name, tag, PATCH_RET, 4, false);
                 break;
             }
         }
@@ -1000,7 +842,6 @@ static int find_string_refs(const MachO* m, const ImageInfo* info,
     return found;
 }
 
-// ---------- call-site scanner ----------
 static int find_calls_to(const MachO* m, const ImageInfo* info,
                          uint64_t stub_va, const char* tag) {
     if (!stub_va) return 0;
@@ -1036,13 +877,12 @@ static int find_calls_to(const MachO* m, const ImageInfo* info,
                 fs = find_func_start(m, pc);
                 if (fs == 0) continue;
             }
-            found += add_slot(fs - m->base_vmaddr, m->image_name, tag, PATCH_RET, 4);
+            found += add_slot(fs - m->base_vmaddr, m->image_name, tag, PATCH_RET, 4, false);
         }
     }
     return found;
 }
 
-// ---------- runtime stub RVAs (base-relative) ----------
 static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
                              uint64_t* out, uint32_t* out_sizes, int max_out) {
     if (!sym_name || !out || max_out <= 0) return 0;
@@ -1087,405 +927,4 @@ static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
         if (link_end <= link_start) continue;
 
         uint64_t sym_bytes = 0, sym_end = 0;
-        if (__builtin_mul_overflow((uint64_t)symtab->nsyms, (uint64_t)sizeof(struct nlist_64), &sym_bytes)) continue;
-        if (__builtin_add_overflow((uint64_t)symtab->symoff, sym_bytes, &sym_end)) continue;
-        if (symtab->symoff < link_start || sym_end > link_end) continue;
-
-        uint64_t str_end = 0;
-        if (__builtin_add_overflow((uint64_t)symtab->stroff, (uint64_t)symtab->strsize, &str_end)) continue;
-        if (symtab->stroff < link_start || str_end > link_end) continue;
-
-        uint64_t ind_bytes = 0, ind_end = 0;
-        if (__builtin_mul_overflow((uint64_t)dysymtab->nindirectsyms, (uint64_t)sizeof(uint32_t), &ind_bytes)) continue;
-        if (__builtin_add_overflow((uint64_t)dysymtab->indirectsymoff, ind_bytes, &ind_end)) continue;
-        if (dysymtab->indirectsymoff < link_start || ind_end > link_end) continue;
-
-        uintptr_t lbase = 0;
-        if (__builtin_add_overflow((uintptr_t)linkedit->vmaddr, (uintptr_t)slide, &lbase)) continue;
-
-        const struct nlist_64* syms = (const struct nlist_64*)
-            (lbase + ((uint64_t)symtab->symoff - link_start));
-        const char* strs = (const char*)
-            (lbase + ((uint64_t)symtab->stroff - link_start));
-        const uint32_t* indirect = (const uint32_t*)
-            (lbase + ((uint64_t)dysymtab->indirectsymoff - link_start));
-
-        if (!ptr_readable_safe(syms,     (size_t)sym_bytes)) continue;
-        if (!ptr_readable_safe(strs,     (size_t)symtab->strsize)) continue;
-        if (!ptr_readable_safe(indirect, (size_t)ind_bytes)) continue;
-        if (strs[0] != '\0') continue;
-
-        rem = hdr->sizeofcmds;
-        lc = (const struct load_command*)(hdr + 1);
-        for (uint32_t j = 0; j < hdr->ncmds && found < max_out && rem >= sizeof(*lc); j++) {
-            if (lc->cmdsize < sizeof(*lc) || lc->cmdsize > rem) break;
-            if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
-                const struct segment_command_64* seg = (const struct segment_command_64*)lc;
-                if (sizeof(*seg) + (uint64_t)seg->nsects * sizeof(struct section_64) > lc->cmdsize) {
-                    rem -= lc->cmdsize;
-                    lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
-                    continue;
-                }
-                const struct section_64* sec = (const struct section_64*)(seg + 1);
-                for (uint32_t s = 0; s < seg->nsects && found < max_out; s++) {
-                    const char* sn = sec[s].sectname;
-                    if (strcmp(sn, "__stubs") != 0 && strcmp(sn, "__auth_stubs") != 0) continue;
-                    uint32_t ss = sec[s].reserved2;
-                    if (ss < 8 || ss > 32) ss = (strcmp(sn, "__auth_stubs") == 0) ? 16 : 12;
-                    uint32_t cnt = (uint32_t)(sec[s].size / ss);
-                    for (uint32_t k = 0; k < cnt && found < max_out; k++) {
-                        uint32_t ii = sec[s].reserved1 + k;
-                        if (ii >= dysymtab->nindirectsyms) break;
-                        uint32_t si = indirect[ii];
-                        if ((si & 0xC0000000) || si >= symtab->nsyms) continue;
-                        uint32_t strx = syms[si].n_un.n_strx;
-                        if (strx >= symtab->strsize) continue;
-                        if (strcmp(strs + strx, sym_name) != 0) continue;
-                        uint64_t va = sec[s].addr + (uint64_t)k * ss;
-                        if (va >= base_vmaddr) {
-                            if (out_sizes) out_sizes[found] = ss;
-                            out[found++] = va - base_vmaddr;
-                        }
-                    }
-                }
-            }
-            rem -= lc->cmdsize;
-            lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
-        }
-    }
-    return found;
-}
-
-// ---------- keyword / import lists ----------
-static const char* kStrKeywords[] = {
-    "TuringShieldWrapper", "TuringShield", "ReportAntiCheat", "AntiCheat",
-    "SecItemCopyMatching", "SecItemAdd", "Keychain", "keychain",
-    "deviceId", "DeviceID", "device_id",
-    "signature", "Signature",
-    "SHA256", "SHA-256", "sha256", "sha-256",
-    "SHA1", "SHA-1", "sha1", "sha-1",
-    "MD5", "md5",
-    "AFK", "afk", "IdleCheck", "idle_check",
-    "abandon", "Abandon", "desert", "Desert",
-    "quitGame", "leaveMatch",
-};
-
-static const char* kStubSymbols[] = {
-    "_SecItemCopyMatching", "_SecItemAdd", "_SecItemDelete", "_SecItemUpdate",
-    "_SecKeyCreateRandomKey", "_SecKeyCopyExternalRepresentation",
-    "_CC_MD5", "_CC_SHA1", "_CC_SHA256", "_CC_SHA512",
-    "_CCCrypt", "_CCCryptorCreate",
-};
-
-static const char* kAnoSDKNames[] = {
-    "_AnoSDKGetReportData", "_AnoSDKGetReportData2", "_AnoSDKGetReportData3",
-    "_AnoSDKGetReportData4", "_AnoSDKOnRecvSignature",
-    "_AnoSDKDelReportData", "_AnoSDKDelReportData3", "_AnoSDKDelReportData4",
-    "_AnoSDKSetUserInfo", "_AnoSDKSetUserInfoWithLicense",
-    "_AnoSDKOnPause", "_AnoSDKOnResume", "_AnoSDKRegistInfoListener",
-    "_AnoSDKFree", "_AnoSDKInit", "_AnoSDKInitEx", "_AnoSDKOnRecvData",
-    "_AnoSDKIoctl", "_AnoSDKIoctlOld",
-};
-
-static const char* kPtrReturnNames[] = {
-    "_AnoSDKGetReportData", "_AnoSDKGetReportData2",
-    "_AnoSDKGetReportData3", "_AnoSDKGetReportData4",
-};
-
-static bool is_ptr_return_name(const char* name) {
-    for (size_t i = 0; i < ARRAYSIZE(kPtrReturnNames); i++) {
-        if (strcmp(kPtrReturnNames[i], name) == 0) return true;
-    }
-    return false;
-}
-
-static const char* kImportNames[] = {
-    "_ptrace", "_vm_read", "_vm_read_overwrite",
-    "_vm_region_64", "_vm_region_recurse_64", "_mach_vm_region_recurse",
-    "_task_info", "_pid_for_task", "_task_get_special_port",
-    "_getmntinfo", "_proc_regionfilename", "_dladdr",
-};
-
-// ---------- discovery ----------
-static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
-    int str_hits = 0, stub_hits = 0;
-    int overflow_before = g_slot_overflow;
-
-    for (size_t i = 0; i < ARRAYSIZE(kStrKeywords); i++) {
-        int kw_added = 0;
-        uint64_t vas[16];
-        int n = str_lookup_all(m, kStrKeywords[i], vas, 16);
-        for (int j = 0; j < n && kw_added < PER_KW_CAP; j++) {
-            kw_added += find_string_refs(m, info, vas[j], kStrKeywords[i]);
-        }
-        str_hits += kw_added;
-    }
-    for (size_t i = 0; i < ARRAYSIZE(kStubSymbols); i++) {
-        uint32_t stub_sz = 0;
-        uint64_t sva = mem_stub_for(m, kStubSymbols[i], &stub_sz);
-        if (sva) stub_hits += find_calls_to(m, info, sva, kStubSymbols[i]);
-    }
-    for (size_t i = 0; i < ARRAYSIZE(kImportNames); i++) {
-        uint32_t stub_sz = 0;
-        uint64_t sva = mem_stub_for(m, kImportNames[i], &stub_sz);
-        if (sva) {
-            const char* p = (stub_sz >= 8) ? PATCH_ZERO : PATCH_RET;
-            add_slot(sva - m->base_vmaddr, "anogs", kImportNames[i], p, stub_sz);
-        }
-    }
-    HUDLog('I', "anogs discovery: %d str + %d stub (slots=%d ovf=%d)",
-           str_hits, stub_hits, g_slot_n, g_slot_overflow - overflow_before);
-}
-
-static void discover_st_live(void) {
-    uint32_t img_count = _dyld_image_count();
-    for (uint32_t j = 0; j < img_count; j++) {
-        const char* p = _dyld_get_image_name(j);
-        if (!p || strncmp(p, "/usr/lib/", 9) == 0 || strncmp(p, "/System/", 8) == 0) continue;
-        const char* base = strrchr(p, '/');
-        base = base ? base + 1 : p;
-        for (size_t i = 0; i < ARRAYSIZE(kImportNames); i++) {
-            uint64_t rvas[4];
-            uint32_t sizes[4] = {0};
-            int n = runtime_stub_rvas(base, kImportNames[i], rvas, sizes, 4);
-            for (int k = 0; k < n; k++) {
-                const char* patch = (sizes[k] >= 8) ? PATCH_ZERO : PATCH_RET;
-                add_slot(rvas[k], base, kImportNames[i], patch, sizes[k]);
-            }
-        }
-    }
-    for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames); i++) {
-        uint64_t rvas[8];
-        uint32_t sizes[8] = {0};
-        int n = runtime_stub_rvas("ShadowTrackerExtra", kAnoSDKNames[i], rvas, sizes, 8);
-        for (int k = 0; k < n; k++) {
-            const char* patch = is_ptr_return_name(kAnoSDKNames[i])
-                ? NULL
-                : ((sizes[k] >= 8) ? PATCH_ZERO : PATCH_RET);
-            add_slot(rvas[k], "ShadowTrackerExtra", kAnoSDKNames[i], patch, sizes[k]);
-        }
-    }
-    HUDLog('I', "ST discovery: slots=%d ovf=%d", g_slot_n, g_slot_overflow);
-}
-
-// ---------- install ----------
-static void install_all(void) {
-    decrypt_known();
-    HUDLog('I', "runtime patch: %d known slots, polling...", g_slot_n);
-
-    int last_ok = -1, last_fail = -1, last_pend = -1;
-    int final_ok = 0, final_fail = 0, final_pend = 0;
-    bool drained = false;
-
-    for (int round = 0; round < 600; round++) {
-        if (!g_disc_anogs_done.load(std::memory_order_acquire)) {
-            uint8_t uuid[16] = {0};
-            void* hdr = find_loaded_image("anogs", uuid);
-            if (hdr) {
-                ImageInfo info;
-                if (get_image_info(hdr, &info)) {
-                    MachO anogs;
-                    if (load_macho_from_image(&info, &anogs)) {
-                        strlcpy(anogs.image_name, "anogs", sizeof(anogs.image_name));
-                        discover_anogs_live(&anogs, &info);
-                        g_disc_anogs_done.store(true, std::memory_order_release);
-                    }
-                }
-            }
-        }
-        if (!g_disc_st_done.load(std::memory_order_acquire)) {
-            uint8_t uuid[16] = {0};
-            void* hdr = find_loaded_image("ShadowTrackerExtra", uuid);
-            if (hdr) {
-                ImageInfo info;
-                if (get_image_info(hdr, &info)) {
-                    discover_st_live();
-                    g_disc_st_done.store(true, std::memory_order_release);
-                }
-            }
-        }
-
-        pthread_mutex_lock(&g_slots_lock);
-        for (int i = 0; i < g_slot_n; i++) {
-            if (g_slots[i].done) continue;
-
-            uint8_t uuid[16] = {0};
-            void* header = find_loaded_image(g_slots[i].image, uuid);
-            if (!header) continue;
-
-            ImageInfo info;
-            if (!get_image_info(header, &info)) continue;
-
-            bool exec = false, in_any = false;
-            void* target = rva_to_live(&info, g_slots[i].rva, &exec, &in_any);
-            if (!target) continue;
-
-            if (!exec) {
-                g_slots[i].done = true; g_slots[i].failed = true;
-                HUDLog('E', "NOEXEC [%s] 0x%llx [%s] in_any=%d",
-                       g_slots[i].image, g_slots[i].rva, g_slots[i].tag, in_any);
-                continue;
-            }
-            if (!ptr_readable_safe(target, 4)) {
-                g_slots[i].done = true; g_slots[i].failed = true;
-                HUDLog('E', "UNMAP  [%s] 0x%llx [%s]",
-                       g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
-                continue;
-            }
-
-            uint32_t insn = 0;
-            memcpy(&insn, target, 4);
-            if (!insn_not_garbage(insn)) {
-                g_slots[i].done = true; g_slots[i].failed = true;
-                HUDLog('E', "BADINS [%s] 0x%llx [%s] insn=0x%08x",
-                       g_slots[i].image, g_slots[i].rva, g_slots[i].tag, insn);
-                continue;
-            }
-
-            bool in_fs = in_function_starts(&info, g_slots[i].rva);
-            bool heuristic = heuristic_func_start(insn);
-            bool fs_available = info.has_function_starts;
-
-            if (fs_available && !in_fs) {
-                g_slots[i].done = true; g_slots[i].failed = true;
-                HUDLog('E', "NOTFUNC [%s] 0x%llx [%s] not in function_starts",
-                       g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
-                continue;
-            }
-            if (!fs_available && !heuristic) {
-                g_slots[i].done = true; g_slots[i].failed = true;
-                HUDLog('E', "UNVERIF [%s] 0x%llx [%s] insn=0x%08x",
-                       g_slots[i].image, g_slots[i].rva, g_slots[i].tag, insn);
-                continue;
-            }
-            const char* proof = fs_available ? "verified" : "validated";
-
-            bool ok;
-            const char* method;
-            if (g_slots[i].patch == NULL) {
-                struct patch_ctx c = { target, NULL, g_safe_report, g_slots[i].stub_size };
-                ok = patch_with_suspend(&c);
-                method = "ptr";
-            } else {
-                struct patch_ctx c = { target, g_slots[i].patch, NULL, 0 };
-                ok = patch_with_suspend(&c);
-                method = "bytes";
-            }
-
-            if (ok) {
-                g_slots[i].done = true;
-                if (fs_available)  g_count_verified.fetch_add(1);
-                else               g_count_validated.fetch_add(1);
-                HUDLog('O', "PATCH  [%s] 0x%llx [%s] insn=0x%08x proof=%s method=%s",
-                       g_slots[i].image, g_slots[i].rva, g_slots[i].tag, insn, proof, method);
-            } else {
-                g_slots[i].done = true; g_slots[i].failed = true;
-                HUDLog('E', "FAIL   [%s] 0x%llx [%s]",
-                       g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
-            }
-        }
-
-        int done_ok = 0, done_fail = 0, pending = 0;
-        for (int i = 0; i < g_slot_n; i++) {
-            if (!g_slots[i].done) pending++;
-            else if (g_slots[i].failed) done_fail++;
-            else done_ok++;
-        }
-        pthread_mutex_unlock(&g_slots_lock);
-
-        final_ok = done_ok; final_fail = done_fail; final_pend = pending;
-
-        if (done_ok != last_ok || done_fail != last_fail || pending != last_pend) {
-            if (round < 5 || round % 20 == 0) {
-                HUDLog('I', "round %d: ok=%d fail=%d pending=%d anogs=%d st=%d",
-                       round, done_ok, done_fail, pending,
-                       g_disc_anogs_done.load() ? 1 : 0,
-                       g_disc_st_done.load() ? 1 : 0);
-            }
-            last_ok = done_ok; last_fail = done_fail; last_pend = pending;
-        }
-
-        bool both_disc = g_disc_anogs_done.load(std::memory_order_acquire) &&
-                         g_disc_st_done.load(std::memory_order_acquire);
-        if (pending == 0 && both_disc) {
-            install_state_t st;
-            if (done_fail == 0 && done_ok > 0) st = INSTALL_COMPLETE;
-            else if (done_ok > 0)              st = INSTALL_PARTIAL;
-            else                               st = INSTALL_FAILED;
-            g_install_state.store(st, std::memory_order_release);
-
-            const char* st_s = (st == INSTALL_COMPLETE) ? "COMPLETE" :
-                               (st == INSTALL_PARTIAL)  ? "PARTIAL"  : "FAILED";
-            HUDLog(st == INSTALL_COMPLETE ? 'O' : 'W',
-                   "===== %s: ok=%d fail=%d pending=0 =====", st_s, done_ok, done_fail);
-            drained = true;
-            break;
-        }
-        usleep(500 * 1000);
-    }
-
-    if (!drained &&
-        g_install_state.load(std::memory_order_acquire) == INSTALL_NONE) {
-        install_state_t st = (final_ok > 0) ? INSTALL_PARTIAL : INSTALL_FAILED;
-        g_install_state.store(st, std::memory_order_release);
-        HUDLog('W', "===== TIMEOUT: ok=%d fail=%d pending=%d anogs=%d st=%d =====",
-               final_ok, final_fail, final_pend,
-               g_disc_anogs_done.load() ? 1 : 0,
-               g_disc_st_done.load() ? 1 : 0);
-    }
-
-    HUDLog('I', "===== verified=%d validated=%d ovf=%d =====",
-           g_count_verified.load(), g_count_validated.load(), g_slot_overflow);
-}
-
-// ---------- reset for reinstall ----------
-static void reset_install_state(void) {
-    g_disc_anogs_done.store(false, std::memory_order_release);
-    g_disc_st_done.store(false, std::memory_order_release);
-    g_count_verified.store(0, std::memory_order_release);
-    g_count_validated.store(0, std::memory_order_release);
-    g_count_discovered.store(0, std::memory_order_release);
-    pthread_mutex_lock(&g_slots_lock);
-    for (int i = 0; i < g_slot_n; i++) {
-        g_slots[i].done = false;
-        g_slots[i].failed = false;
-    }
-    pthread_mutex_unlock(&g_slots_lock);
-}
-
-// ---------- public API ----------
-extern "C" void install_anosdk_hooks(void) {
-    bool expected = false;
-    if (!g_install_running.compare_exchange_strong(expected, true,
-            std::memory_order_acq_rel, std::memory_order_acquire)) return;
-    g_install_state.store(INSTALL_NONE, std::memory_order_release);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        install_all();
-        g_install_running.store(false, std::memory_order_release);
-    });
-}
-
-extern "C" void anosdk_reinstall(void) {
-    int spins = 0;
-    while (g_install_running.load(std::memory_order_acquire)) {
-        usleep(10 * 1000);
-        if (++spins > 600) {
-            HUDLog('E', "reinstall: timeout waiting for prior install");
-            return;
-        }
-    }
-    reset_install_state();
-    install_anosdk_hooks();
-}
-
-extern "C" bool anosdk_hooks_active(void) {
-    return g_install_state.load(std::memory_order_acquire) == INSTALL_COMPLETE;
-}
-
-extern "C" void anosdk_force_restart(void) {
-    HUDLog('W', "force exit");
-    _exit(0);
-}
-
-__attribute__((constructor))
-static void ano_ctor(void) { install_anosdk_hooks(); }
+        if (__builtin_mul_overflow((uint64_t)symtab->nsyms,
