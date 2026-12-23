@@ -1446,7 +1446,8 @@ static void hud_ns_exception_handler(NSException* exception) {
 
 static void hud_cpp_terminate_handler(void) {
     if (!g_crash_saved.exchange(true, std::memory_order_acq_rel) && g_crash_path[0] != '\0') {
-        const char* what_msg = "std::terminate() called without active exception";
+        const char* what_msg = "std::terminate() called";
+#if defined(__cpp_exceptions)
         std::string what_buf;
         try {
             if (auto eptr = std::current_exception()) {
@@ -1458,10 +1459,11 @@ static void hud_cpp_terminate_handler(void) {
         } catch (...) {
             what_msg = "unknown C++ exception";
         }
+#endif
 
         int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
-            crash_write_str(fd, "[CRASH] C++ Exception: ");
+            crash_write_str(fd, "[CRASH] C++ Terminate: ");
             crash_write_str(fd, what_msg);
             crash_write_str(fd, "\nBacktrace:\n");
             void* frames[24];
