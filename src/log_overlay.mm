@@ -143,7 +143,7 @@ static NSString* safe_nsstring(const std::string& s) {
     return str ?: @"";
 }
 
-// Singleton لا يُدمّر أبداً لتجنب Static Initialization/Destruction Order Fiasco في Mach-O dylibs
+// Singleton لا يُدمّر أبداً لتجنب Static Initialization/Destruction Order Fiasco
 struct LogEngine {
     std::mutex            mtx;
     std::deque<LogRecord> ring;
@@ -236,12 +236,12 @@ static void append_record_pure_cpp(int level,
     rec.func_name  = (func && func[0] != '\0') ? func : "";
 
     const char* safe_body = body_cstr ? body_cstr : "(null)";
-    size_t body_len = std::strnlen(safe_body, kMaxMessageBytes);
+    // strnlen (POSIX) — غير مغلَّف في std:: على libc++
+    size_t body_len = strnlen(safe_body, kMaxMessageBytes);
     rec.body.assign(safe_body, body_len);
     if (body_len == kMaxMessageBytes) {
         rec.body.append(" …[truncated]");
     }
-    // إزالة سطر جديد زائد في النهاية لأن كل سجل صف مستقل في UITableView
     while (!rec.body.empty() && (rec.body.back() == '\n' || rec.body.back() == '\r')) {
         rec.body.pop_back();
     }
@@ -272,7 +272,6 @@ static void append_record_pure_cpp(int level,
         eng.generation++;
     }
 
-    // تسجيل سريع وآمن في نظام Unified Logging بدون ObjC/NSLog overhead
     if (eng.oslog) {
         os_log_type_t otype = OS_LOG_TYPE_DEFAULT;
         if (level == HUD_LEVEL_ERR)      otype = OS_LOG_TYPE_ERROR;
@@ -546,7 +545,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
 @property (nonatomic, strong) UIButton*    floatingBtn;
 @property (nonatomic, strong) UIButton*    filterBtn;
 @property (nonatomic, strong) UIButton*    pauseBtn;
-@property (nonatomic, strong) UIButton*    copyBtn;
+@property (nonatomic, strong) UIButton*    dupBtn;       // كان copyBtn — يبدأ بـ copy → ARC ownership
 @property (nonatomic, strong) UIButton*    exportBtn;
 @property (nonatomic, weak)   UIWindow*    previousKeyWindow;
 
@@ -607,7 +606,6 @@ static NSString* format_record_plain(const LogRecord& rec) {
     if (CGRectIsEmpty(b)) return;
     UIEdgeInsets safe = self.view.safeAreaInsets;
 
-    // تثبيت النافذة داخل الشاشة عند التدوير
     CGRect cf = self.container.frame;
     CGFloat maxW = MAX(kMinOverlayWidth, b.size.width - safe.left - safe.right - 8.0);
     CGFloat maxH = MAX(kMinOverlayHeight, b.size.height - safe.top - safe.bottom - 8.0);
@@ -617,7 +615,6 @@ static NSString* format_record_plain(const LogRecord& rec) {
     cf.origin.y = MAX(safe.top + 4.0,  MIN(b.size.height - safe.bottom - kHeaderHeight - 4.0, cf.origin.y));
     self.container.frame = cf;
 
-    // تثبيت الزر العائم
     CGRect bf = self.floatingBtn.frame;
     bf.origin.x = MAX(safe.left + 4.0, MIN(b.size.width - safe.right - bf.size.width - 4.0, bf.origin.x));
     bf.origin.y = MAX(safe.top + 4.0,  MIN(b.size.height - safe.bottom - bf.size.height - 4.0, bf.origin.y));
@@ -701,7 +698,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
     UIButton* fltBtn  = [self makeButtonWithTitle:@"ALL" action:@selector(onFilter)];
     UIButton* pauBtn  = [self makeButtonWithTitle:@"⏸"   action:@selector(onPause)];
 
-    self.copyBtn   = cpyBtn;
+    self.dupBtn    = cpyBtn;
     self.exportBtn = expBtn;
     self.filterBtn = fltBtn;
     self.pauseBtn  = pauBtn;
@@ -756,7 +753,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
     [container addSubview:toast];
     self.toastLabel = toast;
 
-    // --- قيود Auto Layout داخل الحاوية ---
+    // --- قيود Auto Layout ---
     [NSLayoutConstraint activateConstraints:@[
         [header.topAnchor constraintEqualToAnchor:container.topAnchor],
         [header.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
@@ -803,7 +800,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
         [toast.widthAnchor constraintGreaterThanOrEqualToConstant:110.0],
     ]];
 
-    // --- الزر العائم عند التصغير (قابل للسحب) ---
+    // --- الزر العائم عند التصغير ---
     UIButton* bubble = [UIButton buttonWithType:UIButtonTypeCustom];
     bubble.frame = CGRectMake(12, 60, kBubbleWidth, kBubbleHeight);
     bubble.backgroundColor = [UIColor colorWithRed:0.05 green:0.10 blue:0.18 alpha:0.94];
@@ -834,8 +831,6 @@ static NSString* format_record_plain(const LogRecord& rec) {
     }];
 }
 
-// --- تحديث البيانات بأمان وأداء عالٍ ---
-
 - (void)refreshFromEngineForce:(BOOL)force {
     LogEngine& eng = engine();
 
@@ -858,7 +853,6 @@ static NSString* format_record_plain(const LogRecord& rec) {
 
     self.lastRenderedGen = gen;
 
-    // تصفية السجلات خارج القفل لعدم تعطيل أي خيط يعمل في الخلفية
     _visible.clear();
     _visible.reserve(snapshot.size());
     for (auto& rec : snapshot) {
@@ -873,7 +867,6 @@ static NSString* format_record_plain(const LogRecord& rec) {
         _visible.push_back(std::move(rec));
     }
 
-    // تحديث شريط العنوان ومؤشر الذاكرة
     double memMB = current_memory_mb();
     self.titleLabel.text = [NSString stringWithFormat:
                             @"#%llu (%zu) | O:%llu W:%llu E:%llu H:%llu | %.0fMB",
@@ -881,7 +874,6 @@ static NSString* format_record_plain(const LogRecord& rec) {
                             (unsigned long long)ok, (unsigned long long)wrn,
                             (unsigned long long)err, (unsigned long long)hok, memMB];
 
-    // تحديث شارة الأخطاء على الزر العائم عند التصغير
     if (err > 0) {
         [self.floatingBtn setTitle:[NSString stringWithFormat:@"E:%llu", (unsigned long long)err]
                           forState:UIControlStateNormal];
@@ -965,7 +957,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
     [self presentViewController:ac animated:YES completion:nil];
 }
 
-// --- UITextFieldDelegate (إدارة الكيبورد دون سرقة التركيز من التطبيق) ---
+// --- UITextFieldDelegate ---
 
 - (BOOL)textFieldShouldBeginEditing:(UITextField*)textField {
     if (@available(iOS 13.0, *)) {
@@ -1041,7 +1033,6 @@ static NSString* format_record_plain(const LogRecord& rec) {
     NSURL* fileURL = [NSURL fileURLWithPath:path];
     UIActivityViewController* avc = [[UIActivityViewController alloc] initWithActivityItems:@[fileURL]
                                                                       applicationActivities:nil];
-    // ضروري لمنع الكراش على iPad
     avc.popoverPresentationController.sourceView = self.exportBtn;
     avc.popoverPresentationController.sourceRect = self.exportBtn.bounds;
     [self presentViewController:avc animated:YES completion:nil];
@@ -1092,7 +1083,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
 @end
 
 // ============================================================================
-//  تثبيت النافذة وإدارة دورة الحياة (متوافق مع Scene و Legacy IPAs)
+//  تثبيت النافذة وإدارة دورة الحياة
 // ============================================================================
 
 static HUDPassthroughWindow*  g_hud_window = nil;
@@ -1148,7 +1139,6 @@ static void try_build_overlay_on_main(void) {
         }
     }
 
-    // Fallback لتطبيقات وألعاب Mach-O التي لا تستخدم UIScene
     if (!win) {
         if (app.windows.count == 0 && !app.delegate) return;
         win = [[HUDPassthroughWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -1216,7 +1206,6 @@ void install_log_overlay(void) {
 
         try_build_overlay_on_main();
 
-        // مؤقت خفيف غير حاجز (بدون usleep) يتوقف تلقائياً فور نجاح التركيب
         if (!g_hud_window) {
             __block int attempts = 0;
             g_retry_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -1240,7 +1229,6 @@ void install_log_overlay(void) {
 
 __attribute__((constructor))
 static void log_overlay_ctor(void) {
-    // تهيئة المحرك الأساسي بأمان قبل أي استدعاء، وتأجيل UI حتى جاهزية Main Queue
     (void)engine();
     install_log_overlay();
 }
