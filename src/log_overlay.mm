@@ -10,8 +10,9 @@
 #import <QuartzCore/QuartzCore.h>
 #import <os/log.h>
 #import <mach/mach.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
 #import <execinfo.h>
-#import <dlfcn.h>
 #import <pthread.h>
 #import <sys/time.h>
 #import <sys/ucontext.h>
@@ -20,6 +21,11 @@
 #import <unistd.h>
 #import <limits.h>
 #import <time.h>
+#if defined(__has_feature)
+#if __has_feature(ptrauth_calls)
+#import <ptrauth.h>
+#endif
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -129,7 +135,7 @@ static bool icontains(const std::string& haystack, const std::string& needle_low
 }
 
 static double current_memory_mb() {
-    task_vm_info_data_t info;
+    task_vm_info_data_t info = {};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
         return (double)info.phys_footprint / (1024.0 * 1024.0);
@@ -160,8 +166,8 @@ struct LogEngine {
     uint64_t              cnt_err = 0;
     uint64_t              cnt_hok = 0;
     uint64_t              generation = 0;
-    struct timespec       t0 = {0, 0};
-    struct timespec       last_ts = {0, 0};
+    struct timespec       t0 = {};
+    struct timespec       last_ts = {};
     std::atomic<bool>     flush_pending{false};
     std::atomic<bool>     ui_installed{false};
     std::atomic<bool>     bootstrap_started{false};
@@ -184,12 +190,27 @@ static thread_local bool tl_reentrant_guard = false;
 // إعلانات مسبقة
 static void schedule_ui_flush(void);
 static void hud_flush_ui_on_main(BOOL force);
-static void crash_record_breadcrumb(uint64_t seq, int level, const char* thread_tag, const char* body);
-static void crash_flush_attempt1_trace(void);
-static void crash_set_session_flag(int which, bool val);
-static void crash_reclaim_handlers(void);
-static void crash_ensure_paths_ready(void);
-static void crash_display_attempt1_on_hud(void);
+
+// إعلانات الطبقات الثلاث لتشخيص الانهيار
+enum CrashSessionState : int {
+    kSessionBooting    = 0,
+    kSessionForeground = 1,
+    kSessionBackground = 2,
+    kSessionCleanExit  = 3
+};
+
+static void crash_l1_init_paths_early(void);
+static void crash_l1_record_breadcrumb(uint64_t seq, int level, const char* thread_tag, const char* body);
+static void crash_l1_set_state(CrashSessionState state);
+static void crash_l1_mark_memory_warning(void);
+static void crash_l1_flush_session_file(bool force);
+
+static void crash_l2_ensure_thread_altstack(void);
+static void crash_l2_refresh_image_cache(void);
+static void crash_l2_install_or_reclaim_handlers(void);
+
+static void crash_l3_stage_previous_session(void);
+static void crash_l3_deliver_to_hud(void);
 
 static void append_record_pure_cpp(int level,
                                    const char* file,
@@ -203,16 +224,19 @@ static void append_record_pure_cpp(int level,
         ~GuardReset() { tl_reentrant_guard = false; }
     } reset_guard;
 
+    // تفعيل sigaltstack تلقائياً لأي خيط نشط يدخل الـ Logger
+    crash_l2_ensure_thread_altstack();
+
     // 1. الوقت الحقيقي (آمن خيطياً)
-    struct timeval tv;
+    struct timeval tv = {};
     gettimeofday(&tv, nullptr);
-    struct tm tm_now;
+    struct tm tm_now = {};
     localtime_r(&tv.tv_sec, &tm_now);
 
     // 2. معلومات الثريد بدون لمس NSThread / ObjC
     uint64_t tid = 0;
     pthread_threadid_np(nullptr, &tid);
-    char tname[32] = {0};
+    char tname[32] = {};
     pthread_getname_np(pthread_self(), tname, sizeof(tname));
 
     char tbuf[48];
@@ -234,7 +258,7 @@ static void append_record_pure_cpp(int level,
     }
 
     // 4. الزمن المنقضي والفارق الزمني
-    struct timespec now_mono;
+    struct timespec now_mono = {};
     clock_gettime(CLOCK_MONOTONIC, &now_mono);
 
     LogRecord rec;
@@ -285,8 +309,10 @@ static void append_record_pure_cpp(int level,
         eng.generation++;
     }
 
-    // حفظ آخر السجلات لجمع سياق المحاولة الأولى قبل أي كراش
-    crash_record_breadcrumb(rec.seq, level, tbuf, rec.body.c_str());
+    // Layer 1: حفظ آخر السجلات في مخزن Breadcrumbs خالي من القفل للـ Signal Handler
+    if (std::strncmp(rec.body.c_str(), "[CRASH", 6) != 0) {
+        crash_l1_record_breadcrumb(rec.seq, level, tbuf, rec.body.c_str());
+    }
 
     if (eng.oslog) {
         os_log_type_t otype = OS_LOG_TYPE_DEFAULT;
@@ -838,6 +864,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
     [UIView animateWithDuration:0.15 animations:^{
         self.toastLabel.alpha = 1.0;
     } completion:^(BOOL finished) {
+        (void)finished;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(900 * NSEC_PER_MSEC)),
                        dispatch_get_main_queue(), ^{
             [UIView animateWithDuration:0.25 animations:^{
@@ -932,6 +959,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
 // --- UITableViewDataSource / Delegate ---
 
 - (NSInteger)tableView:(UITableView*)tableView numberOfRowsInSection:(NSInteger)section {
+    (void)tableView; (void)section;
     return (NSInteger)_visible.size();
 }
 
@@ -946,6 +974,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
 }
 
 - (void)tableView:(UITableView*)tableView didSelectRowAtIndexPath:(NSIndexPath*)indexPath {
+    (void)tableView;
     if (indexPath.row < 0 || (size_t)indexPath.row >= _visible.size()) return;
     const LogRecord& rec = _visible[(size_t)indexPath.row];
     UIPasteboard.generalPasteboard.string = format_record_plain(rec);
@@ -967,6 +996,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
                                                                 message:fullText
                                                          preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:@"Copy" style:UIAlertActionStyleDefault handler:^(UIAlertAction* a) {
+        (void)a;
         UIPasteboard.generalPasteboard.string = fullText;
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"Close" style:UIAlertActionStyleCancel handler:nil]];
@@ -976,6 +1006,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
 // --- UITextFieldDelegate ---
 
 - (BOOL)textFieldShouldBeginEditing:(UITextField*)textField {
+    (void)textField;
     if (@available(iOS 13.0, *)) {
         for (UIWindow* w in self.view.window.windowScene.windows) {
             if (w.isKeyWindow && w != self.view.window) {
@@ -989,6 +1020,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
 }
 
 - (void)textFieldDidEndEditing:(UITextField*)textField {
+    (void)textField;
     if (self.previousKeyWindow) {
         [self.previousKeyWindow makeKeyWindow];
         self.previousKeyWindow = nil;
@@ -1102,10 +1134,10 @@ static NSString* format_record_plain(const LogRecord& rec) {
 //  تثبيت النافذة وإدارة دورة الحياة
 // ============================================================================
 
-static HUDPassthroughWindow*  g_hud_window = nil;
-static HUDRootViewController* g_hud_vc     = nil;
+static HUDPassthroughWindow*  g_hud_window  = nil;
+static HUDRootViewController* g_hud_vc      = nil;
 static dispatch_source_t      g_retry_timer = nil;
-static dispatch_source_t      g_trace_timer = nil;
+static dispatch_source_t      g_l1_timer    = nil;
 
 static void hud_flush_ui_on_main(BOOL force) {
     if (!g_hud_vc) return;
@@ -1176,8 +1208,8 @@ static void try_build_overlay_on_main(void) {
         g_retry_timer = nil;
     }
 
-    // المحاولة الثانية: عرض سبب كراش المحاولة الأولى الآن بعد جاهزية الـ HUD
-    crash_display_attempt1_on_hud();
+    // Layer 3: عرض تقرير الجلسة السابقة بعد جاهزية نافذة الـ HUD فعلياً
+    crash_l3_deliver_to_hud();
     hud_flush_ui_on_main(YES);
 }
 
@@ -1209,68 +1241,87 @@ void install_log_overlay(void) {
     }
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        crash_ensure_paths_ready();
+        crash_l2_ensure_thread_altstack();
+        crash_l1_init_paths_early();
+        crash_l2_refresh_image_cache();
+        crash_l2_install_or_reclaim_handlers();
 
         NSNotificationCenter* nc = NSNotificationCenter.defaultCenter;
-        void (^onLifecycle)(NSNotification*) = ^(NSNotification* note) {
-            crash_reclaim_handlers();
-            try_build_overlay_on_main();
-        };
-
         [nc addObserverForName:UIApplicationDidFinishLaunchingNotification
-                        object:nil queue:NSOperationQueue.mainQueue usingBlock:onLifecycle];
+                        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification* note) {
+            (void)note;
+            crash_l2_refresh_image_cache();
+            crash_l2_install_or_reclaim_handlers();
+            try_build_overlay_on_main();
+            crash_l1_flush_session_file(true);
+        }];
         [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification* note) {
-            crash_set_session_flag(1, false);
-            crash_reclaim_handlers();
+            (void)note;
+            crash_l1_set_state(kSessionForeground);
+            crash_l2_refresh_image_cache();
+            crash_l2_install_or_reclaim_handlers();
             try_build_overlay_on_main();
-            crash_flush_attempt1_trace();
+            crash_l1_flush_session_file(true);
         }];
         [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
                         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification* note) {
-            crash_set_session_flag(1, true);
-            crash_flush_attempt1_trace();
+            (void)note;
+            crash_l1_set_state(kSessionBackground);
+            crash_l1_flush_session_file(true);
         }];
         [nc addObserverForName:UIApplicationWillEnterForegroundNotification
                         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification* note) {
-            crash_set_session_flag(1, false);
-            crash_reclaim_handlers();
-            crash_flush_attempt1_trace();
+            (void)note;
+            crash_l1_set_state(kSessionForeground);
+            crash_l2_install_or_reclaim_handlers();
+            crash_l1_flush_session_file(true);
         }];
         [nc addObserverForName:UIApplicationWillTerminateNotification
                         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification* note) {
-            crash_set_session_flag(0, true);
-            crash_flush_attempt1_trace();
+            (void)note;
+            crash_l1_set_state(kSessionCleanExit);
+            crash_l1_flush_session_file(true);
         }];
         [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
                         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification* note) {
-            crash_set_session_flag(2, true);
-            crash_flush_attempt1_trace();
+            (void)note;
+            crash_l1_mark_memory_warning();
+            crash_l1_flush_session_file(true);
         }];
         if (@available(iOS 13.0, *)) {
             [nc addObserverForName:UISceneDidActivateNotification
-                            object:nil queue:NSOperationQueue.mainQueue usingBlock:onLifecycle];
+                            object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification* note) {
+                (void)note;
+                crash_l1_set_state(kSessionForeground);
+                crash_l2_install_or_reclaim_handlers();
+                try_build_overlay_on_main();
+            }];
         }
 
-        // استعادة معالجات الكراش إذا استبدلتها اللعبة أثناء الإقلاع
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ crash_reclaim_handlers(); });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ crash_reclaim_handlers(); });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ crash_reclaim_handlers(); });
-
-        // حفظ دوري خفيف لحالة المحاولة الأولى (كل 500ms) لكشف SIGKILL / CS_KILL / OOM / _exit
-        g_trace_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-                                               dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-        dispatch_source_set_timer(g_trace_timer,
-                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
-                                  (uint64_t)(500 * NSEC_PER_MSEC),
-                                  (uint64_t)(100 * NSEC_PER_MSEC));
-        dispatch_source_set_event_handler(g_trace_timer, ^{
-            crash_flush_attempt1_trace();
+        // تحديث كاش الصور واستعادة المعالجات بعد تحميل dylibs و SDKs اللعبة
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            crash_l2_refresh_image_cache();
+            crash_l2_install_or_reclaim_handlers();
         });
-        dispatch_resume(g_trace_timer);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            crash_l2_refresh_image_cache();
+            crash_l2_install_or_reclaim_handlers();
+        });
+
+        // Layer 1: تحديث دوري لحالة الجلسة والذاكرة لكشف SIGKILL / Jetsam OOM / _exit
+        g_l1_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        dispatch_source_set_timer(g_l1_timer,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
+                                  (uint64_t)(1000 * NSEC_PER_MSEC),
+                                  (uint64_t)(150 * NSEC_PER_MSEC));
+        dispatch_source_set_event_handler(g_l1_timer, ^{
+            crash_l1_flush_session_file(false);
+        });
+        dispatch_resume(g_l1_timer);
 
         try_build_overlay_on_main();
 
@@ -1296,9 +1347,10 @@ void install_log_overlay(void) {
 }
 
 // ============================================================================
-//  نظام الكراش بمرحلتين:
-//  - المحاولة 1: يجمع سبب الانهيار وآخر السجلات على القرص
-//  - المحاولة 2: يعرض سبب كراش المحاولة 1 داخل الـ HUD ثم يمسح الملف القديم
+//  تشخيص الأعطال المستقل — 3 طبقات:
+//    Layer 1: Runtime Breadcrumbs & Persistent Session State (SIGKILL/OOM/_exit)
+//    Layer 2: Async-Signal-Safe Crash Diagnostics (Signals / ObjC / C++)
+//    Layer 3: Previous Session Recovery (يُعرض بالمحاولة الثانية على الـ HUD)
 // ============================================================================
 
 namespace {
@@ -1308,34 +1360,64 @@ static constexpr int kCrashSignals[] = {
 };
 static constexpr size_t kCrashSignalCount = sizeof(kCrashSignals) / sizeof(kCrashSignals[0]);
 
+// --- Layer 1: مسارات ثابتة + Breadcrumbs مقروءة بدون قفل (Seqlock) ---
 static constexpr size_t kBreadcrumbSlots = 16;
-static constexpr size_t kBreadcrumbLen   = 200;
+static constexpr size_t kBreadcrumbLen   = 192;
 
-static char                         g_crash_path[PATH_MAX] = {0};
-static char                         g_trace_path[PATH_MAX] = {0};
-static char                         g_trace_tmp_path[PATH_MAX] = {0};
-static char                         g_display_pending_path[PATH_MAX] = {0};
+struct BreadcrumbSlot {
+    std::atomic<uint32_t> guard{0}; // زوجي = مستقر للقراءة، فردي = قيد الكتابة
+    char                  text[kBreadcrumbLen];
+};
 
-static uint8_t                      g_alt_stack[131072];
-static struct sigaction             g_prev_sigactions[kCrashSignalCount];
-static NSUncaughtExceptionHandler*  g_prev_ns_exception_handler = nullptr;
-static std::terminate_handler       g_prev_terminate_handler = nullptr;
+static char                     g_path_crash[PATH_MAX]         = {};
+static char                     g_path_session[PATH_MAX]       = {};
+static char                     g_path_session_tmp[PATH_MAX]   = {};
+static char                     g_path_pending[PATH_MAX]       = {};
+static std::atomic<bool>        g_paths_ready{false};
 
-static char                         g_breadcrumbs[kBreadcrumbSlots][kBreadcrumbLen];
-static std::atomic<uint64_t>        g_breadcrumb_seq{0};
+static BreadcrumbSlot           g_breadcrumbs[kBreadcrumbSlots];
+static std::atomic<uint64_t>    g_bc_write_idx{0};
+static std::mutex               g_bc_write_mtx;
 
-static std::atomic<bool>            g_paths_ready{false};
-static std::atomic<bool>            g_crash_saved{false};
-static std::atomic<bool>            g_clean_exit{false};
-static std::atomic<bool>            g_in_background{false};
-static std::atomic<bool>            g_mem_warning{false};
-static std::atomic<bool>            g_attempt1_staged{false};
+static std::atomic<int>         g_session_state{kSessionBooting};
+static std::atomic<uint32_t>    g_mem_warnings{0};
+static std::atomic<uint64_t>    g_mem_peak_kb{0};
+static std::atomic<uint64_t>    g_last_flush_ms{0};
+static struct timespec          g_session_start_mono = {};
+static std::mutex               g_session_io_mtx;
 
-static std::mutex                   g_trace_io_mtx;
-static std::mutex                   g_pending_report_mtx;
-static std::string                  g_pending_report;
+// --- Layer 2: حوض sigaltstack متعدد الخيوط + كاش صور Mach-O بدون dladdr ---
+static constexpr size_t kAltStackSlots = 4;
+static constexpr size_t kAltStackBytes = (SIGSTKSZ > 65536 ? SIGSTKSZ : 65536);
+static uint8_t                  g_alt_stack_pool[kAltStackSlots][kAltStackBytes];
+static std::atomic<size_t>      g_alt_stack_next{0};
+static thread_local bool        tl_altstack_installed = false;
 
-static void crash_write_all(int fd, const char* s, size_t len) {
+static constexpr size_t kMaxCachedImages = 512;
+struct CachedImage {
+    uint64_t start;
+    uint64_t end;
+    char     name[48];
+};
+
+static CachedImage              g_img_cache[2][kMaxCachedImages];
+static size_t                   g_img_count[2] = {0, 0};
+static std::atomic<int>         g_img_active{0};
+static std::mutex               g_img_refresh_mtx;
+
+static struct sigaction         g_prev_sigactions[kCrashSignalCount];
+static NSUncaughtExceptionHandler* g_prev_ns_exception_handler = nullptr;
+static std::terminate_handler   g_prev_terminate_handler = nullptr;
+static std::atomic<bool>        g_crash_captured{false};
+
+// --- Layer 3: حالة الاستعادة للمحاولة الثانية ---
+static std::atomic<bool>        g_l3_staged{false};
+static std::mutex               g_l3_report_mtx;
+static std::string              g_l3_pending_report;
+
+// --- أدوات كتابة Async-Signal-Safe خالصة (POSIX write فقط) ---
+
+static void raw_write_all(int fd, const char* s, size_t len) {
     while (len > 0) {
         ssize_t n = write(fd, s, len);
         if (n <= 0) break;
@@ -1344,14 +1426,14 @@ static void crash_write_all(int fd, const char* s, size_t len) {
     }
 }
 
-static void crash_write_str(int fd, const char* s) {
+static void raw_write_str(int fd, const char* s) {
     if (!s) return;
     size_t len = 0;
     while (s[len] != '\0') len++;
-    crash_write_all(fd, s, len);
+    raw_write_all(fd, s, len);
 }
 
-static void crash_write_hex(int fd, uint64_t val) {
+static void raw_write_hex(int fd, uint64_t val) {
     static const char hex[] = "0123456789abcdef";
     char buf[18];
     buf[0] = '0';
@@ -1360,10 +1442,10 @@ static void crash_write_hex(int fd, uint64_t val) {
         buf[2 + i] = hex[val & 0xF];
         val >>= 4;
     }
-    crash_write_all(fd, buf, 18);
+    raw_write_all(fd, buf, 18);
 }
 
-static void crash_write_dec(int fd, int64_t val) {
+static void raw_write_dec(int fd, int64_t val) {
     char buf[24];
     int pos = 0;
     uint64_t u;
@@ -1380,10 +1462,26 @@ static void crash_write_dec(int fd, int64_t val) {
         u /= 10;
     } while (u > 0);
     while (t > 0) buf[pos++] = tmp[--t];
-    crash_write_all(fd, buf, (size_t)pos);
+    raw_write_all(fd, buf, (size_t)pos);
 }
 
-static const char* crash_signal_name(int sig) {
+static uint64_t mono_now_ms(void) {
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static const char* session_state_str(int st) {
+    switch (st) {
+        case kSessionBooting:    return "BOOTING";
+        case kSessionForeground: return "FOREGROUND";
+        case kSessionBackground: return "BACKGROUND";
+        case kSessionCleanExit:  return "CLEAN_EXIT";
+        default:                 return "UNKNOWN";
+    }
+}
+
+static const char* signal_name_str(int sig) {
     switch (sig) {
         case SIGABRT: return "SIGABRT";
         case SIGSEGV: return "SIGSEGV";
@@ -1396,7 +1494,7 @@ static const char* crash_signal_name(int sig) {
     }
 }
 
-static const char* crash_signal_reason(int sig, int code) {
+static const char* signal_reason_str(int sig, int code) {
     switch (sig) {
         case SIGSEGV:
             if (code == SEGV_MAPERR) return "Address not mapped (SEGV_MAPERR)";
@@ -1425,108 +1523,159 @@ static const char* crash_signal_reason(int sig, int code) {
     }
 }
 
-static void crash_write_breadcrumbs_fd(int fd) {
-    uint64_t end = g_breadcrumb_seq.load(std::memory_order_acquire);
+// --- Async-Signal-Safe: قراءة Breadcrumbs عبر Seqlock بدون Mutex ---
+
+static void raw_dump_breadcrumbs(int fd) {
+    uint64_t end = g_bc_write_idx.load(std::memory_order_acquire);
     if (end == 0) return;
     uint64_t start = (end > kBreadcrumbSlots) ? (end - kBreadcrumbSlots) : 0;
-    crash_write_str(fd, "LastLogsBeforeCrash:\n");
+
+    raw_write_str(fd, "Breadcrumbs (Layer 1):\n");
+    char copy_buf[kBreadcrumbLen];
     for (uint64_t i = start; i < end; ++i) {
-        const char* line = g_breadcrumbs[i % kBreadcrumbSlots];
-        if (line[0] != '\0') {
-            crash_write_str(fd, "  ");
-            crash_write_str(fd, line);
-            crash_write_str(fd, "\n");
+        const BreadcrumbSlot& slot = g_breadcrumbs[i % kBreadcrumbSlots];
+        uint32_t g1 = slot.guard.load(std::memory_order_acquire);
+        if ((g1 & 1U) != 0U) continue; // قيد الكتابة لحظة الانهيار — نتجاوزه بأمان
+        size_t len = 0;
+        while (len < kBreadcrumbLen - 1 && slot.text[len] != '\0') {
+            copy_buf[len] = slot.text[len];
+            ++len;
         }
+        copy_buf[len] = '\0';
+        uint32_t g2 = slot.guard.load(std::memory_order_acquire);
+        if (g1 != g2 || len == 0) continue;
+
+        raw_write_str(fd, "  ");
+        raw_write_all(fd, copy_buf, len);
+        raw_write_str(fd, "\n");
     }
 }
 
-static void crash_write_dladdr_line(int fd, const char* label, uint64_t addr) {
+// --- Async-Signal-Safe: البحث في كاش صور Mach-O بدون dladdr ---
+
+static const CachedImage* lookup_cached_image_lockfree(uint64_t addr, uint64_t* out_resolved_addr) {
+    int active = g_img_active.load(std::memory_order_acquire);
+    size_t count = g_img_count[active];
+    const CachedImage* table = g_img_cache[active];
+
+    auto scan = [&](uint64_t candidate) -> const CachedImage* {
+        for (size_t i = 0; i < count; ++i) {
+            if (candidate >= table[i].start && candidate < table[i].end) {
+                if (out_resolved_addr) *out_resolved_addr = candidate;
+                return &table[i];
+            }
+        }
+        return nullptr;
+    };
+
+    if (const CachedImage* hit = scan(addr)) return hit;
+
+    // إزالة بتات PAC على arm64e عند الحاجة
+    uint64_t stripped = addr;
+#if defined(__has_feature)
+#if __has_feature(ptrauth_calls)
+    stripped = (uint64_t)(uintptr_t)ptrauth_strip((void*)(uintptr_t)addr, ptrauth_key_return_address);
+#endif
+#endif
+    if (stripped == addr && (addr & 0xFFFFFF8000000000ULL) != 0ULL) {
+        stripped = addr & 0x0000007FFFFFFFFFULL;
+    }
+    if (stripped != addr) {
+        if (const CachedImage* hit = scan(stripped)) return hit;
+    }
+    if (out_resolved_addr) *out_resolved_addr = stripped;
+    return nullptr;
+}
+
+static void raw_write_resolved_addr(int fd, const char* label, uint64_t addr) {
     if (addr == 0) return;
-    Dl_info dli;
-    std::memset(&dli, 0, sizeof(dli));
-    if (dladdr((const void*)(uintptr_t)addr, &dli) != 0 && dli.dli_fname) {
-        const char* img = dli.dli_fname;
-        for (const char* p = img; *p; ++p) {
-            if (*p == '/') img = p + 1;
+    uint64_t clean_addr = addr;
+    const CachedImage* img = lookup_cached_image_lockfree(addr, &clean_addr);
+    raw_write_str(fd, "  ");
+    raw_write_str(fd, label);
+    raw_write_str(fd, ": ");
+    raw_write_hex(fd, clean_addr);
+    if (img) {
+        raw_write_str(fd, " (");
+        raw_write_str(fd, img->name);
+        raw_write_str(fd, " + ");
+        raw_write_hex(fd, clean_addr - img->start);
+        raw_write_str(fd, ")");
+    }
+    raw_write_str(fd, "\n");
+}
+
+// --- Async-Signal-Safe + Fault-Safe: فك ستاك arm64 يدوياً عبر FP + vm_read_overwrite ---
+
+static bool safe_read_u64(uint64_t addr, uint64_t* out) {
+    if (addr == 0 || (addr & 0x7ULL) != 0ULL) return false;
+    vm_size_t out_size = 0;
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(),
+        (vm_address_t)addr,
+        sizeof(uint64_t),
+        (vm_address_t)out,
+        &out_size
+    );
+    return (kr == KERN_SUCCESS && out_size == sizeof(uint64_t));
+}
+
+static void raw_walk_arm64_stack(int fd, uint64_t pc, uint64_t lr, uint64_t fp, uint64_t sp) {
+    raw_write_str(fd, "StackWalk (Async-Safe FP):\n");
+    raw_write_resolved_addr(fd, "PC", pc);
+    raw_write_resolved_addr(fd, "LR", lr);
+
+    uint64_t cur_fp = fp;
+    for (int depth = 0; depth < 16 && cur_fp != 0; ++depth) {
+        if (sp != 0 && (cur_fp < sp || (cur_fp - sp) > (2ULL * 1024ULL * 1024ULL))) {
+            break;
         }
-        uint64_t base = (uint64_t)(uintptr_t)dli.dli_fbase;
-        uint64_t off  = (addr >= base) ? (addr - base) : 0;
-        crash_write_str(fd, "  ");
-        crash_write_str(fd, label);
-        crash_write_str(fd, ": ");
-        crash_write_str(fd, img);
-        crash_write_str(fd, " + ");
-        crash_write_hex(fd, off);
-        if (dli.dli_sname) {
-            crash_write_str(fd, " (");
-            crash_write_str(fd, dli.dli_sname);
-            crash_write_str(fd, ")");
+        uint64_t next_fp = 0;
+        uint64_t saved_lr = 0;
+        if (!safe_read_u64(cur_fp, &next_fp)) break;
+        if (!safe_read_u64(cur_fp + 8ULL, &saved_lr)) break;
+
+        if (saved_lr != 0) {
+            char tag[8];
+            tag[0] = '#';
+            if (depth < 10) {
+                tag[1] = (char)('0' + depth);
+                tag[2] = '\0';
+            } else {
+                tag[1] = (char)('0' + (depth / 10));
+                tag[2] = (char)('0' + (depth % 10));
+                tag[3] = '\0';
+            }
+            raw_write_resolved_addr(fd, tag, saved_lr);
         }
-        crash_write_str(fd, "\n");
+
+        if (next_fp <= cur_fp || (next_fp - cur_fp) > (512ULL * 1024ULL)) {
+            break;
+        }
+        cur_fp = next_fp;
     }
 }
 
-static void crash_write_backtrace_fd(int fd, uint64_t pc_hint, uint64_t lr_hint) {
-    void* frames[20];
-    int n = backtrace(frames, 20);
-
-    // 1) نكتب العناوين الخام أولاً مع fsync لضمان الحفظ قبل أي استدعاء قد يفشل
-    if (n > 0) {
-        crash_write_str(fd, "RawFrames:\n");
-        for (int i = 0; i < n; i++) {
-            crash_write_str(fd, "  #");
-            crash_write_dec(fd, i);
-            crash_write_str(fd, " ");
-            crash_write_hex(fd, (uint64_t)(uintptr_t)frames[i]);
-            crash_write_str(fd, "\n");
-        }
-    }
-    fsync(fd);
-
-    // 2) نضيف اسم المكتبة والـ Offset للـ PC و LR والـ Frames
-    crash_write_str(fd, "Modules:\n");
-    crash_write_dladdr_line(fd, "PC", pc_hint);
-    crash_write_dladdr_line(fd, "LR", lr_hint);
-    for (int i = 0; i < n && i < 12; i++) {
-        char lbl[8];
-        lbl[0] = '#';
-        if (i < 10) {
-            lbl[1] = (char)('0' + i);
-            lbl[2] = '\0';
-        } else {
-            lbl[1] = (char)('0' + (i / 10));
-            lbl[2] = (char)('0' + (i % 10));
-            lbl[3] = '\0';
-        }
-        crash_write_dladdr_line(fd, lbl, (uint64_t)(uintptr_t)frames[i]);
-    }
-    fsync(fd);
-
-    // 3) الرموز النصية إن أمكن
-    if (n > 0) {
-        crash_write_str(fd, "Symbols:\n");
-        backtrace_symbols_fd(frames, n, fd);
-        fsync(fd);
-    }
-}
+// --- Layer 2: Signal Handler (Async-Signal-Safe 100%) ---
 
 static void hud_signal_handler(int sig, siginfo_t* info, void* uap) {
-    if (!g_crash_saved.exchange(true, std::memory_order_acq_rel) && g_crash_path[0] != '\0') {
-        int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (!g_crash_captured.exchange(true, std::memory_order_acq_rel) &&
+        g_paths_ready.load(std::memory_order_acquire)) {
+        int fd = open(g_path_crash, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
             int code = info ? info->si_code : 0;
-            uint64_t addr = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
-            uint64_t pc = 0, lr = 0;
+            uint64_t fault_addr = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
+            uint64_t pc = 0, lr = 0, sp = 0, fp = 0;
 
-            crash_write_str(fd, "[CRASH — ATTEMPT #1] Signal: ");
-            crash_write_str(fd, crash_signal_name(sig));
-            crash_write_str(fd, " (");
-            crash_write_dec(fd, sig);
-            crash_write_str(fd, ") | Reason: ");
-            crash_write_str(fd, crash_signal_reason(sig, code));
-            crash_write_str(fd, " | FaultAddr=");
-            crash_write_hex(fd, addr);
-            crash_write_str(fd, "\n");
+            raw_write_str(fd, "[CRASH — LAYER 2 SIGNAL] ");
+            raw_write_str(fd, signal_name_str(sig));
+            raw_write_str(fd, " (");
+            raw_write_dec(fd, sig);
+            raw_write_str(fd, ") | Reason: ");
+            raw_write_str(fd, signal_reason_str(sig, code));
+            raw_write_str(fd, " | FaultAddr=");
+            raw_write_hex(fd, fault_addr);
+            raw_write_str(fd, "\n");
 
 #if defined(__arm64__) || defined(__aarch64__)
             if (uap) {
@@ -1535,55 +1684,56 @@ static void hud_signal_handler(int sig, siginfo_t* info, void* uap) {
 #if defined(arm_thread_state64_get_pc)
                     pc = (uint64_t)arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
                     lr = (uint64_t)arm_thread_state64_get_lr(uc->uc_mcontext->__ss);
-                    uint64_t sp = (uint64_t)arm_thread_state64_get_sp(uc->uc_mcontext->__ss);
-                    uint64_t fp = (uint64_t)arm_thread_state64_get_fp(uc->uc_mcontext->__ss);
+                    sp = (uint64_t)arm_thread_state64_get_sp(uc->uc_mcontext->__ss);
+                    fp = (uint64_t)arm_thread_state64_get_fp(uc->uc_mcontext->__ss);
 #else
                     pc = uc->uc_mcontext->__ss.__pc;
                     lr = uc->uc_mcontext->__ss.__lr;
-                    uint64_t sp = uc->uc_mcontext->__ss.__sp;
-                    uint64_t fp = uc->uc_mcontext->__ss.__fp;
+                    sp = uc->uc_mcontext->__ss.__sp;
+                    fp = uc->uc_mcontext->__ss.__fp;
 #endif
-                    uint64_t x0 = uc->uc_mcontext->__ss.__x[0];
-                    uint64_t x1 = uc->uc_mcontext->__ss.__x[1];
-                    uint64_t x2 = uc->uc_mcontext->__ss.__x[2];
-                    uint64_t x3 = uc->uc_mcontext->__ss.__x[3];
                     uint64_t far = uc->uc_mcontext->__es.__far;
                     uint32_t esr = uc->uc_mcontext->__es.__esr;
+                    uint64_t x0  = uc->uc_mcontext->__ss.__x[0];
+                    uint64_t x1  = uc->uc_mcontext->__ss.__x[1];
+                    uint64_t x2  = uc->uc_mcontext->__ss.__x[2];
+                    uint64_t x3  = uc->uc_mcontext->__ss.__x[3];
 
-                    crash_write_str(fd, "Registers: PC=");
-                    crash_write_hex(fd, pc);
-                    crash_write_str(fd, " LR=");
-                    crash_write_hex(fd, lr);
-                    crash_write_str(fd, " SP=");
-                    crash_write_hex(fd, sp);
-                    crash_write_str(fd, " FP=");
-                    crash_write_hex(fd, fp);
-                    crash_write_str(fd, "\n           FAR=");
-                    crash_write_hex(fd, far);
-                    crash_write_str(fd, " ESR=");
-                    crash_write_hex(fd, esr);
-                    crash_write_str(fd, " X0=");
-                    crash_write_hex(fd, x0);
-                    crash_write_str(fd, " X1=");
-                    crash_write_hex(fd, x1);
-                    crash_write_str(fd, " X2=");
-                    crash_write_hex(fd, x2);
-                    crash_write_str(fd, " X3=");
-                    crash_write_hex(fd, x3);
-                    crash_write_str(fd, "\n");
+                    raw_write_str(fd, "Registers: PC=");
+                    raw_write_hex(fd, pc);
+                    raw_write_str(fd, " LR=");
+                    raw_write_hex(fd, lr);
+                    raw_write_str(fd, " SP=");
+                    raw_write_hex(fd, sp);
+                    raw_write_str(fd, " FP=");
+                    raw_write_hex(fd, fp);
+                    raw_write_str(fd, "\n           FAR=");
+                    raw_write_hex(fd, far);
+                    raw_write_str(fd, " ESR=");
+                    raw_write_hex(fd, esr);
+                    raw_write_str(fd, " X0=");
+                    raw_write_hex(fd, x0);
+                    raw_write_str(fd, " X1=");
+                    raw_write_hex(fd, x1);
+                    raw_write_str(fd, " X2=");
+                    raw_write_hex(fd, x2);
+                    raw_write_str(fd, " X3=");
+                    raw_write_hex(fd, x3);
+                    raw_write_str(fd, "\n");
                 }
             }
 #endif
 
-            crash_write_breadcrumbs_fd(fd);
             fsync(fd);
-            crash_write_backtrace_fd(fd, pc, lr);
+            raw_walk_arm64_stack(fd, pc, lr, fp, sp);
+            raw_dump_breadcrumbs(fd);
+            fsync(fd);
             close(fd);
         }
     }
 
     size_t idx = kCrashSignalCount;
-    for (size_t i = 0; i < kCrashSignalCount; i++) {
+    for (size_t i = 0; i < kCrashSignalCount; ++i) {
         if (kCrashSignals[i] == sig) {
             idx = i;
             break;
@@ -1597,24 +1747,26 @@ static void hud_signal_handler(int sig, siginfo_t* info, void* uap) {
     raise(sig);
 }
 
+// --- Layer 2: ObjC Uncaught Exception Handler ---
+
 static void hud_ns_exception_handler(NSException* exception) {
-    if (!g_crash_saved.exchange(true, std::memory_order_acq_rel) && g_crash_path[0] != '\0') {
-        int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (!g_crash_captured.exchange(true, std::memory_order_acq_rel) &&
+        g_paths_ready.load(std::memory_order_acquire)) {
+        int fd = open(g_path_crash, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
-            crash_write_str(fd, "[CRASH — ATTEMPT #1] ObjC Exception: ");
-            crash_write_str(fd, exception.name ? exception.name.UTF8String : "(null)");
-            crash_write_str(fd, "\nReason: ");
-            crash_write_str(fd, exception.reason ? exception.reason.UTF8String : "(null)");
-            crash_write_str(fd, "\n");
-            crash_write_breadcrumbs_fd(fd);
-            crash_write_str(fd, "Backtrace:\n");
+            raw_write_str(fd, "[CRASH — LAYER 2 OBJC EXCEPTION] ");
+            raw_write_str(fd, exception.name ? exception.name.UTF8String : "(null)");
+            raw_write_str(fd, "\nReason: ");
+            raw_write_str(fd, exception.reason ? exception.reason.UTF8String : "(null)");
+            raw_write_str(fd, "\nCallStack:\n");
             NSArray<NSString*>* syms = exception.callStackSymbols;
-            NSUInteger limit = MIN(syms.count, (NSUInteger)20);
-            for (NSUInteger i = 0; i < limit; i++) {
-                crash_write_str(fd, "  ");
-                crash_write_str(fd, syms[i] ? syms[i].UTF8String : "");
-                crash_write_str(fd, "\n");
+            NSUInteger limit = MIN(syms.count, (NSUInteger)16);
+            for (NSUInteger i = 0; i < limit; ++i) {
+                raw_write_str(fd, "  ");
+                raw_write_str(fd, syms[i] ? syms[i].UTF8String : "");
+                raw_write_str(fd, "\n");
             }
+            raw_dump_breadcrumbs(fd);
             fsync(fd);
             close(fd);
         }
@@ -1624,8 +1776,11 @@ static void hud_ns_exception_handler(NSException* exception) {
     }
 }
 
+// --- Layer 2: C++ Terminate Handler (متوافق مع -fno-exceptions) ---
+
 static void hud_cpp_terminate_handler(void) {
-    if (!g_crash_saved.exchange(true, std::memory_order_acq_rel) && g_crash_path[0] != '\0') {
+    if (!g_crash_captured.exchange(true, std::memory_order_acq_rel) &&
+        g_paths_ready.load(std::memory_order_acquire)) {
         const char* what_msg = "std::terminate() called";
 #if defined(__cpp_exceptions)
         std::string what_buf;
@@ -1640,14 +1795,16 @@ static void hud_cpp_terminate_handler(void) {
             what_msg = "unknown C++ exception";
         }
 #endif
-
-        int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int fd = open(g_path_crash, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
-            crash_write_str(fd, "[CRASH — ATTEMPT #1] C++ Terminate: ");
-            crash_write_str(fd, what_msg);
-            crash_write_str(fd, "\n");
-            crash_write_breadcrumbs_fd(fd);
-            crash_write_backtrace_fd(fd, 0, 0);
+            raw_write_str(fd, "[CRASH — LAYER 2 C++ TERMINATE] ");
+            raw_write_str(fd, what_msg);
+            raw_write_str(fd, "\n");
+            uint64_t fp = (uint64_t)(uintptr_t)__builtin_frame_address(0);
+            uint64_t lr = (uint64_t)(uintptr_t)__builtin_return_address(0);
+            raw_walk_arm64_stack(fd, 0, lr, fp, 0);
+            raw_dump_breadcrumbs(fd);
+            fsync(fd);
             close(fd);
         }
     }
@@ -1657,24 +1814,12 @@ static void hud_cpp_terminate_handler(void) {
     std::abort();
 }
 
-static void hud_atexit_handler(void) {
-    if (g_clean_exit.load(std::memory_order_acquire)) return;
-    if (g_in_background.load(std::memory_order_acquire)) return;
-    if (!g_crash_saved.exchange(true, std::memory_order_acq_rel) && g_crash_path[0] != '\0') {
-        int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) {
-            crash_write_str(fd, "[CRASH — ATTEMPT #1] Unexpected exit() called (Anti-Cheat / Fatal Check)\n");
-            crash_write_breadcrumbs_fd(fd);
-            crash_write_backtrace_fd(fd, 0, 0);
-            close(fd);
-        }
-    }
-}
+// --- أدوات ملفات POSIX خالصة للطبقتين 1 و 3 ---
 
-static bool test_writable_dir(const char* dir) {
+static bool posix_dir_writable(const char* dir) {
     if (!dir || dir[0] == '\0') return false;
     char probe[PATH_MAX];
-    std::snprintf(probe, sizeof(probe), "%s/.anohook_probe", dir);
+    std::snprintf(probe, sizeof(probe), "%s/.anohook_wr_test", dir);
     int fd = open(probe, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return false;
     close(fd);
@@ -1682,43 +1827,7 @@ static bool test_writable_dir(const char* dir) {
     return true;
 }
 
-static bool resolve_writable_base(char* out_dir, size_t out_size) {
-    @autoreleasepool {
-        NSArray<NSString*>* candidates = @[
-            NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: @"",
-            NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject ?: @"",
-            NSTemporaryDirectory() ?: @""
-        ];
-        for (NSString* dir in candidates) {
-            if (dir.length == 0) continue;
-            const char* cdir = dir.fileSystemRepresentation;
-            if (test_writable_dir(cdir)) {
-                std::snprintf(out_dir, out_size, "%s", cdir);
-                size_t len = std::strlen(out_dir);
-                while (len > 1 && out_dir[len - 1] == '/') {
-                    out_dir[--len] = '\0';
-                }
-                return true;
-            }
-        }
-    }
-
-    const char* home = std::getenv("HOME");
-    if (home && home[0] != '\0') {
-        const char* subs[] = { "/Documents", "/Library/Caches", "/tmp" };
-        for (const char* sub : subs) {
-            char cand[PATH_MAX];
-            std::snprintf(cand, sizeof(cand), "%s%s", home, sub);
-            if (test_writable_dir(cand)) {
-                std::snprintf(out_dir, out_size, "%s", cand);
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-static bool read_file_to_string(const char* path, std::string& out, size_t max_bytes) {
+static bool posix_read_file(const char* path, std::string& out, size_t max_bytes) {
     if (!path || path[0] == '\0') return false;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return false;
@@ -1735,168 +1844,237 @@ static bool read_file_to_string(const char* path, std::string& out, size_t max_b
     return !out.empty();
 }
 
-static void write_string_to_file(const char* path, const std::string& data) {
-    if (!path || path[0] == '\0' || data.empty()) return;
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd >= 0) {
-        crash_write_all(fd, data.data(), data.size());
-        fsync(fd);
-        close(fd);
+static void posix_write_file_atomic(const char* path, const char* tmp_path, const std::string& data) {
+    if (!path || path[0] == '\0') return;
+    const char* target = (tmp_path && tmp_path[0] != '\0') ? tmp_path : path;
+    int fd = open(target, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    raw_write_all(fd, data.data(), data.size());
+    fsync(fd);
+    close(fd);
+    if (target != path) {
+        rename(target, path);
     }
-}
-
-// تجهيز تقرير المحاولة الأولى لعرضه في المحاولة الثانية (بدون حذفه إلا بعد العرض الفعلي على HUD)
-static void stage_attempt1_report_for_attempt2(void) {
-    if (!g_paths_ready.load(std::memory_order_acquire)) return;
-    if (g_attempt1_staged.exchange(true, std::memory_order_acq_rel)) return;
-
-    std::string final_report;
-
-    // 1) إذا كان هناك تقرير معلق لم يُعرض بعد لأن المحاولة السابقة انهارت قبل ظهور الـ HUD
-    std::string existing_pending;
-    if (read_file_to_string(g_display_pending_path, existing_pending, kMaxMessageBytes - 1)) {
-        final_report = std::move(existing_pending);
-    }
-
-    // 2) قراءة ملف الكراش وملف التتبع من المحاولة الأولى
-    std::string crash_text;
-    bool has_crash = read_file_to_string(g_crash_path, crash_text, kMaxMessageBytes - 1);
-    unlink(g_crash_path);
-
-    std::string trace_text;
-    bool has_trace = read_file_to_string(g_trace_path, trace_text, 4096);
-    unlink(g_trace_path);
-
-    if (has_crash) {
-        final_report = std::move(crash_text);
-        if (has_trace) {
-            final_report.append("\nAttempt1Trace:\n");
-            final_report.append(trace_text);
-        }
-    } else if (has_trace && final_report.empty()) {
-        bool was_clean = (trace_text.find("CLEAN_EXIT=1") != std::string::npos);
-        bool was_bg    = (trace_text.find("IN_BG=1") != std::string::npos);
-        if (!was_clean && !was_bg) {
-            bool had_memwarn = (trace_text.find("MEM_WARN=1") != std::string::npos);
-            final_report = had_memwarn
-                ? "[CRASH — ATTEMPT #1] Killed without signal (Likely Jetsam OOM — Memory Warning)\n"
-                : "[CRASH — ATTEMPT #1] Killed without signal (SIGKILL / Codesign CS_KILL / Jetsam OOM / Anti-Cheat _exit)\n";
-            final_report.append(trace_text);
-        }
-    }
-
-    if (!final_report.empty()) {
-        if (final_report.size() > kMaxMessageBytes - 64) {
-            final_report.resize(kMaxMessageBytes - 64);
-            final_report.append("\n...[truncated]");
-        }
-        // نحفظه في ملف الانتظار ولا نحذفه إلا بعد عرضه فعلياً في الـ HUD
-        write_string_to_file(g_display_pending_path, final_report);
-        std::lock_guard<std::mutex> lk(g_pending_report_mtx);
-        g_pending_report = std::move(final_report);
-    }
-}
-
-static void install_crash_logger(void) {
-    crash_ensure_paths_ready();
-
-    stack_t ss;
-    std::memset(&ss, 0, sizeof(ss));
-    ss.ss_sp = g_alt_stack;
-    ss.ss_size = sizeof(g_alt_stack);
-    ss.ss_flags = 0;
-    sigaltstack(&ss, nullptr);
-
-    crash_reclaim_handlers();
-    std::atexit(hud_atexit_handler);
-    crash_flush_attempt1_trace();
 }
 
 } // namespace
 
-static void crash_ensure_paths_ready(void) {
-    if (!g_paths_ready.load(std::memory_order_acquire)) {
-        char base[PATH_MAX] = {0};
-        if (resolve_writable_base(base, sizeof(base))) {
-            std::snprintf(g_crash_path, sizeof(g_crash_path), "%s/anohook_attempt1_crash.log", base);
-            std::snprintf(g_trace_path, sizeof(g_trace_path), "%s/anohook_attempt1_trace.log", base);
-            std::snprintf(g_trace_tmp_path, sizeof(g_trace_tmp_path), "%s/anohook_attempt1_trace.tmp", base);
-            std::snprintf(g_display_pending_path, sizeof(g_display_pending_path), "%s/anohook_display_pending.log", base);
-            g_paths_ready.store(true, std::memory_order_release);
+// ============================================================================
+//  تنفيذ Layer 1 — Runtime Breadcrumbs & Persistent Session State
+// ============================================================================
+
+static void crash_l1_init_paths_early(void) {
+    if (g_paths_ready.load(std::memory_order_acquire)) return;
+
+    char base[PATH_MAX] = {};
+    bool found = false;
+
+    // 1) Pure POSIX أولاً (آمن 100% داخل __attribute__((constructor)) بدون لمس ObjC)
+    const char* home = std::getenv("HOME");
+    if (home && home[0] != '\0') {
+        const char* subs[] = { "/Library/Caches", "/Documents", "/tmp" };
+        for (const char* sub : subs) {
+            char cand[PATH_MAX];
+            std::snprintf(cand, sizeof(cand), "%s%s", home, sub);
+            if (posix_dir_writable(cand)) {
+                std::snprintf(base, sizeof(base), "%s", cand);
+                found = true;
+                break;
+            }
         }
     }
-    stage_attempt1_report_for_attempt2();
-}
 
-static void crash_set_session_flag(int which, bool val) {
-    if (which == 0) g_clean_exit.store(val, std::memory_order_release);
-    else if (which == 1) g_in_background.store(val, std::memory_order_release);
-    else if (which == 2) g_mem_warning.store(val, std::memory_order_release);
-}
-
-static void crash_record_breadcrumb(uint64_t seq, int level, const char* thread_tag, const char* body) {
-    uint64_t idx = g_breadcrumb_seq.fetch_add(1, std::memory_order_acq_rel);
-    char* slot = g_breadcrumbs[idx % kBreadcrumbSlots];
-    std::snprintf(slot, kBreadcrumbLen, "#%llu [%s][%s] %.145s",
-                  (unsigned long long)seq,
-                  tag_for_level(level),
-                  thread_tag ? thread_tag : "?",
-                  body ? body : "");
-    for (char* p = slot; *p; ++p) {
-        if (*p == '\n' || *p == '\r') *p = ' ';
+    if (!found) {
+        const char* tmpdir = std::getenv("TMPDIR");
+        if (tmpdir && tmpdir[0] != '\0') {
+            char cand[PATH_MAX];
+            std::snprintf(cand, sizeof(cand), "%s", tmpdir);
+            size_t len = std::strlen(cand);
+            while (len > 1 && cand[len - 1] == '/') cand[--len] = '\0';
+            if (posix_dir_writable(cand)) {
+                std::snprintf(base, sizeof(base), "%s", cand);
+                found = true;
+            }
+        }
     }
 
-    // حفظ فوري على القرص عند أي تحذير أو خطأ أو هوك مهم في المحاولة الأولى
+    if (!found) return;
+
+    std::snprintf(g_path_crash,       sizeof(g_path_crash),       "%s/anohook_l2_crash.log",    base);
+    std::snprintf(g_path_session,     sizeof(g_path_session),     "%s/anohook_l1_session.log",  base);
+    std::snprintf(g_path_session_tmp, sizeof(g_path_session_tmp), "%s/anohook_l1_session.tmp",  base);
+    std::snprintf(g_path_pending,     sizeof(g_path_pending),     "%s/anohook_l3_pending.log",  base);
+    g_paths_ready.store(true, std::memory_order_release);
+}
+
+static void crash_l1_set_state(CrashSessionState state) {
+    g_session_state.store((int)state, std::memory_order_release);
+}
+
+static void crash_l1_mark_memory_warning(void) {
+    g_mem_warnings.fetch_add(1, std::memory_order_acq_rel);
+}
+
+static void crash_l1_record_breadcrumb(uint64_t seq, int level, const char* thread_tag, const char* body) {
+    {
+        std::lock_guard<std::mutex> lk(g_bc_write_mtx);
+        uint64_t idx = g_bc_write_idx.load(std::memory_order_relaxed);
+        BreadcrumbSlot& slot = g_breadcrumbs[idx % kBreadcrumbSlots];
+
+        uint32_t g = slot.guard.load(std::memory_order_relaxed);
+        slot.guard.store(g + 1U, std::memory_order_release); // فردي = قيد الكتابة
+
+        std::snprintf(slot.text, kBreadcrumbLen, "#%llu [%s][%s] %.140s",
+                      (unsigned long long)seq,
+                      tag_for_level(level),
+                      thread_tag ? thread_tag : "?",
+                      body ? body : "");
+        for (char* p = slot.text; *p; ++p) {
+            if (*p == '\n' || *p == '\r') *p = ' ';
+        }
+
+        slot.guard.store(g + 2U, std::memory_order_release); // زوجي = مستقر
+        g_bc_write_idx.store(idx + 1ULL, std::memory_order_release);
+    }
+
+    // حفظ فوري (محدود بـ 200ms) عند الأحداث الحرجة لرصد SIGKILL / OOM / _exit
     if (level == HUD_LEVEL_ERR || level == HUD_LEVEL_WRN || level == HUD_LEVEL_HOK) {
-        crash_flush_attempt1_trace();
+        crash_l1_flush_session_file(false);
     }
 }
 
-static void crash_flush_attempt1_trace(void) {
+static void crash_l1_flush_session_file(bool force) {
     if (!g_paths_ready.load(std::memory_order_acquire)) return;
-    if (g_crash_saved.load(std::memory_order_acquire)) return;
+    if (g_crash_captured.load(std::memory_order_acquire)) return;
 
-    std::unique_lock<std::mutex> lk(g_trace_io_mtx, std::try_to_lock);
+    uint64_t now_ms = mono_now_ms();
+    if (!force) {
+        uint64_t prev = g_last_flush_ms.load(std::memory_order_relaxed);
+        if (now_ms >= prev && (now_ms - prev) < 250ULL) return;
+    }
+
+    std::unique_lock<std::mutex> lk(g_session_io_mtx, std::try_to_lock);
     if (!lk.owns_lock()) return;
+    g_last_flush_ms.store(now_ms, std::memory_order_relaxed);
 
-    int fd = open(g_trace_tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    double mem_mb = current_memory_mb();
+    uint64_t mem_kb = (uint64_t)(mem_mb * 1024.0);
+    uint64_t peak = g_mem_peak_kb.load(std::memory_order_relaxed);
+    while (mem_kb > peak && !g_mem_peak_kb.compare_exchange_weak(peak, mem_kb, std::memory_order_relaxed)) {}
+    double peak_mb = (double)std::max(peak, mem_kb) / 1024.0;
+
+    struct timespec now_mono = {};
+    clock_gettime(CLOCK_MONOTONIC, &now_mono);
+    double uptime_s = (now_mono.tv_sec - g_session_start_mono.tv_sec) +
+                      (now_mono.tv_nsec - g_session_start_mono.tv_nsec) / 1e9;
+    if (uptime_s < 0.0) uptime_s = 0.0;
+
+    int fd = open(g_path_session_tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
 
     char hdr[256];
     int n = std::snprintf(
         hdr, sizeof(hdr),
-        "CLEAN_EXIT=%d IN_BG=%d MEM_WARN=%d MEM=%.1fMB PID=%d\n",
-        g_clean_exit.load(std::memory_order_acquire) ? 1 : 0,
-        g_in_background.load(std::memory_order_acquire) ? 1 : 0,
-        g_mem_warning.load(std::memory_order_acquire) ? 1 : 0,
-        current_memory_mb(),
+        "STATE=%s UPTIME=%.1fs MEM=%.1fMB PEAK=%.1fMB MEM_WARN=%u PID=%d\n",
+        session_state_str(g_session_state.load(std::memory_order_acquire)),
+        uptime_s,
+        mem_mb,
+        peak_mb,
+        (unsigned)g_mem_warnings.load(std::memory_order_acquire),
         (int)getpid()
     );
     if (n > 0) {
-        crash_write_all(fd, hdr, (size_t)std::min(n, (int)sizeof(hdr) - 1));
+        raw_write_all(fd, hdr, (size_t)std::min(n, (int)sizeof(hdr) - 1));
     }
-    crash_write_breadcrumbs_fd(fd);
+    raw_dump_breadcrumbs(fd);
     close(fd);
-    rename(g_trace_tmp_path, g_trace_path);
+    rename(g_path_session_tmp, g_path_session);
 }
 
-static void crash_reclaim_handlers(void) {
-    for (size_t i = 0; i < kCrashSignalCount; i++) {
-        struct sigaction cur;
-        std::memset(&cur, 0, sizeof(cur));
+// ============================================================================
+//  تنفيذ Layer 2 — AltStack متعدد الخيوط + كاش الصور + المعالجات
+// ============================================================================
+
+static void crash_l2_ensure_thread_altstack(void) {
+    if (tl_altstack_installed) return;
+    tl_altstack_installed = true;
+
+    size_t slot = g_alt_stack_next.fetch_add(1, std::memory_order_acq_rel);
+    if (slot >= kAltStackSlots) return;
+
+    stack_t ss = {};
+    ss.ss_sp = g_alt_stack_pool[slot];
+    ss.ss_size = kAltStackBytes;
+    ss.ss_flags = 0;
+    sigaltstack(&ss, nullptr);
+}
+
+static void crash_l2_refresh_image_cache(void) {
+    std::unique_lock<std::mutex> lk(g_img_refresh_mtx, std::try_to_lock);
+    if (!lk.owns_lock()) return;
+
+    int cur = g_img_active.load(std::memory_order_relaxed);
+    int next = 1 - cur;
+    CachedImage* dst = g_img_cache[next];
+
+    uint32_t img_total = _dyld_image_count();
+    size_t out_count = 0;
+
+    for (uint32_t i = 0; i < img_total && out_count < kMaxCachedImages; ++i) {
+        const struct mach_header* mh = _dyld_get_image_header(i);
+        const char* path = _dyld_get_image_name(i);
+        if (!mh || !path || mh->magic != MH_MAGIC_64) continue;
+
+        const struct mach_header_64* mh64 = (const struct mach_header_64*)mh;
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+
+        const uint8_t* ptr = (const uint8_t*)(mh64 + 1);
+        uint64_t text_start = 0;
+        uint64_t text_end = 0;
+
+        for (uint32_t c = 0; c < mh64->ncmds; ++c) {
+            const struct load_command* lc = (const struct load_command*)ptr;
+            if (lc->cmdsize == 0) break;
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64* seg = (const struct segment_command_64*)lc;
+                if (std::strcmp(seg->segname, SEG_TEXT) == 0) {
+                    text_start = (uint64_t)((intptr_t)seg->vmaddr + slide);
+                    text_end   = text_start + seg->vmsize;
+                    break;
+                }
+            }
+            ptr += lc->cmdsize;
+        }
+
+        if (text_start == 0 || text_end <= text_start) continue;
+
+        const char* short_name = std::strrchr(path, '/');
+        short_name = short_name ? (short_name + 1) : path;
+
+        dst[out_count].start = text_start;
+        dst[out_count].end   = text_end;
+        std::snprintf(dst[out_count].name, sizeof(dst[out_count].name), "%s", short_name);
+        ++out_count;
+    }
+
+    g_img_count[next] = out_count;
+    g_img_active.store(next, std::memory_order_release);
+}
+
+static void crash_l2_install_or_reclaim_handlers(void) {
+    for (size_t i = 0; i < kCrashSignalCount; ++i) {
+        struct sigaction cur = {};
         if (sigaction(kCrashSignals[i], nullptr, &cur) == 0) {
             if ((cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction == hud_signal_handler) {
                 continue;
             }
         }
-        struct sigaction sa;
-        std::memset(&sa, 0, sizeof(sa));
+        struct sigaction sa = {};
         sa.sa_sigaction = hud_signal_handler;
         sigemptyset(&sa.sa_mask);
         sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
 
-        struct sigaction prev;
-        std::memset(&prev, 0, sizeof(prev));
+        struct sigaction prev = {};
         if (sigaction(kCrashSignals[i], &sa, &prev) == 0) {
             if (!((prev.sa_flags & SA_SIGINFO) && prev.sa_sigaction == hud_signal_handler)) {
                 g_prev_sigactions[i] = prev;
@@ -1917,26 +2095,104 @@ static void crash_reclaim_handlers(void) {
     }
 }
 
-static void crash_display_attempt1_on_hud(void) {
-    crash_ensure_paths_ready();
+// ============================================================================
+//  تنفيذ Layer 3 — Previous Session Recovery (استعادة تقرير المحاولة الأولى)
+// ============================================================================
+
+static void crash_l3_stage_previous_session(void) {
+    if (!g_paths_ready.load(std::memory_order_acquire)) return;
+    if (g_l3_staged.exchange(true, std::memory_order_acq_rel)) return;
+
+    std::string report;
+
+    // 1) الإبقاء على أي تقرير لم يُعرض بعد إذا انهارت المحاولة السابقة قبل بناء الـ HUD
+    std::string prev_pending;
+    if (posix_read_file(g_path_pending, prev_pending, kMaxMessageBytes - 1)) {
+        report = std::move(prev_pending);
+    }
+
+    // 2) قراءة مخرجات الطبقة 2 (Signal/Exception) والطبقة 1 (Session/Breadcrumbs)
+    std::string crash_l2;
+    bool has_l2 = posix_read_file(g_path_crash, crash_l2, kMaxMessageBytes - 1);
+    unlink(g_path_crash);
+
+    std::string session_l1;
+    bool has_l1 = posix_read_file(g_path_session, session_l1, 4096);
+    unlink(g_path_session);
+
+    if (has_l2) {
+        report = std::move(crash_l2);
+        if (has_l1) {
+            report.append("\nPrevSession (Layer 1):\n");
+            report.append(session_l1);
+        }
+    } else if (has_l1 && report.empty()) {
+        bool was_clean = (session_l1.find("STATE=CLEAN_EXIT") != std::string::npos);
+        bool was_bg    = (session_l1.find("STATE=BACKGROUND") != std::string::npos);
+        bool was_boot  = (session_l1.find("STATE=BOOTING")    != std::string::npos);
+        bool had_oom   = (session_l1.find("MEM_WARN=0")       == std::string::npos &&
+                          session_l1.find("MEM_WARN=")        != std::string::npos);
+
+        if (!was_clean && !was_bg) {
+            if (had_oom) {
+                report = "[CRASH — LAYER 3 RECOVERY] Likely Jetsam OOM (SIGKILL — uncatchable, Memory Warning received)\n";
+            } else if (was_boot) {
+                report = "[CRASH — LAYER 3 RECOVERY] Early Boot Termination without signal (SIGKILL / CS_KILL Codesign / Watchdog / _exit)\n";
+            } else {
+                report = "[CRASH — LAYER 3 RECOVERY] Uncatchable Foreground Termination (SIGKILL / CS_KILL / Jetsam OOM / _exit)\n";
+            }
+            report.append(session_l1);
+        }
+    }
+
+    if (!report.empty()) {
+        if (report.size() > kMaxMessageBytes - 64) {
+            report.resize(kMaxMessageBytes - 64);
+            report.append("\n...[truncated]");
+        }
+        // نحفظه حتى يُعرض فعلياً على نافذة الـ HUD
+        posix_write_file_atomic(g_path_pending, nullptr, report);
+        std::lock_guard<std::mutex> lk(g_l3_report_mtx);
+        g_l3_pending_report = std::move(report);
+    }
+}
+
+static void crash_l3_deliver_to_hud(void) {
+    crash_l1_init_paths_early();
+    crash_l3_stage_previous_session();
 
     std::string report;
     {
-        std::lock_guard<std::mutex> lk(g_pending_report_mtx);
-        if (g_pending_report.empty()) return;
-        report.swap(g_pending_report);
+        std::lock_guard<std::mutex> lk(g_l3_report_mtx);
+        if (g_l3_pending_report.empty()) return;
+        report.swap(g_l3_pending_report);
     }
 
-    // نعرضه داخل الـ HUD في المحاولة الثانية ثم نحذف ملف الانتظار
     append_record_pure_cpp(HUD_LEVEL_ERR, nullptr, 0, nullptr, report.c_str());
-    if (g_display_pending_path[0] != '\0') {
-        unlink(g_display_pending_path);
+    if (g_path_pending[0] != '\0') {
+        unlink(g_path_pending);
     }
 }
 
 __attribute__((constructor))
 static void log_overlay_ctor(void) {
+    clock_gettime(CLOCK_MONOTONIC, &g_session_start_mono);
+
+    // 1) تهيئة المسارات فوراً بـ POSIX الخالص قبل أي شيء آخر
+    crash_l1_init_paths_early();
+
+    // 2) Layer 3: حفظ تقرير المحاولة الأولى قبل الكتابة فوق ملف الجلسة
+    crash_l3_stage_previous_session();
+
+    // 3) Layer 2: تفعيل AltStack وكاش الصور والمعالجات بأسرع لحظة
+    crash_l2_ensure_thread_altstack();
+    crash_l2_refresh_image_cache();
+    crash_l2_install_or_reclaim_handlers();
+
+    // 4) Layer 1: تسجيل بداية الجلسة الجديدة (BOOTING)
+    crash_l1_set_state(kSessionBooting);
+    crash_l1_flush_session_file(true);
+
     (void)engine();
-    install_crash_logger();
     install_log_overlay();
 }
