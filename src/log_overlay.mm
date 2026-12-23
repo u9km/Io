@@ -13,6 +13,11 @@
 #import <execinfo.h>
 #import <pthread.h>
 #import <sys/time.h>
+#import <sys/ucontext.h>
+#import <signal.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import <limits.h>
 #import <time.h>
 
 #include <algorithm>
@@ -23,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -1227,8 +1233,317 @@ void install_log_overlay(void) {
     });
 }
 
+// ============================================================================
+//  تسجيل سبب الانهيار (Crash Logger) وعرضه تلقائياً في الـ HUD عند التشغيل التالي
+// ============================================================================
+
+namespace {
+
+static constexpr int kCrashSignals[] = {
+    SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGSYS
+};
+static constexpr size_t kCrashSignalCount = sizeof(kCrashSignals) / sizeof(kCrashSignals[0]);
+
+static char                         g_crash_path[PATH_MAX] = {0};
+static uint8_t                      g_alt_stack[131072];
+static struct sigaction             g_prev_sigactions[kCrashSignalCount];
+static NSUncaughtExceptionHandler*  g_prev_ns_exception_handler = nullptr;
+static std::terminate_handler       g_prev_terminate_handler = nullptr;
+static std::atomic<bool>            g_crash_saved{false};
+
+static void crash_write_all(int fd, const char* s, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(fd, s, len);
+        if (n <= 0) break;
+        s += n;
+        len -= (size_t)n;
+    }
+}
+
+static void crash_write_str(int fd, const char* s) {
+    if (!s) return;
+    size_t len = 0;
+    while (s[len] != '\0') len++;
+    crash_write_all(fd, s, len);
+}
+
+static void crash_write_hex(int fd, uint64_t val) {
+    static const char hex[] = "0123456789abcdef";
+    char buf[18];
+    buf[0] = '0';
+    buf[1] = 'x';
+    for (int i = 15; i >= 0; --i) {
+        buf[2 + i] = hex[val & 0xF];
+        val >>= 4;
+    }
+    crash_write_all(fd, buf, 18);
+}
+
+static void crash_write_dec(int fd, int64_t val) {
+    char buf[24];
+    int pos = 0;
+    uint64_t u;
+    if (val < 0) {
+        buf[pos++] = '-';
+        u = (uint64_t)(-(val + 1)) + 1ULL;
+    } else {
+        u = (uint64_t)val;
+    }
+    char tmp[20];
+    int t = 0;
+    do {
+        tmp[t++] = (char)('0' + (u % 10));
+        u /= 10;
+    } while (u > 0);
+    while (t > 0) buf[pos++] = tmp[--t];
+    crash_write_all(fd, buf, (size_t)pos);
+}
+
+static const char* crash_signal_name(int sig) {
+    switch (sig) {
+        case SIGABRT: return "SIGABRT";
+        case SIGSEGV: return "SIGSEGV";
+        case SIGBUS:  return "SIGBUS";
+        case SIGILL:  return "SIGILL";
+        case SIGFPE:  return "SIGFPE";
+        case SIGTRAP: return "SIGTRAP";
+        case SIGSYS:  return "SIGSYS";
+        default:      return "UNKNOWN";
+    }
+}
+
+static const char* crash_signal_reason(int sig, int code) {
+    switch (sig) {
+        case SIGSEGV:
+            if (code == SEGV_MAPERR) return "Address not mapped (SEGV_MAPERR)";
+            if (code == SEGV_ACCERR) return "Invalid permissions (SEGV_ACCERR)";
+            return "Segmentation fault";
+        case SIGBUS:
+            if (code == BUS_ADRALN) return "Invalid alignment (BUS_ADRALN)";
+            if (code == BUS_ADRERR) return "Non-existent address (BUS_ADRERR)";
+            if (code == BUS_OBJERR) return "Object hardware error (BUS_OBJERR)";
+            return "Bus error";
+        case SIGILL:
+            if (code == ILL_ILLOPC) return "Illegal opcode (ILL_ILLOPC)";
+            if (code == ILL_ILLTRP) return "Illegal trap (ILL_ILLTRP)";
+            if (code == ILL_PRVOPC) return "Privileged opcode (ILL_PRVOPC)";
+            if (code == ILL_ILLADR) return "Illegal addressing mode (ILL_ILLADR)";
+            return "Illegal instruction";
+        case SIGFPE:
+            if (code == FPE_INTDIV) return "Integer divide by zero (FPE_INTDIV)";
+            if (code == FPE_FLTDIV) return "Float divide by zero (FPE_FLTDIV)";
+            if (code == FPE_INTOVF) return "Integer overflow (FPE_INTOVF)";
+            return "Floating point exception";
+        case SIGABRT: return "Abort / assert / unhandled exception";
+        case SIGTRAP: return "Breakpoint / trap instruction";
+        case SIGSYS:  return "Bad system call";
+        default:      return "Fatal signal";
+    }
+}
+
+static void hud_signal_handler(int sig, siginfo_t* info, void* uap) {
+    if (!g_crash_saved.exchange(true, std::memory_order_acq_rel) && g_crash_path[0] != '\0') {
+        int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            int code = info ? info->si_code : 0;
+            uint64_t addr = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
+
+            crash_write_str(fd, "[CRASH] Signal: ");
+            crash_write_str(fd, crash_signal_name(sig));
+            crash_write_str(fd, " (");
+            crash_write_dec(fd, sig);
+            crash_write_str(fd, ") | Reason: ");
+            crash_write_str(fd, crash_signal_reason(sig, code));
+            crash_write_str(fd, " | FaultAddr=");
+            crash_write_hex(fd, addr);
+            crash_write_str(fd, "\n");
+
+#if defined(__arm64__) || defined(__aarch64__)
+            if (uap) {
+                ucontext_t* uc = (ucontext_t*)uap;
+                if (uc->uc_mcontext) {
+#if defined(arm_thread_state64_get_pc)
+                    uint64_t pc = (uint64_t)arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
+                    uint64_t lr = (uint64_t)arm_thread_state64_get_lr(uc->uc_mcontext->__ss);
+                    uint64_t sp = (uint64_t)arm_thread_state64_get_sp(uc->uc_mcontext->__ss);
+                    uint64_t fp = (uint64_t)arm_thread_state64_get_fp(uc->uc_mcontext->__ss);
+#else
+                    uint64_t pc = uc->uc_mcontext->__ss.__pc;
+                    uint64_t lr = uc->uc_mcontext->__ss.__lr;
+                    uint64_t sp = uc->uc_mcontext->__ss.__sp;
+                    uint64_t fp = uc->uc_mcontext->__ss.__fp;
+#endif
+                    uint64_t far = uc->uc_mcontext->__es.__far;
+                    uint32_t esr = uc->uc_mcontext->__es.__esr;
+
+                    crash_write_str(fd, "Registers: PC=");
+                    crash_write_hex(fd, pc);
+                    crash_write_str(fd, " LR=");
+                    crash_write_hex(fd, lr);
+                    crash_write_str(fd, " SP=");
+                    crash_write_hex(fd, sp);
+                    crash_write_str(fd, " FP=");
+                    crash_write_hex(fd, fp);
+                    crash_write_str(fd, " FAR=");
+                    crash_write_hex(fd, far);
+                    crash_write_str(fd, " ESR=");
+                    crash_write_hex(fd, esr);
+                    crash_write_str(fd, "\n");
+                }
+            }
+#endif
+
+            crash_write_str(fd, "Backtrace:\n");
+            void* frames[24];
+            int n = backtrace(frames, 24);
+            if (n > 0) {
+                backtrace_symbols_fd(frames, n, fd);
+            }
+            fsync(fd);
+            close(fd);
+        }
+    }
+
+    size_t idx = kCrashSignalCount;
+    for (size_t i = 0; i < kCrashSignalCount; i++) {
+        if (kCrashSignals[i] == sig) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < kCrashSignalCount) {
+        sigaction(sig, &g_prev_sigactions[idx], nullptr);
+    } else {
+        signal(sig, SIG_DFL);
+    }
+    raise(sig);
+}
+
+static void hud_ns_exception_handler(NSException* exception) {
+    if (!g_crash_saved.exchange(true, std::memory_order_acq_rel) && g_crash_path[0] != '\0') {
+        int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            crash_write_str(fd, "[CRASH] ObjC Exception: ");
+            crash_write_str(fd, exception.name ? exception.name.UTF8String : "(null)");
+            crash_write_str(fd, "\nReason: ");
+            crash_write_str(fd, exception.reason ? exception.reason.UTF8String : "(null)");
+            crash_write_str(fd, "\nBacktrace:\n");
+            NSArray<NSString*>* syms = exception.callStackSymbols;
+            NSUInteger limit = MIN(syms.count, (NSUInteger)24);
+            for (NSUInteger i = 0; i < limit; i++) {
+                crash_write_str(fd, "  ");
+                crash_write_str(fd, syms[i] ? syms[i].UTF8String : "");
+                crash_write_str(fd, "\n");
+            }
+            fsync(fd);
+            close(fd);
+        }
+    }
+    if (g_prev_ns_exception_handler) {
+        g_prev_ns_exception_handler(exception);
+    }
+}
+
+static void hud_cpp_terminate_handler(void) {
+    if (!g_crash_saved.exchange(true, std::memory_order_acq_rel) && g_crash_path[0] != '\0') {
+        const char* what_msg = "std::terminate() called without active exception";
+        std::string what_buf;
+        try {
+            if (auto eptr = std::current_exception()) {
+                std::rethrow_exception(eptr);
+            }
+        } catch (const std::exception& e) {
+            what_buf = e.what() ? e.what() : "(empty what)";
+            what_msg = what_buf.c_str();
+        } catch (...) {
+            what_msg = "unknown C++ exception";
+        }
+
+        int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            crash_write_str(fd, "[CRASH] C++ Exception: ");
+            crash_write_str(fd, what_msg);
+            crash_write_str(fd, "\nBacktrace:\n");
+            void* frames[24];
+            int n = backtrace(frames, 24);
+            if (n > 0) {
+                backtrace_symbols_fd(frames, n, fd);
+            }
+            fsync(fd);
+            close(fd);
+        }
+    }
+    if (g_prev_terminate_handler) {
+        g_prev_terminate_handler();
+    }
+    std::abort();
+}
+
+static void init_crash_path(void) {
+    const char* home = std::getenv("HOME");
+    if (home && home[0] != '\0') {
+        char caches_dir[PATH_MAX];
+        std::snprintf(caches_dir, sizeof(caches_dir), "%s/Library/Caches", home);
+        if (access(caches_dir, W_OK) == 0) {
+            std::snprintf(g_crash_path, sizeof(g_crash_path), "%s/anohook_last_crash.log", caches_dir);
+            return;
+        }
+        std::snprintf(g_crash_path, sizeof(g_crash_path), "%s/tmp/anohook_last_crash.log", home);
+        return;
+    }
+    std::snprintf(g_crash_path, sizeof(g_crash_path), "/tmp/anohook_last_crash.log");
+}
+
+static void load_previous_crash_log(void) {
+    if (g_crash_path[0] == '\0') return;
+    int fd = open(g_crash_path, O_RDONLY);
+    if (fd < 0) return;
+
+    char buf[kMaxMessageBytes];
+    ssize_t total = 0;
+    while (total < (ssize_t)(sizeof(buf) - 1)) {
+        ssize_t n = read(fd, buf + total, sizeof(buf) - 1 - (size_t)total);
+        if (n <= 0) break;
+        total += n;
+    }
+    close(fd);
+    unlink(g_crash_path);
+
+    if (total > 0) {
+        buf[total] = '\0';
+        append_record_pure_cpp(HUD_LEVEL_ERR, nullptr, 0, nullptr, buf);
+    }
+}
+
+static void install_crash_logger(void) {
+    init_crash_path();
+    load_previous_crash_log();
+
+    stack_t ss;
+    ss.ss_sp = g_alt_stack;
+    ss.ss_size = sizeof(g_alt_stack);
+    ss.ss_flags = 0;
+    sigaltstack(&ss, nullptr);
+
+    for (size_t i = 0; i < kCrashSignalCount; i++) {
+        struct sigaction sa;
+        std::memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = hud_signal_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigaction(kCrashSignals[i], &sa, &g_prev_sigactions[i]);
+    }
+
+    g_prev_ns_exception_handler = NSGetUncaughtExceptionHandler();
+    NSSetUncaughtExceptionHandler(hud_ns_exception_handler);
+    g_prev_terminate_handler = std::set_terminate(hud_cpp_terminate_handler);
+}
+
+} // namespace
+
 __attribute__((constructor))
 static void log_overlay_ctor(void) {
     (void)engine();
+    install_crash_logger();
     install_log_overlay();
 }
