@@ -1,4 +1,8 @@
 // log_overlay.mm — AnoHook Pro Telemetry HUD (Zero CoreGraphics external symbols)
+// v2 — crash-safe: recursion guards, NULL fmt check, UTF-8 fallback,
+//       format-expansion cap, suspend-mode NSLog suppression,
+//       thread-safe path getter, file-write error handling.
+
 #import "log_overlay.h"
 #import <UIKit/UIKit.h>
 #import <os/log.h>
@@ -17,7 +21,9 @@
 
 static const NSUInteger kMaxEntries       = 1200;
 static const size_t     kMaxHexBytes      = 1024;
-static const size_t     kMaxLogFileBytes  = 2 * 1024 * 1024; // 2 MB لكل ملف
+static const size_t     kMaxLogFileBytes  = 2 * 1024 * 1024;  // 2 MB لكل ملف
+static const size_t     kMaxFormatExpand  = 8192;             // سقف توسيع التنسيق
+static const NSUInteger kMaxCopyDumpBytes = 1024 * 1024;      // 1 MB نسخ إلى الحافظة
 static const CGFloat    kDefaultWidth     = 520.0;
 static const CGFloat    kDefaultHeight    = 430.0;
 static const CGFloat    kMinWidth         = 270.0;
@@ -79,6 +85,14 @@ static const CGFloat                 kAlphaLevels[3] = {0.86, 0.55, 0.96};
 
 static std::atomic<bool>             g_window_ready{false};
 
+// وضع التعليق — يُضبط من ano_hook.mm أثناء thread_suspend.
+// أثناءه: لا NSLog (قفل os_log قد يكون محتجزاً من خيط معلّق = جمود).
+static std::atomic<bool>             g_suspend_mode{false};
+static std::atomic<uint64_t>         g_suppressed_during_suspend{0};
+
+// حارس التكرار لكل خيط — يمنع HUDLog → NSLog → hook → HUDLog اللانهائي.
+static __thread int                  tl_hud_depth = 0;
+
 // تسجيل الملفات
 static FILE*                         g_log_fp = NULL;
 static size_t                        g_log_file_bytes = 0;
@@ -128,12 +142,12 @@ static UIFont* hud_mono_font(CGFloat size, BOOL bold) {
 
 static UIColor* color_for_level(int level) {
     switch (level) {
-        case 'O': return [UIColor colorWithRed:0.32 green:1.00 blue:0.55 alpha:1.0]; // OK
-        case 'W': return [UIColor colorWithRed:1.00 green:0.84 blue:0.28 alpha:1.0]; // WRN
-        case 'E': return [UIColor colorWithRed:1.00 green:0.36 blue:0.36 alpha:1.0]; // ERR
-        case 'D': return [UIColor colorWithRed:0.75 green:0.65 blue:1.00 alpha:1.0]; // DBG
-        case 'H': return [UIColor colorWithRed:1.00 green:0.60 blue:0.24 alpha:1.0]; // HOK
-        default:  return [UIColor colorWithRed:0.48 green:0.90 blue:1.00 alpha:1.0]; // INF
+        case 'O': return [UIColor colorWithRed:0.32 green:1.00 blue:0.55 alpha:1.0];
+        case 'W': return [UIColor colorWithRed:1.00 green:0.84 blue:0.28 alpha:1.0];
+        case 'E': return [UIColor colorWithRed:1.00 green:0.36 blue:0.36 alpha:1.0];
+        case 'D': return [UIColor colorWithRed:0.75 green:0.65 blue:1.00 alpha:1.0];
+        case 'H': return [UIColor colorWithRed:1.00 green:0.60 blue:0.24 alpha:1.0];
+        default:  return [UIColor colorWithRed:0.48 green:0.90 blue:1.00 alpha:1.0];
     }
 }
 
@@ -237,38 +251,52 @@ static void open_or_rotate_logfile_locked(void) {
     NSArray<NSString*>* docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
                                                                    NSUserDomainMask,
                                                                    YES);
-    if (docs.count == 0) return;
+    if (!docs || docs.count == 0) return;
 
-    NSString* dir = [docs.firstObject stringByAppendingPathComponent:@"AnoHook_Logs"];
+    NSString* baseDoc = docs.firstObject;
+    if (!baseDoc) return;
+
+    NSString* dir = [baseDoc stringByAppendingPathComponent:@"AnoHook_Logs"];
+    if (!dir || dir.length == 0) return;
+
     [[NSFileManager defaultManager] createDirectoryAtPath:dir
                               withIntermediateDirectories:YES
                                                attributes:nil
                                                     error:nil];
+
+    const char* dirCStr = dir.UTF8String;
+    if (!dirCStr) return;
 
     struct timeval tv;
     gettimeofday(&tv, NULL);
     struct tm tm_now;
     localtime_r(&tv.tv_sec, &tm_now);
 
-    snprintf(g_log_path, sizeof(g_log_path),
-             "%s/anohook_%d_%04d%02d%02d_%02d%02d%02d_p%d.log",
-             dir.UTF8String,
-             (int)getpid(),
-             tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
-             tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
-             g_log_part);
+    int n = snprintf(g_log_path, sizeof(g_log_path),
+                     "%s/anohook_%d_%04d%02d%02d_%02d%02d%02d_p%d.log",
+                     dirCStr,
+                     (int)getpid(),
+                     tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+                     tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
+                     g_log_part);
+    if (n < 0 || (size_t)n >= sizeof(g_log_path)) {
+        // اقتُطع المسار — لا تحاول fopen بمسار مشوّه
+        g_log_path[0] = '\0';
+        return;
+    }
 
     g_log_fp = fopen(g_log_path, "a");
     g_log_file_bytes = 0;
     if (g_log_fp) {
         char banner[256];
-        int n = snprintf(banner, sizeof(banner),
-                         "=== AnoHook Log Session | PID=%d | Part=%d ===\n",
-                         (int)getpid(), g_log_part);
-        if (n > 0) {
-            fwrite(banner, 1, (size_t)n, g_log_fp);
+        int bn = snprintf(banner, sizeof(banner),
+                          "=== AnoHook Log Session | PID=%d | Part=%d ===\n",
+                          (int)getpid(), g_log_part);
+        if (bn > 0) {
+            if (fwrite(banner, 1, (size_t)bn, g_log_fp) == (size_t)bn) {
+                g_log_file_bytes += (size_t)bn;
+            }
             fflush(g_log_fp);
-            g_log_file_bytes += (size_t)n;
         }
     }
 }
@@ -278,13 +306,43 @@ static void write_to_logfile_locked(const char* utf8Line) {
     open_or_rotate_logfile_locked();
     if (!g_log_fp) return;
     size_t len = strlen(utf8Line);
-    fwrite(utf8Line, 1, len, g_log_fp);
+    if (fwrite(utf8Line, 1, len, g_log_fp) != len) {
+        // فشل الكتابة — أغلق، سيُعاد الفتح في المرة التالية
+        fclose(g_log_fp);
+        g_log_fp = NULL;
+        return;
+    }
     fflush(g_log_fp);
     g_log_file_bytes += len;
 }
 
 const char* HUDLogGetFilePath(void) {
-    return g_log_path[0] ? g_log_path : "(not initialized)";
+    // نسخة thread-local تحت القفل — لا سباق مع التدوير في خيط آخر
+    static __thread char tl_path[512];
+    pthread_mutex_lock(&g_lock);
+    if (g_log_path[0]) {
+        strlcpy(tl_path, g_log_path, sizeof(tl_path));
+    } else {
+        strlcpy(tl_path, "(not initialized)", sizeof(tl_path));
+    }
+    pthread_mutex_unlock(&g_lock);
+    return tl_path;
+}
+
+// --- وضع التعليق (يُنادى من ano_hook.mm) ---
+
+void HUDLogSetSuspendMode(bool suspended) {
+    if (suspended) {
+        g_suspend_mode.store(true, std::memory_order_release);
+    } else {
+        g_suspend_mode.store(false, std::memory_order_release);
+        uint64_t dropped = g_suppressed_during_suspend.exchange(0, std::memory_order_acq_rel);
+        if (dropped > 0) {
+            // سجّل ملخص بعد الخروج من وضع التعليق
+            HUDLog('W', "suppressed %llu HUDLog call(s) during suspend window",
+                   (unsigned long long)dropped);
+        }
+    }
 }
 
 // --- بناء النص المنسق للسطر ---
@@ -377,7 +435,7 @@ static void flush_ui_now(void) {
 
     for (AnoLogEntry* e in g_entries) {
         if (entry_matches(e, mode, query)) {
-            [combined appendAttributedString:e.attrText];
+            if (e.attrText) [combined appendAttributedString:e.attrText];
             shown++;
         }
     }
@@ -403,6 +461,12 @@ static void schedule_ui_flush_locked(void) {
     });
 }
 
+// --- حارس عمق: يُصفَّر عند الخروج من النطاق (بما في ذلك الاستثناءات) ---
+static void tl_hud_depth_cleanup(int* p) {
+    (void)p;
+    tl_hud_depth = 0;
+}
+
 // --- إدخال السجل الأساسي ---
 
 static void append_detailed_entry(int level,
@@ -411,6 +475,13 @@ static void append_detailed_entry(int level,
                                   const char* func,
                                   const void* callerAddr,
                                   const char* body) {
+    // حارس التكرار — يمنع HUDLog → NSLog → hook → HUDLog اللانهائي.
+    // يُفحص هنا أيضاً (لا فقط في hud_log_v) لأن HUDLogBacktrace /
+    // HUDLogHex ينادون هذه الدالة مباشرة.
+    if (tl_hud_depth > 0) return;
+    tl_hud_depth = 1;
+    __attribute__((cleanup(tl_hud_depth_cleanup))) int _depth_guard = 1;
+
     struct timeval tv;
     gettimeofday(&tv, NULL);
     struct tm tm_now;
@@ -483,15 +554,27 @@ static void append_detailed_entry(int level,
         [locStr appendFormat:@"<@ %s> ", caller_buf];
     }
 
+    // تحويل آمن إلى NSString: UTF-8 أولاً، ثم Latin-1 كاحتياطي
+    // (يمنع سلوك %s غير المعرَّف على UTF-8 غير صالح).
     const char* safeBody = body ? body : "(null)";
-    NSString* bodyStr = [NSString stringWithFormat:@"%s\n", safeBody];
+    NSString* bodyText = nil;
+    if (safeBody[0] != '\0') {
+        bodyText = [NSString stringWithUTF8String:safeBody];
+        if (!bodyText) {
+            bodyText = [[NSString alloc] initWithBytes:safeBody
+                                                length:strlen(safeBody)
+                                              encoding:NSISOLatin1StringEncoding];
+        }
+    }
+    if (!bodyText) bodyText = @"";
+    NSString* bodyStr = [bodyText stringByAppendingString:@"\n"];
+
     NSString* dedupKey = [NSString stringWithFormat:@"%d|%@|%@", level, locStr, bodyStr];
 
     if (!g_entries) g_entries = [[NSMutableArray alloc] initWithCapacity:kMaxEntries + 16];
 
-    // دمج التكرار الذكي إذا تطابقت آخر رسالة خلال ثانيتين
-    AnoLogEntry* last = g_entries.lastObject;
     NSString* fileLine = nil;
+    AnoLogEntry* last = g_entries.lastObject;
     if (last && [last.dedupKey isEqualToString:dedupKey] && (elapsed - last.monoSec) <= 2.0) {
         last.repeatCount += 1;
         last.monoSec = elapsed;
@@ -526,8 +609,14 @@ static void append_detailed_entry(int level,
     schedule_ui_flush_locked();
     pthread_mutex_unlock(&g_lock);
 
-    NSLog(@"[AnoHook][%s][%s] %@%s", tag_for_level(level), thread_buf, locStr, safeBody);
+    // NSLog فقط إن لم نكن في نافذة تعليق — قفل os_log قد يكون محتجزاً
+    // من خيط معلّق → جمود → قتل بواسطة الحراسة.
+    if (!g_suspend_mode.load(std::memory_order_acquire)) {
+        NSLog(@"[AnoHook][%s][%s] %@%s", tag_for_level(level), thread_buf, locStr, safeBody);
+    }
 }
+
+// --- hud_log_v: نقطة الدخول الموحّدة ---
 
 static void hud_log_v(int level,
                       const char* file,
@@ -536,6 +625,15 @@ static void hud_log_v(int level,
                       const void* callerAddr,
                       const char* fmt,
                       va_list ap) {
+    // حارس تكرار مبكر — يتفادى عمل vsnprintf عند الاستدعاء المتكرر.
+    if (tl_hud_depth > 0) return;
+
+    // vsnprintf مع fmt==NULL سلوك غير معرَّف.
+    if (!fmt) {
+        append_detailed_entry(level, file, line, func, callerAddr, "(null fmt)");
+        return;
+    }
+
     char stack_buf[1024];
     va_list ap_copy;
     va_copy(ap_copy, ap);
@@ -544,10 +642,25 @@ static void hud_log_v(int level,
     if (needed >= 0 && (size_t)needed < sizeof(stack_buf)) {
         append_detailed_entry(level, file, line, func, callerAddr, stack_buf);
     } else {
-        char* heap_buf = NULL;
-        if (vasprintf(&heap_buf, fmt, ap_copy) >= 0 && heap_buf) {
-            append_detailed_entry(level, file, line, func, callerAddr, heap_buf);
-            free(heap_buf);
+        // التوسيع أطول من 1024 بايت — اخصص بسقف kMaxFormatExpand
+        size_t cap = kMaxFormatExpand;
+        if (needed > 0 && (size_t)needed + 1 < cap) {
+            cap = (size_t)needed + 1;
+        }
+        char* buf = (char*)malloc(cap);
+        if (buf) {
+            vsnprintf(buf, cap, fmt, ap_copy);
+            buf[cap - 1] = '\0';
+            // إن كان الإخراج أطول من السقف، أضف علامة
+            if (needed > 0 && (size_t)needed >= cap) {
+                size_t len = strlen(buf);
+                const char* marker = "...[truncated]";
+                if (len + 14 < cap) {
+                    strlcat(buf, marker, cap);
+                }
+            }
+            append_detailed_entry(level, file, line, func, callerAddr, buf);
+            free(buf);
         } else {
             append_detailed_entry(level, file, line, func, callerAddr, stack_buf);
         }
@@ -656,7 +769,9 @@ static void layout_hud_subviews(void) {
     CGFloat w = cf.size.width;
     CGFloat h = cf.size.height;
 
-    g_header.frame     = CGRectMake(0, 0, w, kHeaderH);
+    if (w <= 0 || h <= 0) return;
+
+    g_header.frame      = CGRectMake(0, 0, w, kHeaderH);
     g_title_label.frame = CGRectMake(8, 0, w - kToggleSize - 16.0, kHeaderH);
 
     g_toolbar.frame = CGRectMake(0, kHeaderH, w, kToolbarH);
@@ -678,8 +793,8 @@ static void layout_hud_subviews(void) {
     if (tvH < 20.0) tvH = 20.0;
     g_text_view.frame = CGRectMake(3, tvY, w - 6, tvH);
 
-    g_status_bar.frame   = CGRectMake(0, h - kStatusH, w, kStatusH);
-    g_status_label.frame = CGRectMake(6, 0, w - kResizeSize - 10, kStatusH);
+    g_status_bar.frame    = CGRectMake(0, h - kStatusH, w, kStatusH);
+    g_status_label.frame  = CGRectMake(6, 0, w - kResizeSize - 10, kStatusH);
     g_resize_handle.frame = CGRectMake(w - kResizeSize, h - kResizeSize, kResizeSize, kResizeSize);
 
     if (g_toggle_btn) {
@@ -724,12 +839,21 @@ static void layout_hud_subviews(void) {
 
 - (void)onCopy {
     NSMutableString* dump = [[NSMutableString alloc] init];
+    NSUInteger totalChars = 0;
+
     pthread_mutex_lock(&g_lock);
     HUDFilterMode mode = g_filter;
     NSString* query = g_search_query ?: @"";
     for (AnoLogEntry* e in g_entries) {
+        if (totalChars >= kMaxCopyDumpBytes) {
+            [dump appendString:@"\n... (truncated at 1 MB)\n"];
+            break;
+        }
         if (entry_matches(e, mode, query)) {
-            [dump appendString:e.plainText];
+            if (e.plainText) {
+                [dump appendString:e.plainText];
+                totalChars += e.plainText.length;
+            }
         }
     }
     pthread_mutex_unlock(&g_lock);
@@ -744,6 +868,7 @@ static void layout_hud_subviews(void) {
 
 - (void)onCopyPath {
     NSString* path = [NSString stringWithUTF8String:HUDLogGetFilePath()];
+    if (!path) path = @"(unknown)";
     UIPasteboard.generalPasteboard.string = path;
     [g_path_btn setTitle:@"✓" forState:UIControlStateNormal];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)),
@@ -770,15 +895,17 @@ static void layout_hud_subviews(void) {
 
 - (void)onSelectToggle {
     g_selectable = !g_selectable;
-    g_text_view.selectable = g_selectable;
-    g_sel_btn.backgroundColor = g_selectable
-        ? [UIColor colorWithRed:0.18 green:0.45 blue:0.65 alpha:0.95]
-        : [UIColor colorWithRed:0.10 green:0.15 blue:0.22 alpha:0.92];
+    if (g_text_view) g_text_view.selectable = g_selectable;
+    if (g_sel_btn) {
+        g_sel_btn.backgroundColor = g_selectable
+            ? [UIColor colorWithRed:0.18 green:0.45 blue:0.65 alpha:0.95]
+            : [UIColor colorWithRed:0.10 green:0.15 blue:0.22 alpha:0.92];
+    }
 }
 
 - (void)onAlpha {
     g_alpha_idx = (g_alpha_idx + 1) % 3;
-    g_container.alpha = kAlphaLevels[g_alpha_idx];
+    if (g_container) g_container.alpha = kAlphaLevels[g_alpha_idx];
 }
 
 - (void)onSearchChanged:(UITextField*)tf {
@@ -894,6 +1021,7 @@ static void build_overlay_window(void) {
     CGFloat h = (kDefaultHeight < screen.size.height - 110.0) ? kDefaultHeight : (screen.size.height - 110.0);
     if (w < kMinWidth) w = screen.size.width - 12.0;
     if (h < kMinHeight) h = screen.size.height - 90.0;
+    if (w < 100 || h < 100) return;  // حجم مشوّه — لا تبنِ
 
     PassthroughWindow* win = [[PassthroughWindow alloc] initWithWindowScene:scene];
     win.frame = screen;
@@ -909,7 +1037,6 @@ static void build_overlay_window(void) {
     container.layer.borderColor = [UIColor colorWithRed:0.28 green:0.80 blue:1.00 alpha:0.60].CGColor;
     container.layer.masksToBounds = YES;
 
-    // 1. الشريط العلوي القابل للسحب
     g_header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, kHeaderH)];
     g_header.backgroundColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.15 alpha:1.0];
     UIPanGestureRecognizer* dragPan = [[UIPanGestureRecognizer alloc] initWithTarget:g_controls
@@ -923,7 +1050,6 @@ static void build_overlay_window(void) {
     g_title_label.font = [UIFont boldSystemFontOfSize:10.5];
     [g_header addSubview:g_title_label];
 
-    // 2. شريط الأدوات
     g_toolbar = [[UIView alloc] initWithFrame:CGRectMake(0, kHeaderH, w, kToolbarH)];
     g_toolbar.backgroundColor = [UIColor colorWithRed:0.045 green:0.065 blue:0.105 alpha:1.0];
     g_clr_btn    = make_tool_btn(@"CLR", @selector(onClear));
@@ -943,7 +1069,6 @@ static void build_overlay_window(void) {
     [g_toolbar addSubview:g_path_btn];
     [container addSubview:g_toolbar];
 
-    // 3. شريط البحث الفوري
     g_search_bar = [[UIView alloc] initWithFrame:CGRectMake(0, kHeaderH + kToolbarH, w, kSearchH)];
     g_search_bar.backgroundColor = [UIColor colorWithRed:0.035 green:0.05 blue:0.08 alpha:1.0];
     g_search_field = [[UITextField alloc] initWithFrame:CGRectMake(6, 3, w - 12, kSearchH - 6)];
@@ -965,7 +1090,6 @@ static void build_overlay_window(void) {
     [g_search_bar addSubview:g_search_field];
     [container addSubview:g_search_bar];
 
-    // 4. منطقة عرض السجلات
     g_text_view = [[UITextView alloc] initWithFrame:CGRectMake(0, 0, w, 100)];
     g_text_view.backgroundColor = [UIColor clearColor];
     g_text_view.editable = NO;
@@ -977,7 +1101,6 @@ static void build_overlay_window(void) {
     g_text_view.textContainer.lineFragmentPadding = 2.0;
     [container addSubview:g_text_view];
 
-    // 5. شريط الحالة والتيليمتري السفلي
     g_status_bar = [[UIView alloc] initWithFrame:CGRectMake(0, h - kStatusH, w, kStatusH)];
     g_status_bar.backgroundColor = [UIColor colorWithRed:0.05 green:0.08 blue:0.13 alpha:1.0];
     g_status_label = [[UILabel alloc] initWithFrame:CGRectMake(6, 0, w - 30, kStatusH)];
@@ -988,7 +1111,6 @@ static void build_overlay_window(void) {
     [g_status_bar addSubview:g_status_label];
     [container addSubview:g_status_bar];
 
-    // 6. مقبض تغيير الحجم بالزاوية السفلية اليمنى
     g_resize_handle = [[UIView alloc] initWithFrame:CGRectMake(w - kResizeSize, h - kResizeSize, kResizeSize, kResizeSize)];
     g_resize_handle.backgroundColor = [UIColor clearColor];
     UILabel* grip = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, kResizeSize, kResizeSize)];
@@ -1002,7 +1124,6 @@ static void build_overlay_window(void) {
     [g_resize_handle addGestureRecognizer:resizePan];
     [container addSubview:g_resize_handle];
 
-    // 7. زر الإظهار والإخفاء العائم
     g_toggle_btn = [UIButton buttonWithType:UIButtonTypeCustom];
     g_toggle_btn.backgroundColor = [UIColor colorWithRed:0.05 green:0.10 blue:0.18 alpha:0.95];
     g_toggle_btn.layer.cornerRadius = kToggleSize / 2.0;
