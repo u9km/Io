@@ -1,10 +1,26 @@
 // ano_hook.mm — iOS arm64 non-jailbroken inline patch for AnoSDK
-// v7 — crash fix + real injection
-//   Critical: NO HUDLog inside thread-suspend window (deadlock on os_log/malloc lock)
-//   Fix: make_page_rw tries R|W|COPY first (COW to anonymous, W granted), then R|W|X|COPY fallback
-//   Fix: Slot.is_stub skips function_starts check — stubs are not in LC_FUNCTION_STARTS
-//   Fix: thread_resume checked, retried, counted; resume failures logged AFTER resume
-//   Fix: patch_live_* return int error code, no logging inside; caller logs after suspend
+// v8 — final. Cumulative:
+//   A. add_slot NULL deref, encode_adrp_add_ret signed math
+//   B. patch write ordering
+//   C. rva origin (base-relative everywhere)
+//   D. in_function_starts ULEB terminator + bounds
+//   E. runtime_stub_rvas Mach-O header sanity
+//   F. thread suspension (task_threads + suspend) — closes CMODX window
+//   G. EXECUTE preserved during patch
+//   H. PatchNonJB dlsym → vm_protect fallback, EXECUTE always on
+//   I. LDR-literal 16-byte ptr-return
+//   J. install_all drains only after BOTH discoveries complete
+//   K. anosdk_reinstall resets discovery + slot state
+//   L. find_string_refs verifies ADRP.Rd == ADD.Rn
+//   M. slot table 4096, per-keyword cap 32, overflow counted
+//   N. suspend-count check via thread_info
+//   O. CRASH FIX: pnjb_resolve() called ONCE before any suspend (dlopen/dlsym
+//      acquires dyld lock + may malloc; calling it inside suspend window
+//      deadlocks if a suspended thread holds that lock)
+//   P. patch_live_* return int error code, no logging inside suspend
+//   Q. make_page_rw tries R|W|COPY first (two-step COW)
+//   R. Slot.is_stub skips function_starts check — stubs not in LC_FUNCTION_STARTS
+//   S. thread_resume checked + retried; g_last_resume_fail logged after
 
 #import <Foundation/Foundation.h>
 #import "PatchNonJB.h"
@@ -34,14 +50,12 @@
 static const char* PATCH_RET  = "C0035FD6";
 static const char* PATCH_ZERO = "000080D2C0035FD6";
 
-// ---------- patch error codes ----------
 enum patch_err {
     PE_OK = 0,
     PE_NULL, PE_ALIGN, PE_LEN, PE_HEX, PE_UNREAD,
     PE_RWX, PE_VERIFY, PE_RESTORE_X, PE_RANGE
 };
 
-// ---------- slot table ----------
 #define SLOT_CAP    4096
 #define PER_KW_CAP  32
 
@@ -51,7 +65,7 @@ struct Slot {
     char        tag[32];
     const char* patch;
     uint32_t    stub_size;
-    bool        is_stub;      // skip function_starts check — stubs aren't in it
+    bool        is_stub;
     bool        done;
     bool        failed;
 };
@@ -60,7 +74,6 @@ static int             g_slot_n = 0;
 static int             g_slot_overflow = 0;
 static pthread_mutex_t g_slots_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// ---------- install state ----------
 typedef enum {
     INSTALL_NONE = 0,
     INSTALL_PARTIAL = 1,
@@ -76,10 +89,8 @@ static std::atomic<int>  g_count_verified{0};
 static std::atomic<int>  g_count_validated{0};
 static std::atomic<int>  g_count_discovered{0};
 
-// resume failure count — set by patch_with_suspend, read by install_all AFTER resume
 static int g_last_resume_fail = 0;
 
-// ---------- safe return buffer ----------
 static uint8_t g_safe_report[4096] __attribute__((aligned(16))) = {0};
 
 // ---------- PatchNonJB integration ----------
@@ -87,6 +98,9 @@ typedef kern_return_t (*pnjb_rwx_fn)(void*, size_t);
 static pnjb_rwx_fn g_pnjb_rwx = NULL;
 static bool g_pnjb_resolved = false;
 
+// Resolves the PatchNonJB rwx symbol ONCE.
+// Must be called BEFORE any thread_suspend — dlopen/dlsym takes the dyld
+// lock and may malloc; if a suspended thread holds either, we deadlock.
 static pnjb_rwx_fn pnjb_resolve(void) {
     if (g_pnjb_resolved) return g_pnjb_rwx;
     g_pnjb_resolved = true;
@@ -109,24 +123,22 @@ static pnjb_rwx_fn pnjb_resolve(void) {
     return g_pnjb_rwx;
 }
 
-// Two-step rwx — NO LOGGING (called inside suspend window)
+// Called inside suspend window — NO logging, NO allocation, NO dyld calls.
+// pnjb_resolve() already cached from install_all entry.
 static kern_return_t make_page_rw(uintptr_t page_start, size_t span) {
-    pnjb_rwx_fn f = pnjb_resolve();
+    pnjb_rwx_fn f = pnjb_resolve();   // cached read, no dlopen
     if (f) {
         kern_return_t kr = f((void*)page_start, span);
         if (kr == KERN_SUCCESS) return KERN_SUCCESS;
     }
-    // Step 1: COW to anonymous + W, X dropped (standard non-JB path)
     kern_return_t kr1 = vm_protect(mach_task_self(), page_start, span, false,
                                     VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr1 == KERN_SUCCESS) return KERN_SUCCESS;
-    // Step 2: legacy RWX path (works if JIT entitlement present)
     return vm_protect(mach_task_self(), page_start, span, false,
                        VM_PROT_READ | VM_PROT_WRITE |
                        VM_PROT_EXECUTE | VM_PROT_COPY);
 }
 
-// ---------- hex ----------
 static bool hex2bytes_sized(const char* hex, uint8_t* out, size_t out_size) {
     size_t len = strlen(hex);
     if (len == 0 || (len % 2) != 0) return false;
@@ -146,7 +158,6 @@ static bool hex2bytes_sized(const char* hex, uint8_t* out, size_t out_size) {
     return true;
 }
 
-// ---------- ARM64 encoders ----------
 static bool encode_adrp_add_ret(uint8_t out[12], uint64_t pc, uint64_t target) {
     int64_t pc_page  = (int64_t)(pc     & ~0xFFFULL);
     int64_t tgt_page = (int64_t)(target & ~0xFFFULL);
@@ -177,7 +188,6 @@ static bool encode_ldr_lit_ret(uint8_t out[16], uint64_t target) {
     return true;
 }
 
-// ---------- slot helpers ----------
 static int add_slot(uint64_t rva, const char* image, const char* tag,
                     const char* patch, uint32_t stub_size, bool is_stub) {
     if (!image || !tag) return 0;
@@ -206,10 +216,6 @@ static int add_slot(uint64_t rva, const char* image, const char* tag,
             added = 1;
         } else {
             g_slot_overflow++;
-            if (g_slot_overflow <= 3) {
-                HUDLog('E', "SLOT TABLE FULL (%d) — dropping [%s] 0x%llx [%s]",
-                       SLOT_CAP, image, rva, tag);
-            }
         }
     }
     pthread_mutex_unlock(&g_slots_lock);
@@ -224,14 +230,12 @@ static void decrypt_known(void) {
     memcpy(known, kEncOffsets, bytes);
     chacha20_xor((uint8_t*)known, bytes, kOffsetsKey, kOffsetsNonce);
     for (uint32_t i = 0; i < kOffsetsCount; i++) {
-        // known14 are __text function entries — NOT stubs
         add_slot(known[i], "anogs", "known14", PATCH_RET, 4, false);
     }
     memset(known, 0, bytes);
     free(known);
 }
 
-// ---------- safe memory probe ----------
 _Static_assert(sizeof(vm_address_t) == sizeof(uintptr_t), "vm_address_t width");
 _Static_assert(sizeof(vm_size_t)   == sizeof(uintptr_t), "vm_size_t width");
 
@@ -262,7 +266,6 @@ static bool ptr_readable_safe(const void* p, size_t len) {
     return true;
 }
 
-// ---------- ImageInfo ----------
 struct ImageInfo {
     const struct mach_header_64* hdr;
     uint64_t base_vmaddr;
@@ -378,7 +381,6 @@ static bool get_image_info(void* header, ImageInfo* out) {
     return true;
 }
 
-// ---------- image lookup ----------
 static bool get_image_uuid(const struct mach_header_64* hdr, uint8_t out[16]) {
     struct uuid_ctx { uint8_t uuid[16]; bool found; } u = {{0}, false};
     auto cb = [](const struct load_command* lc, void* c) -> bool {
@@ -431,7 +433,6 @@ static void* find_loaded_image(const char* name, uint8_t uuid[16]) {
     return first_match;
 }
 
-// ---------- fileoff -> live VA ----------
 static void* fileoff_to_live(const ImageInfo* info, uint64_t fileoff) {
     const struct mach_header_64* hdr = info->hdr;
     const struct load_command* lc = (const struct load_command*)(hdr + 1);
@@ -457,7 +458,6 @@ static void* fileoff_to_live(const ImageInfo* info, uint64_t fileoff) {
     return NULL;
 }
 
-// ---------- base-relative RVA -> live VA ----------
 static void* rva_to_live(const ImageInfo* info, uint64_t rva,
                          bool* out_exec, bool* out_in_any) {
     if (out_exec)  *out_exec = false;
@@ -494,7 +494,6 @@ static void* rva_to_live(const ImageInfo* info, uint64_t rva,
     return NULL;
 }
 
-// ---------- instruction classification ----------
 static bool insn_not_garbage(uint32_t insn) {
     return insn != 0x00000000 && insn != 0xFFFFFFFF;
 }
@@ -568,7 +567,7 @@ static bool in_function_starts(const ImageInfo* info, uint64_t rva) {
     return function_starts_containing(info, rva) == rva;
 }
 
-// ---------- 4B/8B patch — returns int, NO LOGGING ----------
+// ---------- patches (no logging, return int) ----------
 static int patch_live_bytes(void* target, const char* patch_hex) {
     if (!target || !patch_hex) return PE_NULL;
     if (((uintptr_t)target & 3) != 0) return PE_ALIGN;
@@ -614,7 +613,6 @@ static int patch_live_bytes(void* target, const char* patch_hex) {
     return memcmp(target, bytes, n) == 0 ? PE_OK : PE_VERIFY;
 }
 
-// ---------- ptr-return patch — returns int, NO LOGGING ----------
 static int patch_live_ptr(void* target, void* return_ptr, uint32_t stub_size) {
     if (!target || !return_ptr) return PE_NULL;
     if (((uintptr_t)target & 3) != 0) return PE_ALIGN;
@@ -680,7 +678,6 @@ static int patch_live_ptr(void* target, void* return_ptr, uint32_t stub_size) {
     return memcmp(target, bytes, n) == 0 ? PE_OK : PE_VERIFY;
 }
 
-// ---------- thread suspension wrapper — NO LOGGING INSIDE ----------
 struct patch_ctx {
     void*       target;
     const char* patch_hex;
@@ -693,8 +690,6 @@ static int do_patch(const struct patch_ctx* c) {
     return patch_live_bytes(c->target, c->patch_hex);
 }
 
-// No HUDLog inside this function. Caller logs after return.
-// Sets g_last_resume_fail for caller to inspect.
 static int patch_with_suspend(const struct patch_ctx* c) {
     g_last_resume_fail = 0;
 
@@ -702,7 +697,6 @@ static int patch_with_suspend(const struct patch_ctx* c) {
     mach_msg_type_number_t count = 0;
     kern_return_t kr = task_threads(mach_task_self(), &threads, &count);
     if (kr != KERN_SUCCESS) {
-        // task_threads failed — fall through, patch unsuspended
         return do_patch(c);
     }
 
@@ -748,7 +742,6 @@ static int patch_with_suspend(const struct patch_ctx* c) {
     return rc;
 }
 
-// ---------- MachO live view ----------
 struct StubSec { uint64_t vmaddr; uint32_t count; uint32_t stub_size; uint32_t ind_base; };
 struct StrSec  { uint64_t addr; uint64_t size; };
 
@@ -938,7 +931,6 @@ static int str_lookup_all(const MachO* m, const char* sub, uint64_t* out, int ma
     return found;
 }
 
-// ---------- string-ref scanner with register check ----------
 static int find_string_refs(const MachO* m, const ImageInfo* info,
                             uint64_t target_va, const char* tag) {
     if (!target_va) return 0;
@@ -989,7 +981,6 @@ static int find_string_refs(const MachO* m, const ImageInfo* info,
                     fs = find_func_start(m, pc);
                     if (fs == 0) break;
                 }
-                // string-ref caller is a __text function, not a stub
                 found += add_slot(fs - m->base_vmaddr, m->image_name, tag, PATCH_RET, 4, false);
                 break;
             }
@@ -998,7 +989,6 @@ static int find_string_refs(const MachO* m, const ImageInfo* info,
     return found;
 }
 
-// ---------- call-site scanner ----------
 static int find_calls_to(const MachO* m, const ImageInfo* info,
                          uint64_t stub_va, const char* tag) {
     if (!stub_va) return 0;
@@ -1034,14 +1024,12 @@ static int find_calls_to(const MachO* m, const ImageInfo* info,
                 fs = find_func_start(m, pc);
                 if (fs == 0) continue;
             }
-            // caller of a stub is a __text function, not a stub
             found += add_slot(fs - m->base_vmaddr, m->image_name, tag, PATCH_RET, 4, false);
         }
     }
     return found;
 }
 
-// ---------- runtime stub RVAs (base-relative) ----------
 static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
                              uint64_t* out, uint32_t* out_sizes, int max_out) {
     if (!sym_name || !out || max_out <= 0) return 0;
@@ -1155,7 +1143,6 @@ static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
     return found;
 }
 
-// ---------- keyword / import lists ----------
 static const char* kStrKeywords[] = {
     "TuringShieldWrapper", "TuringShield", "ReportAntiCheat", "AntiCheat",
     "SecItemCopyMatching", "SecItemAdd", "Keychain", "keychain",
@@ -1205,7 +1192,6 @@ static const char* kImportNames[] = {
     "_getmntinfo", "_proc_regionfilename", "_dladdr",
 };
 
-// ---------- discovery ----------
 static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
     int str_hits = 0, stub_hits = 0;
     int overflow_before = g_slot_overflow;
@@ -1229,7 +1215,6 @@ static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
         uint64_t sva = mem_stub_for(m, kImportNames[i], &stub_sz);
         if (sva) {
             const char* p = (stub_sz >= 8) ? PATCH_ZERO : PATCH_RET;
-            // import stub — is_stub = true
             add_slot(sva - m->base_vmaddr, "anogs", kImportNames[i], p, stub_sz, true);
         }
     }
@@ -1250,7 +1235,6 @@ static void discover_st_live(void) {
             int n = runtime_stub_rvas(base, kImportNames[i], rvas, sizes, 4);
             for (int k = 0; k < n; k++) {
                 const char* patch = (sizes[k] >= 8) ? PATCH_ZERO : PATCH_RET;
-                // import stub — is_stub = true
                 add_slot(rvas[k], base, kImportNames[i], patch, sizes[k], true);
             }
         }
@@ -1263,14 +1247,12 @@ static void discover_st_live(void) {
             const char* patch = is_ptr_return_name(kAnoSDKNames[i])
                 ? NULL
                 : ((sizes[k] >= 8) ? PATCH_ZERO : PATCH_RET);
-            // AnoSDK entry points are __stubs / __auth_stubs entries — is_stub = true
             add_slot(rvas[k], "ShadowTrackerExtra", kAnoSDKNames[i], patch, sizes[k], true);
         }
     }
     HUDLog('I', "ST discovery: slots=%d ovf=%d", g_slot_n, g_slot_overflow);
 }
 
-// ---------- install ----------
 static const char* pe_str(int rc) {
     switch (rc) {
         case PE_OK:        return "ok";
@@ -1288,6 +1270,11 @@ static const char* pe_str(int rc) {
 }
 
 static void install_all(void) {
+    // CRASH FIX: resolve PatchNonJB BEFORE any thread_suspend.
+    // dlopen/dlsym takes the dyld lock and may malloc; if a suspended thread
+    // holds either, we deadlock inside the suspend window.
+    (void)pnjb_resolve();
+
     decrypt_known();
     HUDLog('I', "runtime patch: %d known slots, polling...", g_slot_n);
 
@@ -1360,7 +1347,6 @@ static void install_all(void) {
                 continue;
             }
 
-            // Stubs are not in LC_FUNCTION_STARTS — skip that check for them.
             const char* proof = "stub";
             bool fs_available = info.has_function_starts;
 
@@ -1463,7 +1449,6 @@ static void install_all(void) {
            g_count_verified.load(), g_count_validated.load(), g_slot_overflow);
 }
 
-// ---------- reset for reinstall ----------
 static void reset_install_state(void) {
     g_disc_anogs_done.store(false, std::memory_order_release);
     g_disc_st_done.store(false, std::memory_order_release);
@@ -1478,7 +1463,6 @@ static void reset_install_state(void) {
     pthread_mutex_unlock(&g_slots_lock);
 }
 
-// ---------- public API ----------
 extern "C" void install_anosdk_hooks(void) {
     bool expected = false;
     if (!g_install_running.compare_exchange_strong(expected, true,
