@@ -1,7 +1,9 @@
 // log_overlay.mm — AnoHook Pro Telemetry HUD (Zero CoreGraphics external symbols)
-// v2 — crash-safe: recursion guards, NULL fmt check, UTF-8 fallback,
-//       format-expansion cap, suspend-mode NSLog suppression,
-//       thread-safe path getter, file-write error handling.
+// v3 — crash-safe & production-hardened:
+//      early suspend-mode bailout (no dyld/malloc/stdio deadlock),
+//      HUDRootViewController (keyboard + rotation safe),
+//      @autoreleasepool guards for C/C++ pthreads,
+//      vsnprintf negative-return safety, recursion guards, UTF-8 fallback.
 
 #import "log_overlay.h"
 #import <UIKit/UIKit.h>
@@ -86,11 +88,11 @@ static const CGFloat                 kAlphaLevels[3] = {0.86, 0.55, 0.96};
 static std::atomic<bool>             g_window_ready{false};
 
 // وضع التعليق — يُضبط من ano_hook.mm أثناء thread_suspend.
-// أثناءه: لا NSLog (قفل os_log قد يكون محتجزاً من خيط معلّق = جمود).
+// أثناءه: خروج فوري قبل أي قفل (dyld / malloc / ObjC / stdio / os_log).
 static std::atomic<bool>             g_suspend_mode{false};
 static std::atomic<uint64_t>         g_suppressed_during_suspend{0};
 
-// حارس التكرار لكل خيط — يمنع HUDLog → NSLog → hook → HUDLog اللانهائي.
+// حارس التكرار لكل خيط — يمنع HUDLog -> NSLog -> hook -> HUDLog اللانهائي.
 static __thread int                  tl_hud_depth = 0;
 
 // تسجيل الملفات
@@ -121,11 +123,35 @@ static UIButton*                     g_path_btn = nil;
 static UIButton*                     g_clr_btn = nil;
 static dispatch_source_t             g_telemetry_timer = nil;
 
-@interface PassthroughWindow : UIWindow @end
+static void layout_hud_subviews(void);
+static void clamp_container_to_bounds(CGRect bounds);
+
+// --- نافذة و RootViewController آمنان للوحة المفاتيح وتدوير الشاشة ---
+
+@interface HUDRootViewController : UIViewController
+@end
+@implementation HUDRootViewController
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (g_container && g_window) {
+        clamp_container_to_bounds(self.view.bounds);
+        layout_hud_subviews();
+    }
+}
+- (BOOL)prefersStatusBarHidden {
+    return NO;
+}
+@end
+
+@interface PassthroughWindow : UIWindow
+@end
 @implementation PassthroughWindow
 - (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
     UIView* v = [super hitTest:point withEvent:event];
-    return (v == self) ? nil : v;
+    if (v == self || v == self.rootViewController.view) {
+        return nil;
+    }
+    return v;
 }
 @end
 
@@ -280,7 +306,6 @@ static void open_or_rotate_logfile_locked(void) {
                      tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
                      g_log_part);
     if (n < 0 || (size_t)n >= sizeof(g_log_path)) {
-        // اقتُطع المسار — لا تحاول fopen بمسار مشوّه
         g_log_path[0] = '\0';
         return;
     }
@@ -307,7 +332,6 @@ static void write_to_logfile_locked(const char* utf8Line) {
     if (!g_log_fp) return;
     size_t len = strlen(utf8Line);
     if (fwrite(utf8Line, 1, len, g_log_fp) != len) {
-        // فشل الكتابة — أغلق، سيُعاد الفتح في المرة التالية
         fclose(g_log_fp);
         g_log_fp = NULL;
         return;
@@ -317,7 +341,6 @@ static void write_to_logfile_locked(const char* utf8Line) {
 }
 
 const char* HUDLogGetFilePath(void) {
-    // نسخة thread-local تحت القفل — لا سباق مع التدوير في خيط آخر
     static __thread char tl_path[512];
     pthread_mutex_lock(&g_lock);
     if (g_log_path[0]) {
@@ -338,7 +361,6 @@ void HUDLogSetSuspendMode(bool suspended) {
         g_suspend_mode.store(false, std::memory_order_release);
         uint64_t dropped = g_suppressed_during_suspend.exchange(0, std::memory_order_acq_rel);
         if (dropped > 0) {
-            // سجّل ملخص بعد الخروج من وضع التعليق
             HUDLog('W', "suppressed %llu HUDLog call(s) during suspend window",
                    (unsigned long long)dropped);
         }
@@ -461,7 +483,7 @@ static void schedule_ui_flush_locked(void) {
     });
 }
 
-// --- حارس عمق: يُصفَّر عند الخروج من النطاق (بما في ذلك الاستثناءات) ---
+// --- حارس عمق: يُصفَّر عند الخروج من النطاق ---
 static void tl_hud_depth_cleanup(int* p) {
     (void)p;
     tl_hud_depth = 0;
@@ -475,144 +497,147 @@ static void append_detailed_entry(int level,
                                   const char* func,
                                   const void* callerAddr,
                                   const char* body) {
-    // حارس التكرار — يمنع HUDLog → NSLog → hook → HUDLog اللانهائي.
-    // يُفحص هنا أيضاً (لا فقط في hud_log_v) لأن HUDLogBacktrace /
-    // HUDLogHex ينادون هذه الدالة مباشرة.
+    // 1. خروج فوري أثناء وضع التعليق (قبل أي قفل dyld / malloc / ObjC / stdio)
+    if (g_suspend_mode.load(std::memory_order_acquire)) {
+        g_suppressed_during_suspend.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    // 2. حارس التكرار لكل خيط
     if (tl_hud_depth > 0) return;
     tl_hud_depth = 1;
     __attribute__((cleanup(tl_hud_depth_cleanup))) int _depth_guard = 1;
 
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    struct tm tm_now;
-    localtime_r(&tv.tv_sec, &tm_now);
-    int ms = (int)(tv.tv_usec / 1000);
+    // 3. @autoreleasepool لحماية خيوط C/C++ من نفاد الذاكرة (OOM/Jetsam)
+    @autoreleasepool {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        struct tm tm_now;
+        localtime_r(&tv.tv_sec, &tm_now);
+        int ms = (int)(tv.tv_usec / 1000);
 
-    uint64_t tid = 0;
-    pthread_threadid_np(NULL, &tid);
-    char tname[32] = {0};
-    pthread_getname_np(pthread_self(), tname, sizeof(tname));
+        uint64_t tid = 0;
+        pthread_threadid_np(NULL, &tid);
+        char tname[32] = {0};
+        pthread_getname_np(pthread_self(), tname, sizeof(tname));
 
-    char thread_buf[48];
-    if ([NSThread isMainThread]) {
-        snprintf(thread_buf, sizeof(thread_buf), "MAIN");
-    } else if (tname[0] != '\0') {
-        snprintf(thread_buf, sizeof(thread_buf), "T:%04llx/%.10s",
-                 (unsigned long long)(tid & 0xFFFF), tname);
-    } else {
-        snprintf(thread_buf, sizeof(thread_buf), "T:%04llx",
-                 (unsigned long long)(tid & 0xFFFF));
-    }
+        char thread_buf[48];
+        if ([NSThread isMainThread]) {
+            snprintf(thread_buf, sizeof(thread_buf), "MAIN");
+        } else if (tname[0] != '\0') {
+            snprintf(thread_buf, sizeof(thread_buf), "T:%04llx/%.10s",
+                     (unsigned long long)(tid & 0xFFFF), tname);
+        } else {
+            snprintf(thread_buf, sizeof(thread_buf), "T:%04llx",
+                     (unsigned long long)(tid & 0xFFFF));
+        }
 
-    const char* short_file = NULL;
-    if (file && file[0] != '\0') {
-        const char* slash = strrchr(file, '/');
-        short_file = slash ? (slash + 1) : file;
-    }
+        const char* short_file = NULL;
+        if (file && file[0] != '\0') {
+            const char* slash = strrchr(file, '/');
+            short_file = slash ? (slash + 1) : file;
+        }
 
-    char caller_buf[96] = {0};
-    if (callerAddr) {
-        format_dladdr_short(callerAddr, caller_buf, sizeof(caller_buf));
-    }
+        char caller_buf[96] = {0};
+        if (callerAddr) {
+            format_dladdr_short(callerAddr, caller_buf, sizeof(caller_buf));
+        }
 
-    struct timespec now_mono;
-    clock_gettime(CLOCK_MONOTONIC, &now_mono);
+        struct timespec now_mono;
+        clock_gettime(CLOCK_MONOTONIC, &now_mono);
 
-    pthread_mutex_lock(&g_lock);
-    if (g_t0.tv_sec == 0 && g_t0.tv_nsec == 0) {
-        g_t0 = now_mono;
+        pthread_mutex_lock(&g_lock);
+        if (g_t0.tv_sec == 0 && g_t0.tv_nsec == 0) {
+            g_t0 = now_mono;
+            g_last_ts = now_mono;
+        }
+
+        double elapsed = (now_mono.tv_sec - g_t0.tv_sec) +
+                         (now_mono.tv_nsec - g_t0.tv_nsec) / 1e9;
+        double delta_ms = ((now_mono.tv_sec - g_last_ts.tv_sec) * 1000.0) +
+                          ((now_mono.tv_nsec - g_last_ts.tv_nsec) / 1e6);
         g_last_ts = now_mono;
-    }
 
-    double elapsed = (now_mono.tv_sec - g_t0.tv_sec) +
-                     (now_mono.tv_nsec - g_t0.tv_nsec) / 1e9;
-    double delta_ms = ((now_mono.tv_sec - g_last_ts.tv_sec) * 1000.0) +
-                      ((now_mono.tv_nsec - g_last_ts.tv_nsec) / 1e6);
-    g_last_ts = now_mono;
+        uint64_t seq = ++g_seq;
+        if (level == 'O') g_cnt_ok++;
+        else if (level == 'W') g_cnt_wrn++;
+        else if (level == 'E') g_cnt_err++;
+        else if (level == 'H') g_cnt_hok++;
+        else if (level == 'D') g_cnt_dbg++;
 
-    uint64_t seq = ++g_seq;
-    if (level == 'O') g_cnt_ok++;
-    else if (level == 'W') g_cnt_wrn++;
-    else if (level == 'E') g_cnt_err++;
-    else if (level == 'H') g_cnt_hok++;
-    else if (level == 'D') g_cnt_dbg++;
+        NSString* metaStr = [NSString stringWithFormat:
+                             @"#%04llu %02d:%02d:%02d.%03d +%6.3fs Δ%5.1fms [%s] ",
+                             (unsigned long long)seq,
+                             tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec, ms,
+                             elapsed, delta_ms, thread_buf];
 
-    NSString* metaStr = [NSString stringWithFormat:
-                         @"#%04llu %02d:%02d:%02d.%03d +%6.3fs Δ%5.1fms [%s] ",
-                         (unsigned long long)seq,
-                         tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec, ms,
-                         elapsed, delta_ms, thread_buf];
+        NSString* tagStr = [NSString stringWithFormat:@"[%s] ", tag_for_level(level)];
 
-    NSString* tagStr = [NSString stringWithFormat:@"[%s] ", tag_for_level(level)];
-
-    NSMutableString* locStr = [[NSMutableString alloc] init];
-    if (short_file && func) {
-        [locStr appendFormat:@"<%s:%d %s", short_file, line, func];
-        if (caller_buf[0]) [locStr appendFormat:@" @ %s", caller_buf];
-        [locStr appendString:@"> "];
-    } else if (caller_buf[0]) {
-        [locStr appendFormat:@"<@ %s> ", caller_buf];
-    }
-
-    // تحويل آمن إلى NSString: UTF-8 أولاً، ثم Latin-1 كاحتياطي
-    // (يمنع سلوك %s غير المعرَّف على UTF-8 غير صالح).
-    const char* safeBody = body ? body : "(null)";
-    NSString* bodyText = nil;
-    if (safeBody[0] != '\0') {
-        bodyText = [NSString stringWithUTF8String:safeBody];
-        if (!bodyText) {
-            bodyText = [[NSString alloc] initWithBytes:safeBody
-                                                length:strlen(safeBody)
-                                              encoding:NSISOLatin1StringEncoding];
+        NSMutableString* locStr = [[NSMutableString alloc] init];
+        if (short_file && func) {
+            [locStr appendFormat:@"<%s:%d %s", short_file, line, func];
+            if (caller_buf[0]) [locStr appendFormat:@" @ %s", caller_buf];
+            [locStr appendString:@"> "];
+        } else if (caller_buf[0]) {
+            [locStr appendFormat:@"<@ %s> ", caller_buf];
         }
-    }
-    if (!bodyText) bodyText = @"";
-    NSString* bodyStr = [bodyText stringByAppendingString:@"\n"];
 
-    NSString* dedupKey = [NSString stringWithFormat:@"%d|%@|%@", level, locStr, bodyStr];
-
-    if (!g_entries) g_entries = [[NSMutableArray alloc] initWithCapacity:kMaxEntries + 16];
-
-    NSString* fileLine = nil;
-    AnoLogEntry* last = g_entries.lastObject;
-    if (last && [last.dedupKey isEqualToString:dedupKey] && (elapsed - last.monoSec) <= 2.0) {
-        last.repeatCount += 1;
-        last.monoSec = elapsed;
-        last.metaPrefix = metaStr;
-        last.plainText = [NSString stringWithFormat:@"%@%@%@[×%u] %@",
-                          last.metaPrefix, last.tagPrefix, last.locPrefix,
-                          last.repeatCount, last.bodyText];
-        last.attrText = build_entry_attr(last);
-        fileLine = last.plainText;
-    } else {
-        AnoLogEntry* entry = [[AnoLogEntry alloc] init];
-        entry.seq = seq;
-        entry.level = level;
-        entry.repeatCount = 1;
-        entry.monoSec = elapsed;
-        entry.dedupKey = dedupKey;
-        entry.metaPrefix = metaStr;
-        entry.tagPrefix = tagStr;
-        entry.locPrefix = locStr;
-        entry.bodyText = bodyStr;
-        entry.plainText = [NSString stringWithFormat:@"%@%@%@%@", metaStr, tagStr, locStr, bodyStr];
-        entry.attrText = build_entry_attr(entry);
-
-        [g_entries addObject:entry];
-        while (g_entries.count > kMaxEntries) {
-            [g_entries removeObjectAtIndex:0];
+        const char* safeBody = body ? body : "(null)";
+        NSString* bodyText = nil;
+        if (safeBody[0] != '\0') {
+            bodyText = [NSString stringWithUTF8String:safeBody];
+            if (!bodyText) {
+                bodyText = [[NSString alloc] initWithBytes:safeBody
+                                                    length:strlen(safeBody)
+                                                  encoding:NSISOLatin1StringEncoding];
+            }
         }
-        fileLine = entry.plainText;
-    }
+        if (!bodyText) bodyText = @"";
+        NSString* bodyStr = [bodyText stringByAppendingString:@"\n"];
 
-    write_to_logfile_locked(fileLine.UTF8String);
-    schedule_ui_flush_locked();
-    pthread_mutex_unlock(&g_lock);
+        NSString* dedupKey = [NSString stringWithFormat:@"%d|%@|%@", level, locStr, bodyStr];
 
-    // NSLog فقط إن لم نكن في نافذة تعليق — قفل os_log قد يكون محتجزاً
-    // من خيط معلّق → جمود → قتل بواسطة الحراسة.
-    if (!g_suspend_mode.load(std::memory_order_acquire)) {
-        NSLog(@"[AnoHook][%s][%s] %@%s", tag_for_level(level), thread_buf, locStr, safeBody);
+        if (!g_entries) g_entries = [[NSMutableArray alloc] initWithCapacity:kMaxEntries + 16];
+
+        NSString* fileLine = nil;
+        AnoLogEntry* last = g_entries.lastObject;
+        if (last && [last.dedupKey isEqualToString:dedupKey] && (elapsed - last.monoSec) <= 2.0) {
+            last.repeatCount += 1;
+            last.monoSec = elapsed;
+            last.metaPrefix = metaStr;
+            last.plainText = [NSString stringWithFormat:@"%@%@%@[×%u] %@",
+                              last.metaPrefix, last.tagPrefix, last.locPrefix,
+                              last.repeatCount, last.bodyText];
+            last.attrText = build_entry_attr(last);
+            fileLine = last.plainText;
+        } else {
+            AnoLogEntry* entry = [[AnoLogEntry alloc] init];
+            entry.seq = seq;
+            entry.level = level;
+            entry.repeatCount = 1;
+            entry.monoSec = elapsed;
+            entry.dedupKey = dedupKey;
+            entry.metaPrefix = metaStr;
+            entry.tagPrefix = tagStr;
+            entry.locPrefix = locStr;
+            entry.bodyText = bodyStr;
+            entry.plainText = [NSString stringWithFormat:@"%@%@%@%@", metaStr, tagStr, locStr, bodyStr];
+            entry.attrText = build_entry_attr(entry);
+
+            [g_entries addObject:entry];
+            while (g_entries.count > kMaxEntries) {
+                [g_entries removeObjectAtIndex:0];
+            }
+            fileLine = entry.plainText;
+        }
+
+        write_to_logfile_locked(fileLine.UTF8String);
+        schedule_ui_flush_locked();
+        pthread_mutex_unlock(&g_lock);
+
+        if (!g_suspend_mode.load(std::memory_order_acquire)) {
+            NSLog(@"[AnoHook][%s][%s] %@%s", tag_for_level(level), thread_buf, locStr, safeBody);
+        }
     }
 }
 
@@ -625,37 +650,46 @@ static void hud_log_v(int level,
                       const void* callerAddr,
                       const char* fmt,
                       va_list ap) {
-    // حارس تكرار مبكر — يتفادى عمل vsnprintf عند الاستدعاء المتكرر.
+    if (g_suspend_mode.load(std::memory_order_acquire)) {
+        g_suppressed_during_suspend.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     if (tl_hud_depth > 0) return;
 
-    // vsnprintf مع fmt==NULL سلوك غير معرَّف.
     if (!fmt) {
         append_detailed_entry(level, file, line, func, callerAddr, "(null fmt)");
         return;
     }
 
     char stack_buf[1024];
+    stack_buf[0] = '\0';
+
     va_list ap_copy;
     va_copy(ap_copy, ap);
     int needed = vsnprintf(stack_buf, sizeof(stack_buf), fmt, ap);
 
-    if (needed >= 0 && (size_t)needed < sizeof(stack_buf)) {
+    if (needed < 0) {
+        append_detailed_entry(level, file, line, func, callerAddr, "(format error)");
+    } else if ((size_t)needed < sizeof(stack_buf)) {
         append_detailed_entry(level, file, line, func, callerAddr, stack_buf);
     } else {
-        // التوسيع أطول من 1024 بايت — اخصص بسقف kMaxFormatExpand
         size_t cap = kMaxFormatExpand;
-        if (needed > 0 && (size_t)needed + 1 < cap) {
+        if ((size_t)needed + 1 < cap) {
             cap = (size_t)needed + 1;
         }
         char* buf = (char*)malloc(cap);
         if (buf) {
-            vsnprintf(buf, cap, fmt, ap_copy);
+            buf[0] = '\0';
+            int written = vsnprintf(buf, cap, fmt, ap_copy);
             buf[cap - 1] = '\0';
-            // إن كان الإخراج أطول من السقف، أضف علامة
-            if (needed > 0 && (size_t)needed >= cap) {
-                size_t len = strlen(buf);
+            if (written < 0) {
+                strlcpy(buf, "(format error)", cap);
+            } else if ((size_t)needed >= cap) {
                 const char* marker = "...[truncated]";
-                if (len + 14 < cap) {
+                size_t markerLen = strlen(marker);
+                if (cap > markerLen + 1) {
+                    size_t cut = cap - markerLen - 1;
+                    buf[cut] = '\0';
                     strlcat(buf, marker, cap);
                 }
             }
@@ -690,6 +724,12 @@ void HUDLogEx(int level,
 }
 
 void HUDLogAddr(int level, const char* label, const void* addr) {
+    if (g_suspend_mode.load(std::memory_order_acquire)) {
+        g_suppressed_during_suspend.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (tl_hud_depth > 0) return;
+
     char info[256];
     format_dladdr(addr, info, sizeof(info));
     Dl_info dli;
@@ -712,56 +752,91 @@ void HUDLogAddr(int level, const char* label, const void* addr) {
 }
 
 void HUDLogBacktrace(int level, const char* reason, int maxFrames) {
-    if (maxFrames <= 0) maxFrames = 12;
-    if (maxFrames > 48) maxFrames = 48;
-
-    void* frames[48];
-    int count = backtrace(frames, maxFrames);
-    NSMutableString* out = [NSMutableString stringWithFormat:
-                            @"BACKTRACE (%s) [%d frames]:",
-                            reason ? reason : "trace", count];
-
-    for (int i = 1; i < count; i++) {
-        char sym[256];
-        format_dladdr(frames[i], sym, sizeof(sym));
-        [out appendFormat:@"\n  #%02d %p  %s", i - 1, frames[i], sym];
+    if (g_suspend_mode.load(std::memory_order_acquire)) {
+        g_suppressed_during_suspend.fetch_add(1, std::memory_order_relaxed);
+        return;
     }
-    append_detailed_entry(level, NULL, 0, NULL, NULL, out.UTF8String);
+    if (tl_hud_depth > 0) return;
+
+    @autoreleasepool {
+        if (maxFrames <= 0) maxFrames = 12;
+        if (maxFrames > 48) maxFrames = 48;
+
+        void* frames[48];
+        int count = backtrace(frames, maxFrames);
+        NSMutableString* out = [NSMutableString stringWithFormat:
+                                @"BACKTRACE (%s) [%d frames]:",
+                                reason ? reason : "trace", count];
+
+        for (int i = 1; i < count; i++) {
+            char sym[256];
+            format_dladdr(frames[i], sym, sizeof(sym));
+            [out appendFormat:@"\n  #%02d %p  %s", i - 1, frames[i], sym];
+        }
+        append_detailed_entry(level, NULL, 0, NULL, NULL, out.UTF8String);
+    }
 }
 
 void HUDLogHex(int level, const char* label, const void* data, size_t len) {
-    if (!data || len == 0) {
-        HUDLogEx(level, NULL, 0, NULL, NULL, "%s: <empty len=%zu>", label ? label : "HEX", len);
+    if (g_suspend_mode.load(std::memory_order_acquire)) {
+        g_suppressed_during_suspend.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    if (tl_hud_depth > 0) return;
 
-    size_t capped = (len > kMaxHexBytes) ? kMaxHexBytes : len;
-    const uint8_t* bytes = (const uint8_t*)data;
-    NSMutableString* out = [NSMutableString stringWithFormat:
-                            @"%s @ %p (%zu bytes%s):\n",
-                            label ? label : "HEX",
-                            data,
-                            len,
-                            (len > capped) ? ", truncated" : ""];
+    @autoreleasepool {
+        if (!data || len == 0) {
+            HUDLogEx(level, NULL, 0, NULL, NULL, "%s: <empty len=%zu>", label ? label : "HEX", len);
+            return;
+        }
 
-    for (size_t i = 0; i < capped; i += 16) {
-        [out appendFormat:@"  %04zx: ", i];
-        for (size_t j = 0; j < 16; j++) {
-            if (i + j < capped) [out appendFormat:@"%02X ", bytes[i + j]];
-            else                [out appendString:@"   "];
-            if (j == 7) [out appendString:@" "];
+        size_t capped = (len > kMaxHexBytes) ? kMaxHexBytes : len;
+        const uint8_t* bytes = (const uint8_t*)data;
+        NSMutableString* out = [NSMutableString stringWithFormat:
+                                @"%s @ %p (%zu bytes%s):\n",
+                                label ? label : "HEX",
+                                data,
+                                len,
+                                (len > capped) ? ", truncated" : ""];
+
+        for (size_t i = 0; i < capped; i += 16) {
+            [out appendFormat:@"  %04zx: ", i];
+            for (size_t j = 0; j < 16; j++) {
+                if (i + j < capped) [out appendFormat:@"%02X ", bytes[i + j]];
+                else                [out appendString:@"   "];
+                if (j == 7) [out appendString:@" "];
+            }
+            [out appendString:@"| "];
+            for (size_t j = 0; j < 16 && (i + j) < capped; j++) {
+                uint8_t c = bytes[i + j];
+                [out appendFormat:@"%c", (c >= 32 && c <= 126) ? c : '.'];
+            }
+            if (i + 16 < capped) [out appendString:@"\n"];
         }
-        [out appendString:@"| "];
-        for (size_t j = 0; j < 16 && (i + j) < capped; j++) {
-            uint8_t c = bytes[i + j];
-            [out appendFormat:@"%c", (c >= 32 && c <= 126) ? c : '.'];
-        }
-        if (i + 16 < capped) [out appendString:@"\n"];
+        append_detailed_entry(level, NULL, 0, NULL, NULL, out.UTF8String);
     }
-    append_detailed_entry(level, NULL, 0, NULL, NULL, out.UTF8String);
 }
 
 // --- تخطيط الواجهة (بدون أي رمز خارجي من CoreGraphics) ---
+
+static void clamp_container_to_bounds(CGRect bounds) {
+    if (!g_container || bounds.size.width < 100 || bounds.size.height < 100) return;
+    CGRect f = g_container.frame;
+
+    CGFloat maxW = bounds.size.width - 8.0;
+    CGFloat maxH = bounds.size.height - 32.0;
+    if (f.size.width > maxW)  f.size.width  = (maxW > kMinWidth)  ? maxW : bounds.size.width - 8.0;
+    if (f.size.height > maxH) f.size.height = (maxH > kMinHeight) ? maxH : bounds.size.height - 32.0;
+
+    CGFloat maxX = bounds.size.width - f.size.width - 4.0;
+    CGFloat maxY = bounds.size.height - kHeaderH - 8.0;
+    if (maxX < 4.0) maxX = 4.0;
+    if (maxY < 24.0) maxY = 24.0;
+
+    f.origin.x = hud_clamp(f.origin.x, 4.0, maxX);
+    f.origin.y = hud_clamp(f.origin.y, 24.0, maxY);
+    g_container.frame = f;
+}
 
 static void layout_hud_subviews(void) {
     if (!g_container) return;
@@ -923,10 +998,11 @@ static void layout_hud_subviews(void) {
 
 - (void)onDragHeader:(UIPanGestureRecognizer*)pan {
     if (!g_container || !g_window) return;
-    CGPoint delta = [pan translationInView:g_window];
-    [pan setTranslation:CGPointMake(0, 0) inView:g_window];
+    UIView* host = g_window.rootViewController.view ?: g_window;
+    CGPoint delta = [pan translationInView:host];
+    [pan setTranslation:CGPointMake(0, 0) inView:host];
 
-    CGRect bounds = g_window.bounds;
+    CGRect bounds = host.bounds;
     CGRect f = g_container.frame;
     CGFloat maxX = bounds.size.width - f.size.width - 4.0;
     CGFloat maxY = bounds.size.height - kHeaderH - 8.0;
@@ -941,10 +1017,11 @@ static void layout_hud_subviews(void) {
 
 - (void)onResizeCorner:(UIPanGestureRecognizer*)pan {
     if (!g_container || !g_window) return;
-    CGPoint delta = [pan translationInView:g_window];
-    [pan setTranslation:CGPointMake(0, 0) inView:g_window];
+    UIView* host = g_window.rootViewController.view ?: g_window;
+    CGPoint delta = [pan translationInView:host];
+    [pan setTranslation:CGPointMake(0, 0) inView:host];
 
-    CGRect bounds = g_window.bounds;
+    CGRect bounds = host.bounds;
     CGRect f = g_container.frame;
     CGFloat maxW = bounds.size.width - f.origin.x - 4.0;
     CGFloat maxH = bounds.size.height - f.origin.y - 8.0;
@@ -1021,12 +1098,17 @@ static void build_overlay_window(void) {
     CGFloat h = (kDefaultHeight < screen.size.height - 110.0) ? kDefaultHeight : (screen.size.height - 110.0);
     if (w < kMinWidth) w = screen.size.width - 12.0;
     if (h < kMinHeight) h = screen.size.height - 90.0;
-    if (w < 100 || h < 100) return;  // حجم مشوّه — لا تبنِ
+    if (w < 100 || h < 100) return;
 
     PassthroughWindow* win = [[PassthroughWindow alloc] initWithWindowScene:scene];
     win.frame = screen;
     win.windowLevel = UIWindowLevelAlert + 100;
     win.backgroundColor = [UIColor clearColor];
+
+    HUDRootViewController* rootVC = [[HUDRootViewController alloc] init];
+    rootVC.view.backgroundColor = [UIColor clearColor];
+    rootVC.view.frame = screen;
+    win.rootViewController = rootVC;
     win.hidden = NO;
 
     UIView* container = [[UIView alloc] initWithFrame:CGRectMake(8.0, 52.0, w, h)];
@@ -1136,8 +1218,8 @@ static void build_overlay_window(void) {
     g_toggle_btn.exclusiveTouch = YES;
     [g_toggle_btn addTarget:g_controls action:@selector(onToggle) forControlEvents:UIControlEventTouchUpInside];
 
-    [win addSubview:container];
-    [win addSubview:g_toggle_btn];
+    [rootVC.view addSubview:container];
+    [rootVC.view addSubview:g_toggle_btn];
 
     g_window = win;
     g_container = container;
