@@ -54,6 +54,10 @@ static inline void c20_block(const uint8_t key[32], uint32_t counter,
 
 static inline void chacha20_xor(uint8_t* data, size_t len,
                                 const uint8_t key[32], const uint8_t nonce[12]) {
+    // فحص دفاعي — data/key/nonce NULL أو len==0 = لا عمل.
+    // يمنع EXC_BAD_ACCESS عند الاستدعاء من مسار خاطئ.
+    if (!data || !key || !nonce || len == 0) return;
+
     uint8_t blk[64];
     uint32_t ctr = 1;
     for (size_t off = 0; off < len; off += 64) {
