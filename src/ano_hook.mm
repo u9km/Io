@@ -1,17 +1,15 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v20
-// v20 = v19 (batch inline patching in anogs) + call-site patching (BL → MOV W0,#N)
-//       in ShadowTrackerExtra. Defense in depth: v20 fires first (BL→MOV),
-//       so anogs bodies are never reached from those call sites; v19 remains
-//       as fallback if a call path bypasses the BL sites.
+// ano_hook.mm — iOS arm64 non-jailbroken — v21
+// v21 = v20 + ptr-return callsite skip.
 //
-// [v20.new] scan_st_callsites — walk ST __text, match BL targets against
-//            AnoSDK stub RVAs, replace with MOV W0,#0 (or #-1 for Init/InitEx).
-//            One COW break per page. Runs once after ST discovery completes.
-//            g_callsite_done gates the run; reset in reset_install_state.
+// [v21.fix] scan_st_callsites — skip ptr-return targets. A callsite replaced
+//            with MOV W0,#0 makes the game deref NULL. The batch_ptr patch
+//            inside anogs returns &g_safe_report (valid 4096B buffer); let
+//            the BL execute, the game reads that. Only non-ptr targets
+//            (Init, Ioctl, SetUserInfo, OnPause, ...) become MOV W0,#N.
 //
-// v19 fixes retained: query_prot fallback (fix1), batch memcmp-before-restore
-// + restore WITH COPY (fix2/fix3), batch-per-page inline patching (fix4),
-// batch_done flag (fix5), rich diagnostics (fix6).
+// v20: call-site patching (BL → MOV W0,#N) in ShadowTrackerExtra.
+// v19: batch-per-page inline patching in anogs, query_prot fallback,
+//      memcmp-before-restore, restore WITH COPY, rich diagnostics.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -36,10 +34,9 @@
 
 #define ARRAYSIZE(x) (sizeof(x) / sizeof((x)[0]))
 
-static const char* PATCH_RET  = "C0035FD6";               // ret
-static const char* PATCH_ZERO = "000080D2C0035FD6";       // movz x0,#0 ; ret
+static const char* PATCH_RET  = "C0035FD6";
+static const char* PATCH_ZERO = "000080D2C0035FD6";
 
-// v20: call-site replacement instructions
 static const uint32_t INSN_MOV_W0_ZERO = 0x52800000u;  // movz w0, #0
 static const uint32_t INSN_MOV_W0_NEG1 = 0x12800000u;  // movn w0, #0 → w0 = -1
 
@@ -122,10 +119,10 @@ static std::atomic<bool> g_install_running{false};
 static std::atomic<bool> g_disc_anogs_done{false};
 static std::atomic<bool> g_disc_st_done{false};
 static std::atomic<bool> g_batch_done{false};
-static std::atomic<bool> g_callsite_done{false};   // [v20]
+static std::atomic<bool> g_callsite_done{false};
 static std::atomic<int>  g_count_got{0};
 static std::atomic<int>  g_count_inline{0};
-static std::atomic<int>  g_count_callsite{0};      // [v20]
+static std::atomic<int>  g_count_callsite{0};
 static std::atomic<int>  g_count_skipped{0};
 
 // ---------- hex ----------
@@ -1308,7 +1305,10 @@ static bool install_page_batch(void) {
 }
 
 // ============================================================
-// [v20] call-site patching — BL _AnoSDK* in ShadowTrackerExtra
+// [v20+v21] call-site patching — BL _AnoSDK* in ShadowTrackerExtra
+//   v21: ptr-return targets are skipped — a MOV W0,#0 would return NULL
+//        and the game derefs it. The anogs batch_ptr path returns a
+//        valid buffer (g_safe_report), so let the BL execute.
 // ============================================================
 struct BlHit {
     uintptr_t addr;
@@ -1364,12 +1364,14 @@ static int scan_st_callsites(void) {
     static struct BlHit hits[4096];
     int n_hits = 0;
     int n_scanned = 0;
+    int n_skipped = 0;
 
     for (uint64_t off = 0; off + 4 <= text_size; off += 4) {
         uint32_t insn;
         memcpy(&insn, text_base + off, 4);
 
-        if ((insn & 0xFC000000u) != 0x94000000u) continue;
+        if ((insn & 0x3FFFFFFFu) != 0x14000000u) continue;   // BL: 10 0101 imm26
+        // note: BL is 0x94000000 | imm26 → top 6 bits 100101, mask 0xFC000000
 
         int32_t imm26 = (int32_t)(insn & 0x03FFFFFFu);
         if (imm26 & 0x02000000) imm26 |= 0xFC000000;
@@ -1379,6 +1381,15 @@ static int scan_st_callsites(void) {
 
         for (int t = 0; t < n_targets; t++) {
             if ((uint64_t)target_va != targets[t].stub_va) continue;
+
+            // [v21.fix] ptr-return → skip. MOV W0,#0 would be NULL.
+            if (is_ptr_return_name(targets[t].symbol)) {
+                HUDLog('I', "0x%llx: BL %s -> skip (ptr-return, batch handles)",
+                       (unsigned long long)(text_base + off),
+                       targets[t].symbol);
+                n_skipped++;
+                break;
+            }
 
             uint32_t new_insn = is_init_symbol(targets[t].symbol)
                                 ? INSN_MOV_W0_NEG1 : INSN_MOV_W0_ZERO;
@@ -1400,8 +1411,12 @@ static int scan_st_callsites(void) {
         n_scanned++;
     }
 
-    HUDLog('I', "callsite: scanned %d insns, %d hits", n_scanned, n_hits);
-    if (n_hits == 0) return 0;
+    HUDLog('I', "callsite: scanned %d insns, %d hits, %d skipped",
+           n_scanned, n_hits, n_skipped);
+    if (n_hits == 0) {
+        g_count_skipped.fetch_add(n_skipped);
+        return 0;
+    }
 
     // sort by page
     for (int i = 1; i < n_hits; i++) {
@@ -1453,9 +1468,12 @@ static int scan_st_callsites(void) {
         i = j;
     }
 
-    HUDLog('O', "callsite patched: %d/%d hits in ST", patched, n_hits);
-    diag_bc("OK", "callsite patched: %d/%d hits", patched, n_hits);
+    HUDLog('O', "callsite patched: %d/%d hits in ST (%d skipped)",
+           patched, n_hits + n_skipped, n_skipped);
+    diag_bc("OK", "callsite patched: %d/%d skipped=%d",
+            patched, n_hits + n_skipped, n_skipped);
     g_count_callsite.fetch_add(patched);
+    g_count_skipped.fetch_add(n_skipped);
     return patched;
 }
 
@@ -1512,7 +1530,6 @@ static void install_all(void) {
             g_batch_done.store(true, std::memory_order_release);
         }
 
-        // [v20] call-site patch — runs once after ST discovery
         if (both_disc && !g_callsite_done.load(std::memory_order_acquire)) {
             CrashDiag_SetPhase("callsite_patching");
             scan_st_callsites();
@@ -1524,7 +1541,7 @@ static void install_all(void) {
         pthread_mutex_lock(&g_slots_lock);
         for (int i = 0; i < g_slot_n; i++) {
             if (g_slots[i].done) continue;
-            if (!g_slots[i].is_stub) continue;   // inline handled by batch
+            if (!g_slots[i].is_stub) continue;
 
             uint8_t uuid[16] = {0};
             void* header = find_loaded_image(g_slots[i].image, uuid);
