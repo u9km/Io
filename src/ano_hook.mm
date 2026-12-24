@@ -1,19 +1,19 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v22
-// v22 = v21 + direct ST callsite patching from encrypted offset table.
+// ano_hook.mm — iOS arm64 non-jailbroken — v23
+// v23 = v22 + two fixes:
+//   [v23.fix1] install_all — try patch_st_callsites_direct first; if it
+//              returns 0 (ASLR shift makes the encrypted absolute addresses
+//              unreadable), fall back to scan_st_callsites which uses the
+//              live slide and works on any session.
+//   [v23.fix2] all vm_protect restore calls drop `| VM_PROT_COPY`.
+//              iOS returns KERN_PROTECTION_FAILURE (kr=3) when COPY is
+//              requested on restore (log: BATCH_RESTORE fail kr=3 orig=0x5
+//              ×10). The page is already private after the RWC|COPY break
+//              at write time; restoring to orig without COPY preserves
+//              the private pages and the patches stick.
 //
-// [v22.fix1] patch_st_callsites_direct — bypass BL scanning entirely.
-//            Decrypts 25 entries (u64 addr + u32 insn) from enc_st_offsets.h,
-//            verifies each is a BL, replaces with MOV W0,#0 or MOV W0,#-1.
-//            One COW break per page. This is the fix for v21's "BL not
-//            disabled" — the scan_st_callsites mask was wrong (0x3FFFFFFF
-//            matched only BL with imm26==0, i.e. never).
-// [v22.fix2] scan_st_callsites mask fix (0xFC000000 / 0x94000000), kept
-//            as fallback if the offset table is unavailable.
-// [v22.fix3] install_all — call patch_st_callsites_direct instead of scan.
-//
-// v21: ptr-return callsite skip (n/a — direct table includes GetReportData
-//      sites; user decides).
-// v20: call-site patching framework.
+// v22: direct ST callsite table (encrypted), scan_st_callsites fallback.
+// v21: ptr-return callsite skip.
+// v20: call-site framework.
 // v19: batch-per-page inline patching in anogs.
 
 #import <Foundation/Foundation.h>
@@ -343,7 +343,7 @@ static bool patch_got(void* got_slot, void* new_fn) {
     return true;
 }
 
-// ---------- inline bytes patch (fallback) ----------
+// ---------- inline bytes patch [v23.fix2: no COPY on restore] ----------
 static bool patch_live_bytes(void* target, const char* patch_hex) {
     if (!target || !patch_hex) return false;
     if (((uintptr_t)target & 3) != 0) return false;
@@ -392,8 +392,9 @@ static bool patch_live_bytes(void* target, const char* patch_hex) {
     sys_icache_invalidate(target, n);
     __builtin_arm_isb(0xf);
 
+    // [v23.fix2] restore WITHOUT COPY — COPY causes kr=3 on iOS return path
     kern_return_t k2 = vm_protect(mach_task_self(), page_start, span, false,
-                                   orig_prot | VM_PROT_COPY);
+                                   orig_prot);
     if (k2 != KERN_SUCCESS) {
         HUDLog('E', "INL_restore fail kr=%d orig=0x%x", (int)k2, (unsigned)orig_prot);
     }
@@ -409,7 +410,7 @@ static bool patch_live_bytes(void* target, const char* patch_hex) {
     return true;
 }
 
-// ---------- inline ptr patch (fallback) ----------
+// ---------- inline ptr patch [v23.fix2: no COPY on restore] ----------
 static bool patch_live_ptr(void* target, void* return_ptr, uint32_t avail) {
     if (!target || !return_ptr) return false;
     if (((uintptr_t)target & 3) != 0) return false;
@@ -460,7 +461,7 @@ static bool patch_live_ptr(void* target, void* return_ptr, uint32_t avail) {
     __builtin_arm_isb(0xf);
 
     kern_return_t k2 = vm_protect(mach_task_self(), page_start, span, false,
-                                   orig_prot | VM_PROT_COPY);
+                                   orig_prot);
     if (k2 != KERN_SUCCESS) {
         HUDLog('E', "PTR_restore fail kr=%d orig=0x%x", (int)k2, (unsigned)orig_prot);
     }
@@ -1153,7 +1154,7 @@ static void* pick_fake(const Slot& s) {
     return (void*)&ano_fake_return_zero;
 }
 
-// ---------- batch-per-page inline patching (v19) ----------
+// ---------- batch-per-page inline patching [v23.fix2: no COPY on restore] ----------
 static bool install_page_batch(void) {
     struct PB {
         uintptr_t page_start;
@@ -1298,8 +1299,9 @@ static bool install_page_batch(void) {
         sys_icache_invalidate((void*)B->page_start, B->span);
         __builtin_arm_isb(0xf);
 
+        // [v23.fix2] restore WITHOUT COPY — COPY returns kr=3 on iOS
         kern_return_t k2 = vm_protect(mach_task_self(), B->page_start, B->span,
-                                       false, prot | VM_PROT_COPY);
+                                       false, prot);
         if (k2 != KERN_SUCCESS) {
             HUDLog('E', "BATCH_RESTORE fail kr=%d orig=0x%x", (int)k2, (unsigned)prot);
         }
@@ -1312,6 +1314,7 @@ static bool install_page_batch(void) {
 
 // ============================================================
 // [v22.fix1] direct ST callsite patching from encrypted table
+// [v23.fix2] restore WITHOUT COPY
 // ============================================================
 static int patch_st_callsites_direct(void) {
     if (kStCount == 0 || kStCount > 512) {
@@ -1352,7 +1355,6 @@ static int patch_st_callsites_direct(void) {
         }
         uint32_t cur;
         memcpy(&cur, (void*)(uintptr_t)addr, 4);
-        // BL encoding: top 6 bits = 100101 → 0x94000000 after mask
         if ((cur & 0xFC000000u) != 0x94000000u) {
             HUDLog('W', "ST_CS 0x%llx not BL (0x%08x), skip",
                    (unsigned long long)addr, cur);
@@ -1406,11 +1408,10 @@ static int patch_st_callsites_direct(void) {
         sys_icache_invalidate((void*)P->page, ps);
         __builtin_arm_isb(0xf);
 
-        kern_return_t k2 = vm_protect(mach_task_self(), P->page, ps, false,
-                                       orig | VM_PROT_COPY);
+        // [v23.fix2] restore WITHOUT COPY
+        kern_return_t k2 = vm_protect(mach_task_self(), P->page, ps, false, orig);
         if (k2 != KERN_SUCCESS) {
-            HUDLog('E', "ST_CS restore fail page=0x%llx kr=%d",
-                   (unsigned long long)P->page, (int)k2);
+            HUDLog('E', "ST_CS restore fail kr=%d orig=0x%x", (int)k2, (unsigned)orig);
         }
     }
 
@@ -1425,9 +1426,8 @@ static int patch_st_callsites_direct(void) {
 }
 
 // ============================================================
-// [v22.fix2] scan_st_callsites — kept as fallback, mask fixed
-//   v21's mask (0x3FFFFFFF / 0x14000000) matched only BL with imm26==0.
-//   Correct BL mask: (insn & 0xFC000000) == 0x94000000.
+// scan_st_callsites — RVA/slide independent, uses live __text
+// [v22.fix2] BL mask corrected. [v23.fix2] restore WITHOUT COPY.
 // ============================================================
 struct BlHit {
     uintptr_t addr;
@@ -1489,7 +1489,6 @@ static int scan_st_callsites(void) {
         uint32_t insn;
         memcpy(&insn, text_base + off, 4);
 
-        // [v22.fix2] BL: top 6 bits 100101, mask 0xFC000000 → 0x94000000
         if ((insn & 0xFC000000u) != 0x94000000u) continue;
 
         int32_t imm26 = (int32_t)(insn & 0x03FFFFFFu);
@@ -1575,11 +1574,10 @@ static int scan_st_callsites(void) {
         sys_icache_invalidate((void*)page, ps);
         __builtin_arm_isb(0xf);
 
-        kern_return_t k2 = vm_protect(mach_task_self(), page, ps, false,
-                                       orig | VM_PROT_COPY);
+        // [v23.fix2] restore WITHOUT COPY
+        kern_return_t k2 = vm_protect(mach_task_self(), page, ps, false, orig);
         if (k2 != KERN_SUCCESS) {
-            HUDLog('E', "callsite restore fail page=0x%llx kr=%d",
-                   (unsigned long long)page, (int)k2);
+            HUDLog('E', "callsite restore fail kr=%d orig=0x%x", (int)k2, (unsigned)orig);
         }
 
         i = j;
@@ -1647,10 +1645,15 @@ static void install_all(void) {
             g_batch_done.store(true, std::memory_order_release);
         }
 
-        // [v22.fix3] direct patch from encrypted table
+        // [v23.fix1] try direct table first; if ASLR shift made the
+        // encrypted absolute addresses unreadable (0 hits), scan fallback
         if (both_disc && !g_callsite_done.load(std::memory_order_acquire)) {
             CrashDiag_SetPhase("callsite_patching");
-            patch_st_callsites_direct();
+            int p = patch_st_callsites_direct();
+            if (p == 0) {
+                HUDLog('W', "ST_CS direct 0 hits (ASLR shift suspected), scan fallback");
+                p = scan_st_callsites();
+            }
             g_callsite_done.store(true, std::memory_order_release);
         }
 
