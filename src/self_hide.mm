@@ -1,11 +1,10 @@
-// self_hide.mm — deep hide this dylib from dyld, dladdr, vm_region, ObjC runtime
-// Layers:
-//   1. scrub Mach-O LC_ID_DYLIB
-//   2. scrub image path string (dyld image list, dladdr.dli_fname, infoArray)
-//   3. scrub ObjC class names
-//   4. remove our entry from dyld_all_image_infos.infoArray (swap-with-last)
-//   5. hook dladdr: for our addresses return fake libSystem info
-//   6. hook vm_region_64 / recurse variants: skip our segments
+// self_hide.mm — deep hide dylib from dyld, dladdr, vm_region, ObjC runtime
+// Updated for compatibility with v15 ano_hook.mm:
+//   - Uses vm_page_size (variable) instead of PAGE_SIZE macro
+//   - std::atomic<bool> state + mutex (matches ano_hook.mm threading model)
+//   - Fixed ObjC class names (PassthroughWindow, AnoHookControls, AnoLogEntry)
+//   - HUDLog report of what worked
+//   - Optional CrashDiag breadcrumb (guarded by __has_include)
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -13,10 +12,20 @@
 #import <mach-o/loader.h>
 #import <mach/mach.h>
 #import <mach/vm_page_size.h>
-#import <libkern/OSCacheControl.h>
 #include <dlfcn.h>
+#include <pthread.h>
+#include <atomic>
 #include <string.h>
 #include <stdint.h>
+
+#include "log_overlay.h"
+
+#if __has_include("crash_diagnostics.h")
+#include "crash_diagnostics.h"
+#define SH_HAS_DIAG 1
+#else
+#define SH_HAS_DIAG 0
+#endif
 
 extern "C" int DobbyHook(void* address, void* replace_func, void** origin_func)
     __attribute__((weak));
@@ -26,7 +35,8 @@ extern "C" int DobbyHook(void* address, void* replace_func, void** origin_func)
 // ============================================================
 static void*  g_our_base = NULL;
 static size_t g_our_size = 0;
-static bool   g_hide_done = false;
+static std::atomic<bool>    g_hide_done{false};
+static pthread_mutex_t      g_hide_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int (*orig_dladdr)(const void*, Dl_info*) = NULL;
 static kern_return_t (*orig_vm_region_64)(
@@ -44,10 +54,14 @@ static kern_return_t (*orig_mach_vm_region_recurse)(
 // ============================================================
 static bool make_writable(void* addr, size_t size) {
     if (!addr || size == 0) return false;
-    vm_address_t page = (vm_address_t)addr & ~((vm_address_t)PAGE_SIZE - 1);
-    size_t span = (((uintptr_t)addr + size) - page + PAGE_SIZE - 1)
-                  & ~(size_t)(PAGE_SIZE - 1);
-    kern_return_t kr = vm_protect(mach_task_self(), page, span, false,
+    uintptr_t ps = (uintptr_t)vm_page_size;
+    if (ps == 0) return false;
+    uintptr_t page = (uintptr_t)addr & ~(ps - 1);
+    uintptr_t end = 0;
+    if (__builtin_add_overflow((uintptr_t)addr, (uintptr_t)size, &end)) return false;
+    size_t span = (end - page + ps - 1) & ~(ps - 1);
+
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, span, false,
                                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     return kr == KERN_SUCCESS;
 }
@@ -88,11 +102,11 @@ static void compute_our_size(void) {
 // ============================================================
 // 1. Scrub LC_ID_DYLIB
 // ============================================================
-static void scrub_macho_header(void) {
-    if (!g_our_base) return;
+static bool scrub_macho_header(void) {
+    if (!g_our_base) return false;
     struct mach_header_64* hdr = (struct mach_header_64*)g_our_base;
-    if (hdr->magic != MH_MAGIC_64) return;
-    make_writable(g_our_base, sizeof(*hdr) + hdr->sizeofcmds);
+    if (hdr->magic != MH_MAGIC_64) return false;
+    if (!make_writable(g_our_base, sizeof(*hdr) + hdr->sizeofcmds)) return false;
 
     const struct load_command* lc = (const struct load_command*)(hdr + 1);
     for (uint32_t i = 0; i < hdr->ncmds; i++) {
@@ -105,11 +119,13 @@ static void scrub_macho_header(void) {
             if (fake_len < max_len) {
                 memset(name, 0, max_len);
                 memcpy(name, fake, fake_len);
+                return true;
             }
-            break;
+            return false;
         }
         lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
     }
+    return false;
 }
 
 // ============================================================
@@ -131,7 +147,7 @@ static bool scrub_our_path(void) {
             fake_len = strlen(fake);
         }
         if (fake_len > old_len) return false;
-        make_writable((void*)path, old_len + 1);
+        if (!make_writable((void*)path, old_len + 1)) return false;
         memcpy((void*)path, fake, fake_len);
         if (fake_len < old_len)
             memset((char*)path + fake_len, 0, old_len - fake_len);
@@ -144,17 +160,18 @@ static bool scrub_our_path(void) {
 // ============================================================
 // 3. Scrub ObjC class names
 // ============================================================
-static void scrub_class_name(const char* old_name, const char* new_name) {
+static bool scrub_class_name(const char* old_name, const char* new_name) {
     Class c = objc_getClass(old_name);
-    if (!c) return;
+    if (!c) return false;
     const char* name = class_getName(c);
-    if (!name) return;
+    if (!name) return false;
     size_t old_len = strlen(name), new_len = strlen(new_name);
-    if (new_len > old_len) return;
-    make_writable((void*)name, old_len + 1);
+    if (new_len > old_len) return false;
+    if (!make_writable((void*)name, old_len + 1)) return false;
     memcpy((void*)name, new_name, new_len);
     if (new_len < old_len)
         memset((char*)name + new_len, 0, old_len - new_len);
+    return true;
 }
 
 // ============================================================
@@ -170,6 +187,7 @@ struct dai_all_image_infos {
     uint32_t version;
     uint32_t infoArrayCount;
     const struct dai_image_info* infoArray;
+    // remaining fields unused; we only touch the first three
 };
 
 static struct dai_all_image_infos* get_dai(void) {
@@ -196,7 +214,7 @@ static bool scrub_dyld_image_list(void) {
     }
     if (our_idx < 0) return false;
 
-    make_writable(arr, count * sizeof(struct dai_image_info));
+    if (!make_writable(arr, count * sizeof(struct dai_image_info))) return false;
 
     if (our_idx < (int)count - 1) {
         struct dai_image_info tmp = arr[our_idx];
@@ -205,13 +223,13 @@ static bool scrub_dyld_image_list(void) {
     }
     memset(&arr[count - 1], 0, sizeof(struct dai_image_info));
 
-    make_writable(&dai->infoArrayCount, sizeof(dai->infoArrayCount));
+    if (!make_writable(&dai->infoArrayCount, sizeof(dai->infoArrayCount))) return false;
     dai->infoArrayCount = count - 1;
     return true;
 }
 
 // ============================================================
-// 5. Hook dladdr
+// 5. dladdr hook (if DobbyHook available)
 // ============================================================
 static int my_dladdr(const void* addr, Dl_info* info) {
     if (addr_in_our_range((uint64_t)addr)) {
@@ -227,7 +245,7 @@ static int my_dladdr(const void* addr, Dl_info* info) {
 }
 
 // ============================================================
-// 6. Hook vm_region_64 / recurse variants
+// 6. vm_region hooks (if DobbyHook available)
 // ============================================================
 static kern_return_t my_vm_region_64(
     vm_map_t task, vm_address_t* addr, vm_size_t* size,
@@ -274,46 +292,71 @@ static kern_return_t my_mach_vm_region_recurse(
     return kr;
 }
 
-// ============================================================
-// Install hooks
-// ============================================================
-static void install_detection_hooks(void) {
-    if (!DobbyHook) return;
+static int install_detection_hooks(void) {
+    if (!DobbyHook) return 0;
+    int installed = 0;
+    void* a;
 
-    void* a = dlsym(RTLD_DEFAULT, "dladdr");
-    if (a) DobbyHook(a, (void*)my_dladdr, (void**)&orig_dladdr);
+    a = dlsym(RTLD_DEFAULT, "dladdr");
+    if (a && DobbyHook(a, (void*)my_dladdr, (void**)&orig_dladdr) == 0)
+        installed++;
 
     a = dlsym(RTLD_DEFAULT, "vm_region_64");
-    if (a) DobbyHook(a, (void*)my_vm_region_64, (void**)&orig_vm_region_64);
+    if (a && DobbyHook(a, (void*)my_vm_region_64, (void**)&orig_vm_region_64) == 0)
+        installed++;
 
     a = dlsym(RTLD_DEFAULT, "vm_region_recurse_64");
-    if (a) DobbyHook(a, (void*)my_vm_region_recurse_64, (void**)&orig_vm_region_recurse_64);
+    if (a && DobbyHook(a, (void*)my_vm_region_recurse_64, (void**)&orig_vm_region_recurse_64) == 0)
+        installed++;
 
     a = dlsym(RTLD_DEFAULT, "mach_vm_region_recurse");
-    if (a) DobbyHook(a, (void*)my_mach_vm_region_recurse, (void**)&orig_mach_vm_region_recurse);
+    if (a && DobbyHook(a, (void*)my_mach_vm_region_recurse, (void**)&orig_mach_vm_region_recurse) == 0)
+        installed++;
+
+    return installed;
 }
 
 // ============================================================
 // Public
 // ============================================================
 extern "C" void hide_self(void) {
-    if (g_hide_done) return;
-    g_hide_done = true;
+    if (g_hide_done.load(std::memory_order_acquire)) return;
+    pthread_mutex_lock(&g_hide_lock);
+    if (g_hide_done.load(std::memory_order_relaxed)) {
+        pthread_mutex_unlock(&g_hide_lock);
+        return;
+    }
 
     find_our_base();
-    if (!g_our_base) return;
+    if (!g_our_base) {
+        pthread_mutex_unlock(&g_hide_lock);
+        HUDLog('W', "self_hide: base not found");
+        return;
+    }
     compute_our_size();
 
-    scrub_macho_header();
-    scrub_our_path();
-    scrub_class_name("PassthroughWindow", "_UIInternalWindow");
-    scrub_class_name("AnoHookButtonTarget", "_UIWindowButtonTarget");
-    scrub_dyld_image_list();
-    install_detection_hooks();
+    bool r_hdr   = scrub_macho_header();
+    bool r_path  = scrub_our_path();
+    bool r_win   = scrub_class_name("PassthroughWindow", "_UIInternalWindow");
+    bool r_ctl   = scrub_class_name("AnoHookControls", "_UIInternalCtrl");
+    bool r_entry = scrub_class_name("AnoLogEntry", "_UIInternalLogEntry");
+    bool r_list  = scrub_dyld_image_list();
+    int  n_hooks = install_detection_hooks();
+
+    g_hide_done.store(true, std::memory_order_release);
+    pthread_mutex_unlock(&g_hide_lock);
+
+    HUDLog('I', "self_hide: hdr=%d path=%d win=%d ctl=%d entry=%d list=%d hooks=%d",
+           r_hdr, r_path, r_win, r_ctl, r_entry, r_list, n_hooks);
+
+#if SH_HAS_DIAG
+    CrashDiag_RecordBreadcrumb(1, "INF", "self_hide",
+        "hide_self finished; see HUDLog for per-layer status");
+#endif
 }
 
 extern "C" bool self_hide_active(void) {
-    return g_hide_done && g_our_base != NULL;
+    return g_hide_done.load(std::memory_order_acquire) && g_our_base != NULL;
 }
 
 __attribute__((constructor))
