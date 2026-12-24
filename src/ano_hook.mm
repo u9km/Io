@@ -1,28 +1,19 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v20
-// Over v19:
-//   [v20.fix1] add_ano_sdk_slots_from_macho now takes is_st_ctx:
-//     ST context   → path A (stub) → inline PATCH_ZERO (movz x0,#0; ret)
-//                    (this is the "mov ret" ltn asked for on the BL path —
-//                     the ST stub that the BL lands on gets overwritten with
-//                     mov+ret, so the BL returns 0 without ever reaching
-//                     anogs. No GOT patch for ST SDK anymore.)
-//     anogs context → path B (symtab) → inline PATCH_RET (just ret; x0 left
-//                    as it was on entry). All 19 SDK functions in anogs.
-//   [v20.fix2] install_page_batch detects PATCH_RET via strcmp and logs
-//     "batch_ret" instead of "batch_zero".
-//   [v20.fix3] ST SDK slots that resolve via stub now carry is_stub=false
-//     so the batch handles them inline (bypasses GOT path entirely).
+// ano_hook.mm — iOS arm64 non-jailbroken — v21
+// Over v20:
+//   [v21.fix1] anogs SDK split by return kind:
+//     - non-ptr (15): bare ret (C0 03 5F D6)   — ltn spec
+//     - ptr-return GetReportData{1-4} (4): movz x0,#0; ret — safety
+//       (bare ret returned arg0 = &out_size; anogs callers read that
+//        as report pointer → immediate crash. movz returns NULL,
+//        caller takes the null path safely. Still "disables" the fn.)
+//   [v21.fix2] ST SDK unchanged: movz x0,#0; ret on all 12 stubs
+//              (ltn spec — BL → stub → movz+ret).
 //
-// Behaviour after v20:
-//   - ST BL → stub → movz x0,#0; ret   (returns NULL / 0 to ST caller)
-//   - anogs 19 SDK functions → ret only (x0 unchanged — caller sees arg0)
-//   - known14 → still movz x0,#0; ret
-//   - crypto/import stubs (anogs & ST) → still GOT-patched to fake fns
+// Everything else is v20: known14 PATCH_ZERO, GOT for crypto/import stubs,
+// batch-per-page inline, UUID drift detection, GOT fake dispatch.
 //
-// Caveat noted in output: anogs GetReportData{1-4} now return arg0
-// (the out_size pointer) rather than g_safe_report. Safe iff callers do
-// `if (report && size > 0)`. If any non-ST module calls them without
-// null-checking, that path can crash.
+// If anogs GetReportData{1-4} bare ret was NOT the crash source, revert
+// fix1 by changing the ptr_ret branch back to PATCH_RET — one line.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -981,11 +972,11 @@ static const char* kImportNames[] = {
 };
 
 // ============================================================
-// [v20.fix1] ANO SDK dual-path add helper — context-aware
-//   is_st_ctx=true  → ST: path A (stub) gets PATCH_ZERO inline
-//                          (BL → stub → movz x0,#0 ; ret)
-//   is_st_ctx=false → anogs: path B (symtab) gets PATCH_RET
-//                          (function body → just `ret`, x0 unchanged)
+// [v21.fix1, fix2] ANO SDK dual-path add helper
+//   ST context    → movz x0,#0; ret on all SDK (spec)
+//   anogs context → bare ret on non-ptr SDK (spec);
+//                   movz x0,#0; ret on ptr-return (safety — bare ret
+//                   returns arg0 = &out_size which callers misread)
 // ============================================================
 static void add_ano_sdk_slots_from_macho(const MachO* m,
                                          const char* image_tag,
@@ -999,34 +990,30 @@ static void add_ano_sdk_slots_from_macho(const MachO* m,
     for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames); i++) {
         const char* name = kAnoSDKNames[i];
 
+        // [v21.fix1] anogs ptr-return uses PATCH_ZERO for safety;
+        //            ST uses PATCH_ZERO for all per spec.
+        const char* patch_choice;
+        if (is_st_ctx) {
+            patch_choice = PATCH_ZERO;
+        } else {
+            patch_choice = is_ptr_return_name(name) ? PATCH_ZERO : PATCH_RET;
+        }
+
         // Path A: stub
         uint32_t stub_sz = 0;
         uint64_t sva = mem_stub_for(m, name, &stub_sz);
         if (sva) {
-            if (is_st_ctx) {
-                // [v20.fix1+fix3] ST: patch stub inline → mov+ret.
-                // is_stub=false so batch handles it (no GOT path).
-                if (add_slot_ex(sva - m->base_vmaddr, image_tag, name,
-                                PATCH_ZERO, stub_sz, false,
-                                uuid_ptr, image_hdr)) {
-                    stub_cnt++;
-                }
-            } else {
-                // anogs: SDK function imported (unusual) — inline `ret`.
-                if (add_slot_ex(sva - m->base_vmaddr, image_tag, name,
-                                PATCH_RET, stub_sz, false,
-                                uuid_ptr, image_hdr)) {
-                    stub_cnt++;
-                }
+            if (add_slot_ex(sva - m->base_vmaddr, image_tag, name,
+                            patch_choice, stub_sz, false,
+                            uuid_ptr, image_hdr)) {
+                stub_cnt++;
             }
         }
 
         // Path B: symtab
         uint64_t rva = macho_symtab_lookup(m, name);
         if (rva) {
-            // [v20.fix1] context-dependent: ST → mov+ret; anogs → ret.
-            const char* p = is_st_ctx ? PATCH_ZERO : PATCH_RET;
-            if (add_slot_ex(rva, image_tag, name, p, 16, false,
+            if (add_slot_ex(rva, image_tag, name, patch_choice, 16, false,
                             uuid_ptr, image_hdr)) {
                 sym_cnt++;
             }
@@ -1064,7 +1051,6 @@ static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
         }
     }
 
-    // anogs context: SDK functions defined here → PATCH_RET
     add_ano_sdk_slots_from_macho(m, "anogs", m->bytes, /*is_st_ctx=*/false,
                                   &sdk_stub, &sdk_sym);
 
@@ -1112,7 +1098,6 @@ static void discover_st_live(void) {
             MachO st_macho;
             if (load_macho_from_image(&info, &st_macho)) {
                 strlcpy(st_macho.image_name, "ShadowTrackerExtra", sizeof(st_macho.image_name));
-                // ST context: SDK stubs → PATCH_ZERO inline (mov+ret)
                 add_ano_sdk_slots_from_macho(&st_macho, "ShadowTrackerExtra",
                                               hdr, /*is_st_ctx=*/true,
                                               &sdk_stub, &sdk_sym);
@@ -1138,7 +1123,7 @@ static void* pick_fake(const Slot& s) {
     return (void*)&ano_fake_return_zero;
 }
 
-// ---------- batch-per-page inline patching [v20.fix2] ----------
+// ---------- batch-per-page inline patching ----------
 static bool install_page_batch(void) {
     struct PB {
         uintptr_t page_start;
@@ -1260,7 +1245,6 @@ static bool install_page_batch(void) {
                     __atomic_store_n((uint32_t*)target, v, __ATOMIC_RELEASE);
                 }
                 ok = (memcmp(target, bytes, nb) == 0);
-                // [v20.fix2] distinguish ret vs zero
                 method = (strcmp(s->patch, PATCH_RET) == 0) ? "batch_ret" : "batch_zero";
             }
 
@@ -1353,7 +1337,7 @@ static void install_all(void) {
         pthread_mutex_lock(&g_slots_lock);
         for (int i = 0; i < g_slot_n; i++) {
             if (g_slots[i].done) continue;
-            if (!g_slots[i].is_stub) continue;   // inline slots handled by batch
+            if (!g_slots[i].is_stub) continue;
 
             uint8_t uuid[16] = {0};
             void* header = find_loaded_image(g_slots[i].image, uuid);
