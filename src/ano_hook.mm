@@ -343,7 +343,7 @@ static bool get_image_info(void* header, ImageInfo* out) {
     const struct mach_header_64* hdr = (const struct mach_header_64*)header;
     if (hdr->magic != MH_MAGIC_64) return false;
 
-    struct img_scan_ctx ctx = {0};
+    struct img_scan_ctx ctx = {};
     if (!walk_load_commands(hdr, img_scan_cb, &ctx)) return false;
     if (!ctx.found_base) return false;
 
@@ -826,7 +826,7 @@ static bool load_macho_from_image(const ImageInfo* info, MachO* m) {
     m->base_vmaddr = info->base_vmaddr;
     m->slide = info->slide;
 
-    struct macho_scan_ctx ctx = {0};
+    struct macho_scan_ctx ctx = {};
     ctx.m = m;
     if (!walk_load_commands(info->hdr, macho_scan_cb, &ctx)) return false;
 
