@@ -1,16 +1,10 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v27
-// v27 = the ONLY working configuration:
-//   - 19 non-ptr ST BL sites → MOV W0,#0 (silent success)
-//   - 5 ptr-return sites → BL stays → GOT → &g_safe_report (valid 4096B pointer)
-//   - 1 init site → BL stays → GOT → -1 (SDK init fails, game gives up on it)
-//   - All anogs batch patches stay as defense in depth
-//   - All GOT fakes stay as defense in depth
-//   - No vm_protect restore → log clean
-//   - No missing-symbol warnings → log clean
-//
-// Why NOT all MOV W0,#0:
-//   _AnoSDKGetReportData{,2} returns a pointer. Game does LDR [x0] after BL.
-//   MOV W0,#0 = x0=NULL → SEGV. Cannot be avoided with a single instruction.
+// ano_hook.mm — iOS arm64 non-jailbroken — v28 (full)
+// All 25 ST BL to _AnoSDK* → MOV W0, #0. No skip logic.
+//   - Init      → MOV W0, #0  (returns 0 = "success", no abort)
+//   - Ptr-return → MOV W0, #0 (returns NULL; game must null-check)
+//   - Non-ptr   → MOV W0, #0  (silent success)
+// Batch inline + GOT fakes stay as defense in depth.
+// Clean log: no vm_protect restore, no missing-symbol warnings.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -65,6 +59,7 @@ static const char* PATCH_ZERO = "000080D2C0035FD6";
 
 static const uint32_t INSN_MOV_W0_ZERO = 0x52800000u;
 
+// ---------- Fake functions ----------
 extern "C" uint64_t ano_fake_return_zero(void) { return 0; }
 
 static uint8_t g_safe_report[4096] __attribute__((aligned(16))) = {0};
@@ -146,6 +141,7 @@ extern "C" uint64_t ano_fake_AnoSDKInitEx(void) {
     return (uint64_t)-1;
 }
 
+// ---------- diagnostics ----------
 static std::atomic<uint64_t> g_diag_seq{0};
 static inline void diag_bc(const char* level, const char* fmt, ...) {
     char buf[192];
@@ -157,6 +153,7 @@ static inline void diag_bc(const char* level, const char* fmt, ...) {
     CrashDiag_RecordBreadcrumb(seq, level, "install", buf);
 }
 
+// ---------- slot table ----------
 #define SLOT_CAP    4096
 struct Slot {
     uint64_t    rva;
@@ -194,6 +191,7 @@ static std::atomic<int>  g_count_callsite{0};
 static std::atomic<int>  g_count_verified{0};
 static std::atomic<int>  g_count_skipped{0};
 
+// ---------- hex ----------
 static bool hex2bytes_sized(const char* hex, uint8_t* out, size_t out_size) {
     size_t len = strlen(hex);
     if (len == 0 || (len % 2) != 0) return false;
@@ -213,6 +211,7 @@ static bool hex2bytes_sized(const char* hex, uint8_t* out, size_t out_size) {
     return true;
 }
 
+// ---------- ARM64 encoder ----------
 static bool encode_ldr_lit_ret(uint8_t out[16], uint64_t target) {
     uint32_t ldr = 0x58000000u | (2u << 5) | 0u;
     uint32_t ret = 0xD65F03C0u;
@@ -222,6 +221,7 @@ static bool encode_ldr_lit_ret(uint8_t out[16], uint64_t target) {
     return true;
 }
 
+// ---------- slot helper ----------
 static int add_slot_ex(uint64_t rva, const char* image, const char* tag,
                        const char* patch, uint32_t stub_size, bool is_stub,
                        const uint8_t discovered_uuid[16], const void* discovered_hdr) {
@@ -276,6 +276,7 @@ static void decrypt_known(void) {
     free(known);
 }
 
+// ---------- safe probe ----------
 _Static_assert(sizeof(vm_address_t) == sizeof(uintptr_t), "vm_address_t width");
 _Static_assert(sizeof(vm_size_t)   == sizeof(uintptr_t), "vm_size_t width");
 
@@ -399,6 +400,7 @@ static bool patch_got(void* got_slot, void* new_fn) {
     return true;
 }
 
+// ---------- ImageInfo + Mach-O ----------
 struct ImageInfo {
     const struct mach_header_64* hdr;
     uint64_t base_vmaddr;
@@ -583,6 +585,7 @@ static void* rva_to_live(const ImageInfo* info, uint64_t rva,
     return NULL;
 }
 
+// ---------- MachO live view ----------
 struct StubSec { uint64_t vmaddr; uint32_t count; uint32_t stub_size; uint32_t ind_base; };
 struct StrSec  { uint64_t addr; uint64_t size; };
 
@@ -896,6 +899,7 @@ static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
     return found;
 }
 
+// ---------- keyword lists ----------
 static const char* kStubSymbols[] = {
     "_SecItemCopyMatching", "_SecItemAdd", "_SecItemDelete", "_SecItemUpdate",
     "_SecKeyCreateRandomKey", "_SecKeyCopyExternalRepresentation",
@@ -925,10 +929,6 @@ static bool is_ptr_return_name(const char* name) {
     return false;
 }
 
-static bool is_init_symbol(const char* name) {
-    return strcmp(name, "_AnoSDKInit") == 0 || strcmp(name, "_AnoSDKInitEx") == 0;
-}
-
 static const char* kImportNames[] = {
     "_ptrace", "_vm_read", "_vm_read_overwrite",
     "_vm_region_64", "_vm_region_recurse_64", "_mach_vm_region_recurse",
@@ -936,6 +936,7 @@ static const char* kImportNames[] = {
     "_getmntinfo", "_proc_regionfilename", "_dladdr",
 };
 
+// ---------- ANO SDK dual-path add helper ----------
 static void add_ano_sdk_slots_from_macho(const MachO* m,
                                          const char* image_tag,
                                          const void* image_hdr,
@@ -974,6 +975,7 @@ static void add_ano_sdk_slots_from_macho(const MachO* m,
     if (out_sym)  *out_sym  = sym_cnt;
 }
 
+// ---------- discovery: anogs ----------
 static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
     int stub_hits = 0, sdk_stub = 0, sdk_sym = 0;
     (void)info;
@@ -1008,6 +1010,7 @@ static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
             stub_hits, sdk_stub, sdk_sym);
 }
 
+// ---------- discovery: ShadowTrackerExtra ----------
 static void discover_st_live(void) {
     int sdk_stub = 0, sdk_sym = 0;
     int st_imports = 0;
@@ -1057,6 +1060,7 @@ static void discover_st_live(void) {
             st_imports, sdk_stub, sdk_sym);
 }
 
+// ---------- pick_fake (GOT path) ----------
 static void* pick_fake(const Slot& s) {
     const char* tag = s.tag;
     if (strcmp(tag, "_vm_read") == 0) return (void*)&ano_fake_vm_read;
@@ -1084,6 +1088,7 @@ static void* pick_fake(const Slot& s) {
     return (void*)&ano_fake_return_zero;
 }
 
+// ---------- batch-per-page inline patching ----------
 static bool install_page_batch(void) {
     struct PB {
         uintptr_t page_start;
@@ -1230,9 +1235,8 @@ static bool install_page_batch(void) {
 }
 
 // ============================================================
-// [v27] scan_st_callsites — 19 MOV W0,#0, 6 ptr-return/init preserved
-//   Preserved BL → GOT → fake → &g_safe_report (ptr) or -1 (init)
-//   No crash: safe pointer, no NULL deref
+// [v28] scan_st_callsites — ALL 25 BL → MOV W0,#0
+//   No skip logic. No ptr-return exemption. No init exemption.
 // ============================================================
 struct BlHit {
     uintptr_t addr;
@@ -1288,7 +1292,6 @@ static int scan_st_callsites(void) {
     static struct BlHit hits[4096];
     int n_hits = 0;
     int n_scanned = 0;
-    int n_skipped = 0;
 
     for (uint64_t off = 0; off + 4 <= text_size; off += 4) {
         uint32_t insn;
@@ -1305,24 +1308,6 @@ static int scan_st_callsites(void) {
         for (int t = 0; t < n_targets; t++) {
             if ((uint64_t)target_va != targets[t].stub_va) continue;
 
-            // ptr-return: BL preserved — GOT returns &g_safe_report
-            if (is_ptr_return_name(targets[t].symbol)) {
-                HUDLog('I', "0x%llx: BL %s -> GOT-safe (ptr-return)",
-                       (unsigned long long)(text_base + off),
-                       targets[t].symbol);
-                n_skipped++;
-                break;
-            }
-            // init: BL preserved — GOT returns -1
-            if (is_init_symbol(targets[t].symbol)) {
-                HUDLog('I', "0x%llx: BL %s -> GOT-fail (init -1)",
-                       (unsigned long long)(text_base + off),
-                       targets[t].symbol);
-                n_skipped++;
-                break;
-            }
-
-            // non-ptr: MOV W0, #0 (silent success)
             uint32_t new_insn = INSN_MOV_W0_ZERO;
             if (n_hits < 4096) {
                 hits[n_hits].addr     = (uintptr_t)(text_base + off);
@@ -1341,12 +1326,8 @@ static int scan_st_callsites(void) {
         n_scanned++;
     }
 
-    HUDLog('I', "callsite: scanned %d insns, %d hits, %d preserved",
-           n_scanned, n_hits, n_skipped);
-    if (n_hits == 0) {
-        g_count_skipped.fetch_add(n_skipped);
-        return 0;
-    }
+    HUDLog('I', "callsite: scanned %d insns, %d hits", n_scanned, n_hits);
+    if (n_hits == 0) return 0;
 
     for (int i = 1; i < n_hits; i++) {
         struct BlHit key = hits[i];
@@ -1403,17 +1384,18 @@ static int scan_st_callsites(void) {
         i = j;
     }
 
-    HUDLog('O', "callsite patched: %d/%d hits, verified=%d failed=%d, %d preserved (ptr/init)",
-           patched, n_hits, verified, failed, n_skipped);
-    diag_bc("OK", "callsite patched: %d/%d verified=%d failed=%d preserved=%d",
-            patched, n_hits, verified, failed, n_skipped);
+    HUDLog('O', "callsite patched: %d/%d hits, verified=%d failed=%d",
+           patched, n_hits, verified, failed);
+    diag_bc("OK", "callsite patched: %d/%d verified=%d failed=%d",
+            patched, n_hits, verified, failed);
 
     g_count_callsite.fetch_add(patched);
     g_count_verified.fetch_add(verified);
-    g_count_skipped.fetch_add(failed + n_skipped);
+    g_count_skipped.fetch_add(failed);
     return patched;
 }
 
+// ---------- install ----------
 static void install_all(void) {
     CrashDiag_EnsureThreadAltStack();
     CrashDiag_SetPhase("install_start");
@@ -1613,11 +1595,11 @@ static void install_all(void) {
         CrashDiag_MarkBootStep("BOOT_TIMEOUT");
     }
 
-    HUDLog('I', "===== GOT=%d inline=%d callsite=%d verified=%d preserved=%d =====",
+    HUDLog('I', "===== GOT=%d inline=%d callsite=%d verified=%d skipped=%d =====",
            g_count_got.load(), g_count_inline.load(),
            g_count_callsite.load(), g_count_verified.load(),
            g_count_skipped.load());
-    diag_bc("INF", "install_all done: GOT=%d inline=%d callsite=%d verified=%d preserved=%d",
+    diag_bc("INF", "install_all done: GOT=%d inline=%d callsite=%d verified=%d skipped=%d",
             g_count_got.load(), g_count_inline.load(),
             g_count_callsite.load(), g_count_verified.load(),
             g_count_skipped.load());
@@ -1625,6 +1607,7 @@ static void install_all(void) {
     CrashDiag_SetPhase("done");
 }
 
+// ---------- reset ----------
 static void reset_install_state(void) {
     g_disc_anogs_done.store(false, std::memory_order_release);
     g_disc_st_done.store(false, std::memory_order_release);
@@ -1643,6 +1626,7 @@ static void reset_install_state(void) {
     pthread_mutex_unlock(&g_slots_lock);
 }
 
+// ---------- public API ----------
 extern "C" void install_anosdk_hooks(void) {
     bool expected = false;
     if (!g_install_running.compare_exchange_strong(expected, true,
