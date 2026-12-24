@@ -1,14 +1,16 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v24-final
-// [v24] SDK tracking applied to pick_fake + per-SDK fakes.
-// [v24.callsite-off] ALL callsite patches disabled:
-//   - patch_st_callsites_direct() uses absolute addresses (broken under ASLR —
-//     log showed ST_CS patched 3 wrong BLs → crash after ~10s)
-//   - scan_st_callsites() not called either (would skip GOT fakes → no logging)
-//   SDK is disabled via GOT fakes only (ST → stub → GOT → fake → return 0/-1/ptr)
-//   plus anogs batch patches (anogs internal calls → body patch).
-// [v24.defs] Local CD_SDK_ID_* definitions — the v25 crash_diagnostics.h
-//   declares CrashDiag_RecordSDKCall but does not export the CD_SDK_ID_*
-//   macros. Guarded by #ifndef so a future header addition is a no-op.
+// ano_hook.mm — iOS arm64 non-jailbroken — v26
+// v26 = v25 with scan patching ALL SDK calls to MOV W0,#0:
+//   [v26.fix1] scan_st_callsites — no ptr-return skip. All 25 (or however
+//              many found) BLs targeting AnoSDK stubs become MOV W0,#0.
+//   [v26.fix2] Init / InitEx also get MOV W0,#0 (not -1). Game sees SDK as
+//              "initialized OK" — different behavior from v25's "fail init".
+//   [v26.fix3] Post-patch verification — memcmp reads back after write,
+//              per-site log if mismatch.
+//   [v26.fix4] Missing-symbol report — after scan, log any kAnoSDKNames[i]
+//              not hit (no BL site in ST calls it).
+//
+// Result: SDK fully disabled via ST call sites. GOT fakes remain as
+// defense-in-depth for any path that bypasses the patched BLs.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -17,29 +19,28 @@
 #include "enc_offsets.h"
 #include "enc_st_offsets.h"
 
-// [v24.defs] Local SDK IDs — must match crash_diagnostics.mm's internal numbering
 #ifndef CD_SDK_ID_GETREPORTDATA
-#define CD_SDK_ID_GETREPORTDATA       1   // _AnoSDKGetReportData
-#define CD_SDK_ID_GETREPORTDATA2      2   // _AnoSDKGetReportData2
-#define CD_SDK_ID_GETREPORTDATA3      3   // _AnoSDKGetReportData3
-#define CD_SDK_ID_GETREPORTDATA4      4   // _AnoSDKGetReportData4
-#define CD_SDK_ID_ONRECVSIG           5   // _AnoSDKOnRecvSignature
-#define CD_SDK_ID_DELREPORTDATA       6   // _AnoSDKDelReportData
-#define CD_SDK_ID_DELREPORTDATA3      7   // _AnoSDKDelReportData3
-#define CD_SDK_ID_DELREPORTDATA4      8   // _AnoSDKDelReportData4
-#define CD_SDK_ID_SETUSERINFO         9   // _AnoSDKSetUserInfo
-#define CD_SDK_ID_SETUSERINFOLIC      10  // _AnoSDKSetUserInfoWithLicense
-#define CD_SDK_ID_ONPAUSE             11  // _AnoSDKOnPause
-#define CD_SDK_ID_ONRESUME            12  // _AnoSDKOnResume
-#define CD_SDK_ID_REGINFO             13  // _AnoSDKRegistInfoListener
-#define CD_SDK_ID_FREE                14  // _AnoSDKFree
-#define CD_SDK_ID_INIT                15  // _AnoSDKInit
-#define CD_SDK_ID_INITEX              16  // _AnoSDKInitEx
-#define CD_SDK_ID_ONRECVDATA          17  // _AnoSDKOnRecvData
-#define CD_SDK_ID_IOCTL               18  // _AnoSDKIoctl
-#define CD_SDK_ID_IOCTLOLD            19  // _AnoSDKIoctlOld
-#define CD_SDK_ID_VMREAD              20  // _vm_read
-#define CD_SDK_ID_VMREADOW            21  // _vm_read_overwrite
+#define CD_SDK_ID_GETREPORTDATA       1
+#define CD_SDK_ID_GETREPORTDATA2      2
+#define CD_SDK_ID_GETREPORTDATA3      3
+#define CD_SDK_ID_GETREPORTDATA4      4
+#define CD_SDK_ID_ONRECVSIG           5
+#define CD_SDK_ID_DELREPORTDATA       6
+#define CD_SDK_ID_DELREPORTDATA3      7
+#define CD_SDK_ID_DELREPORTDATA4      8
+#define CD_SDK_ID_SETUSERINFO         9
+#define CD_SDK_ID_SETUSERINFOLIC      10
+#define CD_SDK_ID_ONPAUSE             11
+#define CD_SDK_ID_ONRESUME            12
+#define CD_SDK_ID_REGINFO             13
+#define CD_SDK_ID_FREE                14
+#define CD_SDK_ID_INIT                15
+#define CD_SDK_ID_INITEX              16
+#define CD_SDK_ID_ONRECVDATA          17
+#define CD_SDK_ID_IOCTL               18
+#define CD_SDK_ID_IOCTLOLD            19
+#define CD_SDK_ID_VMREAD              20
+#define CD_SDK_ID_VMREADOW            21
 #endif
 
 #include <mach-o/loader.h>
@@ -63,7 +64,6 @@ static const char* PATCH_RET  = "C0035FD6";
 static const char* PATCH_ZERO = "000080D2C0035FD6";
 
 static const uint32_t INSN_MOV_W0_ZERO = 0x52800000u;
-static const uint32_t INSN_MOV_W0_NEG1 = 0x12800000u;
 
 // ---------- Fake functions ----------
 extern "C" uint64_t ano_fake_return_zero(void) { return 0; }
@@ -101,9 +101,7 @@ extern "C" int ano_fake_vm_read_overwrite(uint32_t task, uintptr_t addr, size_t 
     return 0;
 }
 
-// ============================================================
-// [v24] per-SDK fakes — log every call, return fake value
-// ============================================================
+// per-SDK fakes — GOT path, log every call
 extern "C" void* ano_fake_AnoSDKGetReportData(void* out_size) {
     CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA, (uint64_t)(uintptr_t)&g_safe_report);
     return ano_fake_get_report_data(out_size);
@@ -193,8 +191,11 @@ static std::atomic<bool> g_install_running{false};
 static std::atomic<bool> g_disc_anogs_done{false};
 static std::atomic<bool> g_disc_st_done{false};
 static std::atomic<bool> g_batch_done{false};
+static std::atomic<bool> g_callsite_done{false};
 static std::atomic<int>  g_count_got{0};
 static std::atomic<int>  g_count_inline{0};
+static std::atomic<int>  g_count_callsite{0};
+static std::atomic<int>  g_count_verified{0};
 static std::atomic<int>  g_count_skipped{0};
 
 // ---------- hex ----------
@@ -1069,9 +1070,7 @@ static void discover_st_live(void) {
             st_imports, sdk_stub, sdk_sym);
 }
 
-// ============================================================
-// [v24] pick_fake — per-SDK fakes with logging
-// ============================================================
+// ---------- pick_fake (GOT path) ----------
 static void* pick_fake(const Slot& s) {
     const char* tag = s.tag;
     if (strcmp(tag, "_vm_read") == 0) return (void*)&ano_fake_vm_read;
@@ -1099,7 +1098,7 @@ static void* pick_fake(const Slot& s) {
     return (void*)&ano_fake_return_zero;
 }
 
-// ---------- batch-per-page inline patching (v19) ----------
+// ---------- batch-per-page inline patching (anogs body) ----------
 static bool install_page_batch(void) {
     struct PB {
         uintptr_t page_start;
@@ -1256,6 +1255,202 @@ static bool install_page_batch(void) {
     return patched > 0;
 }
 
+// ============================================================
+// [v26] scan_st_callsites — patch ALL SDK BLs to MOV W0,#0
+//   - No ptr-return skip. Every BL targeting an SDK stub becomes MOV W0,#0.
+//   - Init / InitEx get MOV W0,#0 (not -1) — game sees SDK as "OK".
+//   - Post-patch verify: memcmp read-back per site.
+//   - Missing-symbol report: log any SDK whose BL wasn't found in ST.
+// ============================================================
+struct BlHit {
+    uintptr_t addr;
+    uint32_t  new_insn;
+    uint64_t  rva;
+    const char* symbol;
+};
+
+static int scan_st_callsites(void) {
+    uint8_t uuid[16] = {0};
+    void* st_hdr = find_loaded_image("ShadowTrackerExtra", uuid);
+    if (!st_hdr) {
+        HUDLog('W', "callsite: ST not loaded");
+        return 0;
+    }
+
+    ImageInfo st_info;
+    if (!get_image_info(st_hdr, &st_info)) return 0;
+
+    MachO st_macho;
+    if (!load_macho_from_image(&st_info, &st_macho)) return 0;
+
+    if (st_macho.text_size < 4 || st_macho.text_vmaddr < st_macho.base_vmaddr) {
+        HUDLog('W', "callsite: ST text invalid");
+        return 0;
+    }
+
+    struct Target { uint64_t stub_va; const char* symbol; };
+    struct Target targets[64];
+    int n_targets = 0;
+    for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames) && n_targets < 64; i++) {
+        uint32_t stub_sz = 0;
+        uint64_t sva = mem_stub_for(&st_macho, kAnoSDKNames[i], &stub_sz);
+        if (sva && sva >= st_macho.base_vmaddr) {
+            targets[n_targets].stub_va = sva;
+            targets[n_targets].symbol  = kAnoSDKNames[i];
+            n_targets++;
+        }
+    }
+    if (n_targets == 0) {
+        HUDLog('I', "callsite: no ST stubs for AnoSDK");
+        return 0;
+    }
+
+    HUDLog('I', "callsite: scanning ST __text, %d targets, size=0x%llx",
+           n_targets, (unsigned long long)st_macho.text_size);
+
+    uint64_t text_start_va = st_macho.text_vmaddr;
+    uint64_t text_off = text_start_va - st_macho.base_vmaddr;
+    const uint8_t* text_base = st_macho.bytes + text_off;
+    uint64_t text_size = st_macho.text_size;
+
+    static struct BlHit hits[4096];
+    int n_hits = 0;
+    int n_scanned = 0;
+
+    for (uint64_t off = 0; off + 4 <= text_size; off += 4) {
+        uint32_t insn;
+        memcpy(&insn, text_base + off, 4);
+
+        // BL: top 6 bits 100101 → 0x94000000
+        if ((insn & 0xFC000000u) != 0x94000000u) continue;
+
+        int32_t imm26 = (int32_t)(insn & 0x03FFFFFFu);
+        if (imm26 & 0x02000000) imm26 |= 0xFC000000;
+
+        int64_t pc_va = (int64_t)text_start_va + (int64_t)off;
+        int64_t target_va = pc_va + ((int64_t)imm26 << 2);
+
+        for (int t = 0; t < n_targets; t++) {
+            if ((uint64_t)target_va != targets[t].stub_va) continue;
+
+            // [v26] ALL targets → MOV W0,#0 (no skip, no Init special)
+            uint32_t new_insn = INSN_MOV_W0_ZERO;
+            if (n_hits < 4096) {
+                hits[n_hits].addr     = (uintptr_t)(text_base + off);
+                hits[n_hits].new_insn = new_insn;
+                hits[n_hits].rva      = (uint64_t)hits[n_hits].addr
+                                        - (uint64_t)st_macho.bytes
+                                        + st_macho.base_vmaddr;
+                hits[n_hits].symbol   = targets[t].symbol;
+                HUDLog('O', "0x%llx: BL %s -> MOV W0,#0",
+                       (unsigned long long)hits[n_hits].addr,
+                       targets[t].symbol);
+                n_hits++;
+            }
+            break;
+        }
+        n_scanned++;
+    }
+
+    HUDLog('I', "callsite: scanned %d insns, %d hits", n_scanned, n_hits);
+    if (n_hits == 0) return 0;
+
+    // sort by page
+    for (int i = 1; i < n_hits; i++) {
+        struct BlHit key = hits[i];
+        uintptr_t key_page = key.addr & ~((uintptr_t)vm_page_size - 1);
+        int j = i - 1;
+        while (j >= 0 && (hits[j].addr & ~((uintptr_t)vm_page_size - 1)) > key_page) {
+            hits[j + 1] = hits[j];
+            j--;
+        }
+        hits[j + 1] = key;
+    }
+
+    uintptr_t ps = (uintptr_t)vm_page_size;
+    int patched = 0;
+    int verified = 0;
+    int failed = 0;
+    int i = 0;
+    while (i < n_hits) {
+        uintptr_t page = hits[i].addr & ~(ps - 1);
+        int j = i + 1;
+        while (j < n_hits && (hits[j].addr & ~(ps - 1)) == page) j++;
+
+        vm_prot_t orig = query_prot(page, ps);
+        if (orig == 0) orig = VM_PROT_READ | VM_PROT_EXECUTE;
+
+        kern_return_t kr = vm_protect(mach_task_self(), page, ps, false,
+                                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+        if (kr != KERN_SUCCESS) {
+            HUDLog('E', "callsite protect fail page=0x%llx kr=%d",
+                   (unsigned long long)page, (int)kr);
+            failed += (j - i);
+            i = j;
+            continue;
+        }
+
+        for (int k = i; k < j; k++) {
+            __atomic_store_n((uint32_t*)hits[k].addr, hits[k].new_insn, __ATOMIC_RELEASE);
+            patched++;
+        }
+
+        sys_icache_invalidate((void*)page, ps);
+        __builtin_arm_isb(0xf);
+
+        kern_return_t k2 = vm_protect(mach_task_self(), page, ps, false, orig);
+        if (k2 != KERN_SUCCESS) {
+            HUDLog('E', "callsite restore fail kr=%d orig=0x%x", (int)k2, (unsigned)orig);
+        }
+
+        // [v26.fix3] verify — read back each patched site
+        for (int k = i; k < j; k++) {
+            uint32_t after = 0;
+            memcpy(&after, (void*)hits[k].addr, 4);
+            if (after == hits[k].new_insn) {
+                verified++;
+            } else {
+                HUDLog('E', "callsite verify fail 0x%llx [%s] got=0x%08x want=0x%08x",
+                       (unsigned long long)hits[k].addr,
+                       hits[k].symbol, after, hits[k].new_insn);
+                failed++;
+            }
+        }
+
+        i = j;
+    }
+
+    // [v26.fix4] missing-symbol report — SDK symbols with 0 hits
+    {
+        bool hit_flag[ARRAYSIZE(kAnoSDKNames)];
+        memset(hit_flag, 0, sizeof(hit_flag));
+        for (int k = 0; k < n_hits; k++) {
+            for (size_t t = 0; t < ARRAYSIZE(kAnoSDKNames); t++) {
+                if (strcmp(hits[k].symbol, kAnoSDKNames[t]) == 0) {
+                    hit_flag[t] = true;
+                    break;
+                }
+            }
+        }
+        for (size_t t = 0; t < ARRAYSIZE(kAnoSDKNames); t++) {
+            if (!hit_flag[t]) {
+                HUDLog('W', "callsite: %s — no BL in ST (never called directly)",
+                       kAnoSDKNames[t]);
+            }
+        }
+    }
+
+    HUDLog('O', "callsite patched: %d/%d hits, verified=%d failed=%d",
+           patched, n_hits, verified, failed);
+    diag_bc("OK", "callsite patched: %d/%d verified=%d failed=%d",
+            patched, n_hits, verified, failed);
+
+    g_count_callsite.fetch_add(patched);
+    g_count_verified.fetch_add(verified);
+    g_count_skipped.fetch_add(failed);
+    return patched;
+}
+
 // ---------- install ----------
 static void install_all(void) {
     CrashDiag_EnsureThreadAltStack();
@@ -1309,6 +1504,12 @@ static void install_all(void) {
             install_page_batch();
             g_batch_done.store(true, std::memory_order_release);
             CrashDiag_MarkBootStep("BATCH_DONE");
+        }
+
+        if (both_disc && !g_callsite_done.load(std::memory_order_acquire)) {
+            CrashDiag_SetPhase("callsite_patching");
+            scan_st_callsites();
+            g_callsite_done.store(true, std::memory_order_release);
         }
 
         CrashDiag_SetPhase("patching");
@@ -1411,11 +1612,12 @@ static void install_all(void) {
 
         if (done_ok != last_ok || done_fail != last_fail || pending != last_pend) {
             if (round < 5 || round % 20 == 0) {
-                HUDLog('I', "round %d: ok=%d fail=%d pending=%d anogs=%d st=%d batch=%d",
+                HUDLog('I', "round %d: ok=%d fail=%d pending=%d anogs=%d st=%d batch=%d cs=%d",
                        round, done_ok, done_fail, pending,
                        g_disc_anogs_done.load() ? 1 : 0,
                        g_disc_st_done.load() ? 1 : 0,
-                       g_batch_done.load() ? 1 : 0);
+                       g_batch_done.load() ? 1 : 0,
+                       g_callsite_done.load() ? 1 : 0);
             }
             last_ok = done_ok; last_fail = done_fail; last_pend = pending;
         }
@@ -1449,10 +1651,14 @@ static void install_all(void) {
         CrashDiag_MarkBootStep("BOOT_TIMEOUT");
     }
 
-    HUDLog('I', "===== GOT=%d inline=%d skipped=%d =====",
-           g_count_got.load(), g_count_inline.load(), g_count_skipped.load());
-    diag_bc("INF", "install_all done: GOT=%d inline=%d skipped=%d",
-            g_count_got.load(), g_count_inline.load(), g_count_skipped.load());
+    HUDLog('I', "===== GOT=%d inline=%d callsite=%d verified=%d skipped=%d =====",
+           g_count_got.load(), g_count_inline.load(),
+           g_count_callsite.load(), g_count_verified.load(),
+           g_count_skipped.load());
+    diag_bc("INF", "install_all done: GOT=%d inline=%d callsite=%d verified=%d skipped=%d",
+            g_count_got.load(), g_count_inline.load(),
+            g_count_callsite.load(), g_count_verified.load(),
+            g_count_skipped.load());
 
     CrashDiag_SetPhase("done");
 }
@@ -1462,8 +1668,11 @@ static void reset_install_state(void) {
     g_disc_anogs_done.store(false, std::memory_order_release);
     g_disc_st_done.store(false, std::memory_order_release);
     g_batch_done.store(false, std::memory_order_release);
+    g_callsite_done.store(false, std::memory_order_release);
     g_count_got.store(0, std::memory_order_release);
     g_count_inline.store(0, std::memory_order_release);
+    g_count_callsite.store(0, std::memory_order_release);
+    g_count_verified.store(0, std::memory_order_release);
     g_count_skipped.store(0, std::memory_order_release);
     pthread_mutex_lock(&g_slots_lock);
     for (int i = 0; i < g_slot_n; i++) {
