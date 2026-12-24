@@ -1,13 +1,13 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v12 GOT patching
-// Crash root cause from log: CD_L2 anti-cheat detected 45 thread-suspend cycles
-//   → CrashSight killed app after 3s. R|W|X|COPY on __TEXT always fails kr=2.
-// Solution: patch GOT (__DATA_CONST.__la_symbol_ptr) — data page, no codesign,
-//   8-byte atomic write, NO thread suspension. Known14 __text skipped (not
-//   reachable once AnoSDK entry stubs are neutralized via GOT).
+// ano_hook.mm — iOS arm64 non-jailbroken — v13 GOT patching + CrashDiag integration
+// Crash root cause: CD_L2 detected 45 thread-suspend cycles → CrashSight kill after 3s.
+// Fix: patch GOT (__DATA_CONST.__la_symbol_ptr) — data page, 8-byte atomic,
+//      NO thread suspension, NO __TEXT modification.
+// Integration: phase tracking + breadcrumbs + pre-patch handler inspection.
 
 #import <Foundation/Foundation.h>
 #import "PatchNonJB.h"
 #import "log_overlay.h"
+#import "crash_diagnostics.h"
 #include "chacha20.h"
 #include "enc_offsets.h"
 
@@ -22,6 +22,7 @@
 #include <dispatch/dispatch.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdlib.h>
 
 #define ARRAYSIZE(x) (sizeof(x) / sizeof((x)[0]))
@@ -29,7 +30,7 @@
 static const char* PATCH_RET  = "C0035FD6";
 static const char* PATCH_ZERO = "000080D2C0035FD6";
 
-// ---------- Fake functions (in our __TEXT, always signed, always safe) ----------
+// ---------- Fake functions ----------
 extern "C" uint64_t ano_fake_return_zero(void) {
     return 0;
 }
@@ -40,6 +41,18 @@ extern "C" void* ano_fake_get_report_data(void) {
     return g_safe_report;
 }
 
+// ---------- diagnostics helpers ----------
+static std::atomic<uint64_t> g_diag_seq{0};
+static inline void diag_bc(const char* level, const char* fmt, ...) {
+    char buf[192];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    uint64_t seq = g_diag_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    CrashDiag_RecordBreadcrumb(seq, level, "install", buf);
+}
+
 // ---------- slot table ----------
 #define SLOT_CAP    4096
 #define PER_KW_CAP  32
@@ -48,7 +61,7 @@ struct Slot {
     uint64_t    rva;
     char        image[32];
     char        tag[32];
-    const char* patch;      // NULL = ptr-return, else ret/zero
+    const char* patch;
     uint32_t    stub_size;
     bool        is_stub;
     bool        done;
@@ -73,7 +86,7 @@ static std::atomic<bool> g_disc_st_done{false};
 static std::atomic<int>  g_count_got{0};
 static std::atomic<int>  g_count_skipped{0};
 
-// ---------- hex (for PATCH_* verification only) ----------
+// ---------- hex ----------
 static bool hex2bytes_sized(const char* hex, uint8_t* out, size_t out_size) {
     size_t len = strlen(hex);
     if (len == 0 || (len % 2) != 0) return false;
@@ -136,14 +149,13 @@ static void decrypt_known(void) {
     memcpy(known, kEncOffsets, bytes);
     chacha20_xor((uint8_t*)known, bytes, kOffsetsKey, kOffsetsNonce);
     for (uint32_t i = 0; i < kOffsetsCount; i++) {
-        // known14 are __text functions — is_stub=false → skipped in install
         add_slot(known[i], "anogs", "known14", PATCH_RET, 4, false);
     }
     memset(known, 0, bytes);
     free(known);
 }
 
-// ---------- safe memory probe ----------
+// ---------- safe probe ----------
 _Static_assert(sizeof(vm_address_t) == sizeof(uintptr_t), "vm_address_t width");
 _Static_assert(sizeof(vm_size_t)   == sizeof(uintptr_t), "vm_size_t width");
 
@@ -174,8 +186,6 @@ static bool ptr_readable_safe(const void* p, size_t len) {
 }
 
 // ---------- GOT stub decoder ----------
-// Decodes: adrp x16, page ; ldr x16, [x16, #off] ; br x16  (12-byte __stubs)
-// Returns GOT slot address, or 0 if the stub doesn't match the pattern.
 static uint64_t decode_stub_got(uint64_t stub_va) {
     if (!ptr_readable_safe((void*)stub_va, 12)) return 0;
     uint32_t i0, i1, i2;
@@ -183,7 +193,6 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
     memcpy(&i1, (void*)(stub_va + 4), 4);
     memcpy(&i2, (void*)(stub_va + 8), 4);
 
-    // ADRP x16, page
     if ((i0 & 0x9F000000u) != 0x90000000u) return 0;
     if ((i0 & 0x1Fu) != 16u) return 0;
 
@@ -202,20 +211,18 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
         page = pc_page - mag;
     }
 
-    // LDR x16, [x16, #off]  — imm12 << 3 for 64-bit LDR
     if ((i1 & 0xFFC00000u) != 0xF9400000u) return 0;
-    if ((i1 & 0x1Fu) != 16u) return 0;          // Rt == x16
-    if (((i1 >> 5) & 0x1Fu) != 16u) return 0;   // Rn == x16
+    if ((i1 & 0x1Fu) != 16u) return 0;
+    if (((i1 >> 5) & 0x1Fu) != 16u) return 0;
     uint64_t off = ((i1 >> 10) & 0xFFFu) << 3;
 
-    // BR x16
     if ((i2 & 0xFFFFFC1Fu) != 0xD61F0200u) return 0;
     if ((i2 & 0x1Fu) != 16u) return 0;
 
     return page + off;
 }
 
-// ---------- GOT patch (data page, atomic 8-byte, no thread suspend) ----------
+// ---------- GOT patch ----------
 static bool patch_got(void* got_slot, void* new_fn) {
     if (!got_slot || !new_fn) return false;
     if (((uintptr_t)got_slot & 7) != 0) return false;
@@ -224,8 +231,6 @@ static bool patch_got(void* got_slot, void* new_fn) {
     uintptr_t ps = (uintptr_t)vm_page_size;
     uintptr_t page_start = (uintptr_t)got_slot & ~(ps - 1);
 
-    // Data page — try R|W first (COW automatic on iOS 14+),
-    // fallback R|W|COPY for older iOS.
     kern_return_t kr = vm_protect(mach_task_self(), page_start, ps, false,
                                    VM_PROT_READ | VM_PROT_WRITE);
     if (kr != KERN_SUCCESS) {
@@ -234,14 +239,13 @@ static bool patch_got(void* got_slot, void* new_fn) {
     }
     if (kr != KERN_SUCCESS) return false;
 
-    // 8-byte aligned atomic write — no thread suspension needed
     __atomic_store_n((uint64_t*)got_slot, (uint64_t)(uintptr_t)new_fn, __ATOMIC_RELEASE);
 
     vm_protect(mach_task_self(), page_start, ps, false, VM_PROT_READ);
     return true;
 }
 
-// ---------- ImageInfo + Mach-O walking ----------
+// ---------- ImageInfo + Mach-O ----------
 struct ImageInfo {
     const struct mach_header_64* hdr;
     uint64_t base_vmaddr;
@@ -587,7 +591,6 @@ static uint64_t mem_stub_for(const MachO* m, const char* sym_name, uint32_t* out
     return 0;
 }
 
-// ---------- runtime stub RVAs ----------
 static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
                              uint64_t* out, uint32_t* out_sizes, int max_out) {
     if (!sym_name || !out || max_out <= 0) return 0;
@@ -731,11 +734,10 @@ static const char* kImportNames[] = {
     "_getmntinfo", "_proc_regionfilename", "_dladdr",
 };
 
-// ---------- discovery (stubs only) ----------
+// ---------- discovery ----------
 static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
     int stub_hits = 0;
     (void)info;
-    // Stub symbols (SecItem, CCCrypt, etc.)
     for (size_t i = 0; i < ARRAYSIZE(kStubSymbols); i++) {
         uint32_t stub_sz = 0;
         uint64_t sva = mem_stub_for(m, kStubSymbols[i], &stub_sz);
@@ -745,7 +747,6 @@ static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
             stub_hits++;
         }
     }
-    // Import stubs
     for (size_t i = 0; i < ARRAYSIZE(kImportNames); i++) {
         uint32_t stub_sz = 0;
         uint64_t sva = mem_stub_for(m, kImportNames[i], &stub_sz);
@@ -757,6 +758,7 @@ static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
     }
     HUDLog('I', "anogs discovery: %d stub (slots=%d ovf=%d)",
            stub_hits, g_slot_n, g_slot_overflow);
+    diag_bc("INF", "anogs discovery: %d stubs, slots=%d", stub_hits, g_slot_n);
 }
 
 static void discover_st_live(void) {
@@ -788,20 +790,28 @@ static void discover_st_live(void) {
         }
     }
     HUDLog('I', "ST discovery: slots=%d ovf=%d", g_slot_n, g_slot_overflow);
+    diag_bc("INF", "ST discovery: slots=%d", g_slot_n);
 }
 
-// ---------- install — GOT patching only, NO thread suspend ----------
+// ---------- install — GOT patching + diagnostics ----------
 static void install_all(void) {
+    // === CrashDiag integration: pre-flight ===
+    CrashDiag_EnsureThreadAltStack();
+    CrashDiag_SetPhase("install_start");
+    CrashDiag_InspectRuntimeHandlers("pre_patch");
+
     decrypt_known();
     HUDLog('I', "runtime patch: %d known slots, polling...", g_slot_n);
+    diag_bc("INF", "install_all start: %d slots", g_slot_n);
 
     int last_ok = -1, last_fail = -1, last_pend = -1;
     int final_ok = 0, final_fail = 0, final_pend = 0;
     bool drained = false;
 
     for (int round = 0; round < 600; round++) {
-        // Discovery
+        // === Discovery phase ===
         if (!g_disc_anogs_done.load(std::memory_order_acquire)) {
+            CrashDiag_SetPhase("discover_anogs");
             uint8_t uuid[16] = {0};
             void* hdr = find_loaded_image("anogs", uuid);
             if (hdr) {
@@ -817,6 +827,7 @@ static void install_all(void) {
             }
         }
         if (!g_disc_st_done.load(std::memory_order_acquire)) {
+            CrashDiag_SetPhase("discover_st");
             uint8_t uuid[16] = {0};
             void* hdr = find_loaded_image("ShadowTrackerExtra", uuid);
             if (hdr) {
@@ -827,6 +838,8 @@ static void install_all(void) {
                 }
             }
         }
+
+        CrashDiag_SetPhase("patching");
 
         pthread_mutex_lock(&g_slots_lock);
         for (int i = 0; i < g_slot_n; i++) {
@@ -846,24 +859,26 @@ static void install_all(void) {
             if (!exec) {
                 g_slots[i].done = true; g_slots[i].failed = true;
                 HUDLog('E', "NOEXEC [%s] 0x%llx [%s]", g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
+                diag_bc("ERR", "NOEXEC [%s] 0x%llx [%s]", g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
                 continue;
             }
 
             if (!g_slots[i].is_stub) {
-                // __text function — skip (codesigned, cannot patch without JIT)
                 g_slots[i].done = true; g_slots[i].failed = true;
                 g_count_skipped.fetch_add(1);
                 HUDLog('I', "SKIP_TEXT [%s] 0x%llx [%s]", g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
+                diag_bc("INF", "SKIP_TEXT [%s] 0x%llx [%s]", g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
                 continue;
             }
 
-            // GOT patch: decode stub → write pointer in __la_symbol_ptr
             uint64_t stub_va = (uint64_t)(uintptr_t)target;
             uint64_t got_slot = decode_stub_got(stub_va);
             if (!got_slot) {
                 g_slots[i].done = true; g_slots[i].failed = true;
                 HUDLog('E', "DECODE_FAIL [%s] stub=0x%llx [%s]",
                        g_slots[i].image, stub_va, g_slots[i].tag);
+                diag_bc("ERR", "DECODE_FAIL [%s] stub=0x%llx [%s]",
+                        g_slots[i].image, stub_va, g_slots[i].tag);
                 continue;
             }
 
@@ -878,10 +893,14 @@ static void install_all(void) {
                 HUDLog('O', "GOT_PATCH [%s] stub=0x%llx got=0x%llx [%s] -> %s",
                        g_slots[i].image, stub_va, got_slot, g_slots[i].tag,
                        (g_slots[i].patch == NULL) ? "get_report_data" : "return_zero");
+                diag_bc("OK", "GOT_PATCH [%s] stub=0x%llx [%s]",
+                        g_slots[i].image, stub_va, g_slots[i].tag);
             } else {
                 g_slots[i].done = true; g_slots[i].failed = true;
                 HUDLog('E', "GOT_FAIL [%s] stub=0x%llx got=0x%llx [%s]",
                        g_slots[i].image, stub_va, got_slot, g_slots[i].tag);
+                diag_bc("ERR", "GOT_FAIL [%s] stub=0x%llx got=0x%llx [%s]",
+                        g_slots[i].image, stub_va, got_slot, g_slots[i].tag);
             }
         }
 
@@ -909,7 +928,7 @@ static void install_all(void) {
                          g_disc_st_done.load(std::memory_order_acquire);
         if (pending == 0 && both_disc) {
             install_state_t st;
-            if (done_ok > 0) st = INSTALL_PARTIAL;  // skips count as fail
+            if (done_ok > 0) st = INSTALL_PARTIAL;
             else             st = INSTALL_FAILED;
             g_install_state.store(st, std::memory_order_release);
 
@@ -933,6 +952,10 @@ static void install_all(void) {
 
     HUDLog('I', "===== GOT=%d skipped_text=%d =====",
            g_count_got.load(), g_count_skipped.load());
+    diag_bc("INF", "install_all done: GOT=%d skipped=%d",
+            g_count_got.load(), g_count_skipped.load());
+
+    CrashDiag_SetPhase("done");
 }
 
 // ---------- reset ----------
