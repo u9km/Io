@@ -33,7 +33,7 @@ Q := $(if $(filter 1,$(V)),,@)
 SRCS := src/PatchNonJB.mm \
         src/ano_hook.mm \
         src/log_overlay.mm \
-        src/crash_diagnostics.mm
+        src/crash_diagnostics.mm \
 		src/main.mm
 OBJS := $(patsubst src/%.mm,build/obj/%.o,$(SRCS))
 DEPS := $(OBJS:.o=.d)
