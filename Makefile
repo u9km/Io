@@ -1,14 +1,21 @@
 # ============================================================
-# Makefile — AnoHook.dylib for iOS arm64
-# Builds: PatchNonJB + ano_hook + log_overlay + main
-# Auto-generates:
-#   src/enc_offsets.h     from tools/gen_offsets.py
-#   src/enc_st_offsets.h  from tools/gen_st_offsets.py
+# Makefile — AnoHook.dylib for iOS arm64 [v25 Pro Build System]
+# Builds: PatchNonJB + ano_hook + log_overlay + self_hide + crash_diagnostics + main
+# Python Pipeline:
+#   tools/gen_offsets.py     -> src/enc_offsets.h
+#   tools/gen_st_offsets.py  -> src/enc_st_offsets.h
+#   tools/analyze_anohook.py -> build/reports/*.md & *.json
 # ============================================================
 
 .DELETE_ON_ERROR:
+.DEFAULT_GOAL := all
+SHELL := /bin/bash
 
-# ── SDK detection ────────────────────────────────────────────────
+# ── Goals that do NOT require an iOS SDK ────────────────────────
+NO_SDK_GOALS := clean distclean help analyze analyze-strict analyze-all py-check symbolicate inspect
+NEED_SDK     := $(if $(MAKECMDGOALS),$(if $(filter-out $(NO_SDK_GOALS),$(MAKECMDGOALS)),1,0),1)
+
+# ── SDK detection ───────────────────────────────────────────────
 ifndef SDK
   SDK := $(shell ls -d /tmp/sdks/iPhoneOS*.sdk 2>/dev/null | sort -V | tail -1)
 endif
@@ -16,35 +23,96 @@ ifeq ($(strip $(SDK)),)
   SDK := /opt/theos/sdks/iPhoneOS.sdk
 endif
 
-ifeq ($(filter clean distclean,$(MAKECMDGOALS)),)
+ifeq ($(NEED_SDK),1)
   ifeq ($(wildcard $(SDK)),)
     $(error ERROR: iOS SDK not found at '$(SDK)'. Pass SDK=/path/to/iPhoneOS.sdk)
   endif
 endif
 
-# ── Build options ───────────────────────────────────────────────
-TARGET        := arm64-apple-ios14.0
-OUT           := build/AnoHook.dylib
+# ── Build & Analysis Options ────────────────────────────────────
+TARGET        ?= arm64-apple-ios14.0
+BUILD_DIR     ?= build
+OBJ_DIR       := $(BUILD_DIR)/obj
+SYM_DIR       := $(BUILD_DIR)/symbols
+REPORT_DIR    ?= $(BUILD_DIR)/reports
+LOG_DIR       ?= logs
+
+OUT           := $(BUILD_DIR)/AnoHook.dylib
+SYM_OUT       := $(SYM_DIR)/AnoHook.sym.dylib
+FLAGS_STAMP   := $(BUILD_DIR)/.flags.stamp
+
 DEBUG         ?= 0
 ARC           ?= 1
+LTO           ?= 0
+STRIP         ?= 1
+SIGN          ?= 1
 FORCE_OFFSETS ?= 0
 V             ?= 0
+NO_COLOR      ?= 0
 
+# Python forensics options
+PYTHON        ?= python3
+ANALYZE_PY    := tools/analyze_anohook.py
+LOG           ?=
+PRINT         ?= 0
+ANALYZE_FLAGS ?= --mem-spike 20 --low-avail 150 --stall-ms 250 --context 6
+STRICT_FLAGS  ?= --mem-spike 10 --low-avail 180 --stall-ms 100 --context 10
+
+# ── Host Toolchain Auto-Detection (Linux + macOS) ───────────────
+HOST_OS      := $(shell uname -s)
+CC           ?= clang
+STRIP_BIN    := $(or $(shell command -v llvm-strip 2>/dev/null),$(if $(filter Darwin,$(HOST_OS)),$(shell command -v strip 2>/dev/null)))
+LDID_BIN     := $(shell command -v ldid 2>/dev/null)
+CODESIGN_BIN := $(if $(filter Darwin,$(HOST_OS)),$(shell command -v codesign 2>/dev/null))
+OBJDUMP_BIN  := $(or $(shell command -v llvm-objdump 2>/dev/null),$(if $(filter Darwin,$(HOST_OS)),$(shell command -v otool 2>/dev/null)))
+NM_BIN       := $(or $(shell command -v llvm-nm 2>/dev/null),$(if $(filter Darwin,$(HOST_OS)),$(shell command -v nm 2>/dev/null)))
+SYMB_BIN     := $(or $(shell command -v llvm-symbolizer 2>/dev/null),$(if $(filter Darwin,$(HOST_OS)),$(shell command -v atos 2>/dev/null)))
+GIT_REV      := $(shell git rev-parse --short HEAD 2>/dev/null || echo nogit)
+
+# ── Output Formatting ───────────────────────────────────────────
 Q := $(if $(filter 1,$(V)),,@)
+ifeq ($(NO_COLOR),1)
+  C_RESET :=
+  C_CYAN  :=
+  C_GREEN :=
+  C_YEL   :=
+  C_MAG   :=
+else
+  C_RESET := \033[0m
+  C_CYAN  := \033[1;36m
+  C_GREEN := \033[1;32m
+  C_YEL   := \033[1;33m
+  C_MAG   := \033[1;35m
+endif
 
+define log_step
+	@printf "  $(2)%-7s$(C_RESET) %s\n" "$(1)" "$(3)"
+endef
+
+# ── Sources & Python Tools ──────────────────────────────────────
 SRCS := src/PatchNonJB.mm \
         src/ano_hook.mm \
         src/log_overlay.mm \
         src/self_hide.mm \
         src/crash_diagnostics.mm \
         src/main.mm
-OBJS := $(patsubst src/%.mm,build/obj/%.o,$(SRCS))
+
+OBJS := $(patsubst src/%.mm,$(OBJ_DIR)/%.o,$(SRCS))
 DEPS := $(OBJS:.o=.d)
 
-CC := clang
+PY_GEN_SCRIPTS := tools/gen_offsets.py tools/gen_st_offsets.py
+PY_ALL_SCRIPTS := $(PY_GEN_SCRIPTS) $(ANALYZE_PY)
 
-OPT_FLAGS := $(if $(filter 1,$(DEBUG)),-O0 -g -DDEBUG=1,-O2 -DNDEBUG)
+# ── Compiler & Linker Flags ─────────────────────────────────────
+ifeq ($(DEBUG),1)
+  OPT_FLAGS := -O0 -g -DDEBUG=1
+else
+  # -gline-tables-only يضيف أرقام الأسطر لنسخة الرموز دون أي تأثير على الأداء أو الحجم بعد الـ strip
+  OPT_FLAGS := -O2 -gline-tables-only -DNDEBUG
+endif
+
 ARC_FLAGS := $(if $(filter 1,$(ARC)),-fobjc-arc,)
+LTO_FLAGS := $(if $(filter 1,$(LTO)),-flto=thin,)
 
 CFLAGS := -target $(TARGET) \
           -isysroot $(SDK) \
@@ -53,6 +121,8 @@ CFLAGS := -target $(TARGET) \
           -Isrc \
           $(OPT_FLAGS) \
           $(ARC_FLAGS) \
+          $(LTO_FLAGS) \
+          -DANO_GIT_REV=\"$(GIT_REV)\" \
           -fPIC \
           -fno-exceptions -fno-rtti \
           -fvisibility=hidden \
@@ -75,10 +145,14 @@ LD_FLAGS := -target $(TARGET) \
             -dynamiclib \
             -install_name @rpath/AnoHook.dylib \
             -fuse-ld=lld \
+            $(LTO_FLAGS) \
             -lc++ \
             $(if $(filter 0,$(DEBUG)),-Wl,-dead_strip,)
 
-# ── Offset generator inputs ─────────────────────────────────────
+# بصمة خيارات البناء لإعادة الترجمة تلقائياً عند تغيير أي متغير
+FLAGS_SIG := $(TARGET)|$(SDK)|$(DEBUG)|$(ARC)|$(LTO)|$(STRIP)|$(SIGN)|$(CC)|$(GIT_REV)
+
+# ── Offset Generator Inputs ─────────────────────────────────────
 OFFSETS_DEPS    := tools/gen_offsets.py
 ST_OFFSETS_DEPS := tools/gen_st_offsets.py
 ifeq ($(FORCE_OFFSETS),1)
@@ -86,47 +160,190 @@ ifeq ($(FORCE_OFFSETS),1)
   ST_OFFSETS_DEPS += FORCE
 endif
 
-.PHONY: all clean distclean FORCE regen
+.PHONY: all release debug regen py-check analyze analyze-strict analyze-all \
+        inspect symbolicate compdb clean distclean help FORCE
 
+# ── Primary Targets ─────────────────────────────────────────────
 all: $(OUT)
+
+release:
+	$(Q)$(MAKE) --no-print-directory DEBUG=0 STRIP=1 LTO=1 all
+
+debug:
+	$(Q)$(MAKE) --no-print-directory DEBUG=1 STRIP=0 LTO=0 all
 
 FORCE:
 
+$(FLAGS_STAMP): FORCE
+	@mkdir -p $(dir $@)
+	@printf '%s\n' '$(FLAGS_SIG)' | cmp -s - $@ || printf '%s\n' '$(FLAGS_SIG)' > $@
+
 regen:
-	@echo "  REGEN src/enc_offsets.h src/enc_st_offsets.h"
+	$(call log_step,REGEN,$(C_YEL),src/enc_offsets.h src/enc_st_offsets.h)
 	$(Q)rm -f src/enc_offsets.h src/enc_st_offsets.h
 	$(Q)$(MAKE) --no-print-directory all
 
-# ── Header generation ───────────────────────────────────────────
+# ── Python Offset Header Generation ─────────────────────────────
 src/enc_offsets.h: $(OFFSETS_DEPS)
 	@mkdir -p $(dir $@)
-	@echo "  GEN $@"
-	$(Q)python3 tools/gen_offsets.py
+	$(call log_step,GEN,$(C_MAG),$@)
+	$(Q)$(PYTHON) tools/gen_offsets.py
 
 src/enc_st_offsets.h: $(ST_OFFSETS_DEPS)
 	@mkdir -p $(dir $@)
-	@echo "  GEN $@"
-	$(Q)python3 tools/gen_st_offsets.py
+	$(call log_step,GEN,$(C_MAG),$@)
+	$(Q)$(PYTHON) tools/gen_st_offsets.py
 
-# ── Per-object header dependencies ──────────────────────────────
-build/obj/ano_hook.o: src/enc_offsets.h src/enc_st_offsets.h
+# ── Per-Object Dependencies & Flags ─────────────────────────────
+$(OBJ_DIR)/ano_hook.o: src/enc_offsets.h src/enc_st_offsets.h
+# log_overlay.mm v25 يتطلب ARC دائماً حتى لو مرّر المستخدم ARC=0
+$(OBJ_DIR)/log_overlay.o: EXTRA_CFLAGS := -fobjc-arc
 
-# ── Compile / link ──────────────────────────────────────────────
-build/obj/%.o: src/%.mm
+# ── Compile / Link / Symbols / Strip / Sign ─────────────────────
+$(OBJ_DIR)/%.o: src/%.mm $(FLAGS_STAMP)
 	@mkdir -p $(dir $@)
-	@echo "  CC  $<"
-	$(Q)$(CC) $(CFLAGS) -c $< -o $@
+	$(call log_step,CC,$(C_CYAN),$<)
+	$(Q)$(CC) $(CFLAGS) $(EXTRA_CFLAGS) -c $< -o $@
 
 $(OUT): $(OBJS)
-	@mkdir -p $(dir $@)
-	@echo "  LD  $@"
+	@mkdir -p $(dir $@) $(SYM_DIR)
+	$(call log_step,LD,$(C_CYAN),$@)
 	$(Q)$(CC) $(LD_FLAGS) $(OBJS) $(FRAMEWORKS) -o $@
-	@echo "  OK  $@ ($$(du -h $@ | cut -f1))"
+	$(Q)cp -f $@ $(SYM_OUT)
+ifeq ($(DEBUG),0)
+  ifeq ($(STRIP),1)
+    ifneq ($(STRIP_BIN),)
+	$(call log_step,STRIP,$(C_YEL),$@ (symbols saved -> $(SYM_OUT)))
+	$(Q)$(STRIP_BIN) -S -x $@
+    else
+	$(call log_step,WARN,$(C_YEL),llvm-strip/strip not found — skipping strip)
+    endif
+  endif
+endif
+ifeq ($(SIGN),1)
+  ifneq ($(LDID_BIN),)
+	$(call log_step,SIGN,$(C_MAG),$@ (ldid -S))
+	$(Q)$(LDID_BIN) -S $@
+  else ifneq ($(CODESIGN_BIN),)
+	$(call log_step,SIGN,$(C_MAG),$@ (codesign ad-hoc))
+	$(Q)$(CODESIGN_BIN) -f -s - $@ 2>/dev/null
+  else
+	$(call log_step,WARN,$(C_YEL),ldid/codesign not found — binary left unsigned)
+  endif
+endif
+	$(call log_step,OK,$(C_GREEN),$@ ($$(du -h $@ | cut -f1) | rev=$(GIT_REV) | debug=$(DEBUG) | lto=$(LTO)))
 
+# ── Python Forensics & Validation Targets ───────────────────────
+py-check:
+	@command -v $(PYTHON) >/dev/null 2>&1 || { echo "ERROR: $(PYTHON) not found"; exit 1; }
+	@for s in $(PY_ALL_SCRIPTS); do \
+		if [ -f "$$s" ]; then \
+			printf "  $(C_MAG)%-7s$(C_RESET) %s\n" "PYCHK" "$$s"; \
+			$(PYTHON) -m py_compile "$$s" || exit 1; \
+		else \
+			printf "  $(C_YEL)%-7s$(C_RESET) %s (missing)\n" "SKIP" "$$s"; \
+		fi; \
+	done
+	$(call log_step,OK,$(C_GREEN),All available Python scripts validated)
+
+analyze: _require_analyzer
+	@mkdir -p $(REPORT_DIR)
+	@TARGET_LOG="$(LOG)"; \
+	if [ -z "$$TARGET_LOG" ]; then \
+		TARGET_LOG="$$(ls -t $(LOG_DIR)/anohook_*.jsonl ./anohook_*.jsonl 2>/dev/null | head -1)"; \
+	fi; \
+	if [ -z "$$TARGET_LOG" ]; then \
+		echo "ERROR: No anohook_*.jsonl found in '$(LOG_DIR)/' or '.'. Pass LOG=path/to/file.jsonl"; \
+		exit 1; \
+	fi; \
+	BASE="$$(basename "$$TARGET_LOG" .jsonl)"; \
+	MD_OUT="$(REPORT_DIR)/$${BASE}_report.md"; \
+	JS_OUT="$(REPORT_DIR)/$${BASE}_summary.json"; \
+	printf "  $(C_MAG)%-7s$(C_RESET) %s\n" "ANALYZE" "$$TARGET_LOG"; \
+	$(PYTHON) $(ANALYZE_PY) "$$TARGET_LOG" $(ANALYZE_FLAGS) --out "$$MD_OUT" --json-out "$$JS_OUT"; \
+	if [ "$(PRINT)" = "1" ]; then cat "$$MD_OUT"; fi; \
+	printf "  $(C_GREEN)%-7s$(C_RESET) %s & %s\n" "REPORT" "$$MD_OUT" "$$JS_OUT"
+
+analyze-strict:
+	$(Q)$(MAKE) --no-print-directory ANALYZE_FLAGS="$(STRICT_FLAGS)" analyze
+
+analyze-all: _require_analyzer
+	@mkdir -p $(REPORT_DIR)
+	@FILES="$$(ls -t $(LOG_DIR)/anohook_*.jsonl ./anohook_*.jsonl 2>/dev/null)"; \
+	if [ -z "$$FILES" ]; then \
+		echo "ERROR: No anohook_*.jsonl files found in '$(LOG_DIR)/' or '.'"; \
+		exit 1; \
+	fi; \
+	MD_OUT="$(REPORT_DIR)/batch_forensics_report.md"; \
+	JS_OUT="$(REPORT_DIR)/batch_forensics_summary.json"; \
+	printf "  $(C_MAG)%-7s$(C_RESET) batch -> %s\n" "ANALYZE" "$$MD_OUT"; \
+	$(PYTHON) $(ANALYZE_PY) $$FILES $(ANALYZE_FLAGS) --out "$$MD_OUT" --json-out "$$JS_OUT"
+
+_require_analyzer:
+	@test -f "$(ANALYZE_PY)" || { echo "ERROR: '$(ANALYZE_PY)' not found. Place analyze_anohook.py in tools/"; exit 1; }
+
+# ── Mach-O Audit, Symbolication & IDE Integration ───────────────
+inspect:
+	@test -f "$(OUT)" || { echo "ERROR: '$(OUT)' not built yet. Run 'make' first."; exit 1; }
+	@printf "$(C_CYAN)=== File Info ===$(C_RESET)\n"
+	@file $(OUT) && ls -lh $(OUT) $(SYM_OUT) 2>/dev/null || true
+	@printf "$(C_CYAN)=== Linked Libraries / Dylib ID ===$(C_RESET)\n"
+	@if echo "$(OBJDUMP_BIN)" | grep -q "otool"; then \
+		$(OBJDUMP_BIN) -L $(OUT); \
+	elif [ -n "$(OBJDUMP_BIN)" ]; then \
+		$(OBJDUMP_BIN) --macho --dylibs-used --dylib-id $(OUT); \
+	else \
+		echo "  (llvm-objdump/otool not found)"; \
+	fi
+	@printf "$(C_CYAN)=== Exported Symbols (hidden visibility audit) ===$(C_RESET)\n"
+	@if [ -n "$(NM_BIN)" ]; then \
+		$(NM_BIN) -gU $(OUT) | head -40; \
+	else \
+		echo "  (llvm-nm/nm not found)"; \
+	fi
+
+symbolicate:
+	@test -f "$(SYM_OUT)" || { echo "ERROR: '$(SYM_OUT)' not found. Build first."; exit 1; }
+	@test -n "$(ADDR)" || { echo "Usage: make symbolicate ADDR=0x1a4c0"; exit 1; }
+	@if echo "$(SYMB_BIN)" | grep -q "llvm-symbolizer"; then \
+		$(SYMB_BIN) -e $(SYM_OUT) -f -C $(ADDR); \
+	elif echo "$(SYMB_BIN)" | grep -q "atos"; then \
+		$(SYMB_BIN) -arch arm64 -o $(SYM_OUT) -l 0x0 $(ADDR); \
+	else \
+		echo "ERROR: Neither llvm-symbolizer nor atos found."; exit 1; \
+	fi
+
+compdb:
+	$(call log_step,GEN,$(C_MAG),compile_commands.json)
+	$(Q)$(PYTHON) -c 'import json, os, shlex; \
+		cwd = os.getcwd(); \
+		srcs = shlex.split("""$(SRCS)"""); \
+		base = ["$(CC)"] + shlex.split("""$(CFLAGS)"""); \
+		db = [{"directory": cwd, "file": os.path.join(cwd, s), "arguments": base + (["-fobjc-arc"] if s.endswith("log_overlay.mm") else []) + ["-c", s, "-o", os.path.join("$(OBJ_DIR)", os.path.basename(s)[:-3] + ".o")]} for s in srcs]; \
+		open("compile_commands.json", "w", encoding="utf-8").write(json.dumps(db, indent=2) + "\n")'
+
+# ── Cleanup & Help ──────────────────────────────────────────────
 clean:
-	$(Q)rm -rf build
+	$(call log_step,CLEAN,$(C_YEL),$(BUILD_DIR))
+	$(Q)rm -rf $(BUILD_DIR)
 
 distclean: clean
-	$(Q)rm -f src/enc_offsets.h src/enc_st_offsets.h
+	$(call log_step,DISTCLN,$(C_YEL),generated headers + compile_commands.json)
+	$(Q)rm -f src/enc_offsets.h src/enc_st_offsets.h compile_commands.json
+
+help:
+	@printf "$(C_CYAN)AnoHook.dylib Build & Forensics Makefile$(C_RESET)\n"
+	@printf "  make [all]             Build dylib (DEBUG=%s ARC=%s LTO=%s STRIP=%s SIGN=%s)\n" "$(DEBUG)" "$(ARC)" "$(LTO)" "$(STRIP)" "$(SIGN)"
+	@printf "  make release           Optimized ThinLTO + stripped + signed build (saves symbols)\n"
+	@printf "  make debug             Unoptimized -O0 -g build with DEBUG=1\n"
+	@printf "  make regen             Force regenerate enc_offsets.h & enc_st_offsets.h then build\n"
+	@printf "  make py-check          Syntax-check all Python tools (tools/*.py)\n"
+	@printf "  make analyze [LOG=..]  Analyze latest/specified anohook_*.jsonl -> build/reports/\n"
+	@printf "  make analyze-strict    High-sensitivity spike/stall forensics pass\n"
+	@printf "  make analyze-all       Batch-analyze all anohook_*.jsonl logs\n"
+	@printf "  make inspect           Audit Mach-O arch, linked frameworks, and exported symbols\n"
+	@printf "  make symbolicate ADDR= Resolve crash offset(s) using build/symbols/AnoHook.sym.dylib\n"
+	@printf "  make compdb            Generate compile_commands.json for clangd / VS Code\n"
+	@printf "  make clean / distclean Remove build artifacts / also remove generated headers\n"
 
 -include $(DEPS)
