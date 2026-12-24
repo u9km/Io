@@ -1,20 +1,13 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v23
-// v23 = v22 + two fixes:
-//   [v23.fix1] install_all — try patch_st_callsites_direct first; if it
-//              returns 0 (ASLR shift makes the encrypted absolute addresses
-//              unreadable), fall back to scan_st_callsites which uses the
-//              live slide and works on any session.
-//   [v23.fix2] all vm_protect restore calls drop `| VM_PROT_COPY`.
-//              iOS returns KERN_PROTECTION_FAILURE (kr=3) when COPY is
-//              requested on restore (log: BATCH_RESTORE fail kr=3 orig=0x5
-//              ×10). The page is already private after the RWC|COPY break
-//              at write time; restoring to orig without COPY preserves
-//              the private pages and the patches stick.
+// ano_hook.mm — iOS arm64 non-jailbroken — v24-final
+// [v24] SDK tracking applied to pick_fake + per-SDK fakes.
+// [v24.callsite-off] ALL callsite patches disabled:
+//   - patch_st_callsites_direct() uses absolute addresses (broken under ASLR —
+//     log shows ST_CS patched 3 wrong BLs → crash after ~10s)
+//   - scan_st_callsites() not called either (would skip GOT fakes → no logging)
+//   SDK is disabled via GOT fakes only (ST → stub → GOT → fake → return 0/-1/ptr)
+//   plus anogs batch patches (anogs internal calls → body patch).
 //
-// v22: direct ST callsite table (encrypted), scan_st_callsites fallback.
-// v21: ptr-return callsite skip.
-// v20: call-site framework.
-// v19: batch-per-page inline patching in anogs.
+// Base: v23 (batch inline patching + GOT + per-image discovery).
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -82,6 +75,55 @@ extern "C" int ano_fake_vm_read_overwrite(uint32_t task, uintptr_t addr, size_t 
     return 0;
 }
 
+// ============================================================
+// [v24] per-SDK fakes — log every call, return fake value
+// ============================================================
+extern "C" void* ano_fake_AnoSDKGetReportData(void* out_size) {
+    CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA, (uint64_t)(uintptr_t)&g_safe_report);
+    return ano_fake_get_report_data(out_size);
+}
+extern "C" void* ano_fake_AnoSDKGetReportData2(void* out_size) {
+    CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA2, (uint64_t)(uintptr_t)&g_safe_report);
+    return ano_fake_get_report_data(out_size);
+}
+extern "C" void* ano_fake_AnoSDKGetReportData3(void* out_size) {
+    CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA3, (uint64_t)(uintptr_t)&g_safe_report);
+    return ano_fake_get_report_data(out_size);
+}
+extern "C" void* ano_fake_AnoSDKGetReportData4(void* out_size) {
+    CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA4, (uint64_t)(uintptr_t)&g_safe_report);
+    return ano_fake_get_report_data(out_size);
+}
+
+#define CD_SDK_FAKE_RET0(name, id) \
+    extern "C" uint64_t ano_fake_##name(void) { \
+        CrashDiag_RecordSDKCall(id, 0); \
+        return 0; \
+    }
+
+CD_SDK_FAKE_RET0(AnoSDKOnRecvSignature,        CD_SDK_ID_ONRECVSIG)
+CD_SDK_FAKE_RET0(AnoSDKDelReportData,          CD_SDK_ID_DELREPORTDATA)
+CD_SDK_FAKE_RET0(AnoSDKDelReportData3,         CD_SDK_ID_DELREPORTDATA3)
+CD_SDK_FAKE_RET0(AnoSDKDelReportData4,         CD_SDK_ID_DELREPORTDATA4)
+CD_SDK_FAKE_RET0(AnoSDKSetUserInfo,            CD_SDK_ID_SETUSERINFO)
+CD_SDK_FAKE_RET0(AnoSDKSetUserInfoWithLicense, CD_SDK_ID_SETUSERINFOLIC)
+CD_SDK_FAKE_RET0(AnoSDKOnPause,                CD_SDK_ID_ONPAUSE)
+CD_SDK_FAKE_RET0(AnoSDKOnResume,               CD_SDK_ID_ONRESUME)
+CD_SDK_FAKE_RET0(AnoSDKRegistInfoListener,     CD_SDK_ID_REGINFO)
+CD_SDK_FAKE_RET0(AnoSDKFree,                   CD_SDK_ID_FREE)
+CD_SDK_FAKE_RET0(AnoSDKOnRecvData,             CD_SDK_ID_ONRECVDATA)
+CD_SDK_FAKE_RET0(AnoSDKIoctl,                  CD_SDK_ID_IOCTL)
+CD_SDK_FAKE_RET0(AnoSDKIoctlOld,               CD_SDK_ID_IOCTLOLD)
+
+extern "C" uint64_t ano_fake_AnoSDKInit(void) {
+    CrashDiag_RecordSDKCall(CD_SDK_ID_INIT, (uint64_t)-1);
+    return (uint64_t)-1;
+}
+extern "C" uint64_t ano_fake_AnoSDKInitEx(void) {
+    CrashDiag_RecordSDKCall(CD_SDK_ID_INITEX, (uint64_t)-1);
+    return (uint64_t)-1;
+}
+
 // ---------- diagnostics ----------
 static std::atomic<uint64_t> g_diag_seq{0};
 static inline void diag_bc(const char* level, const char* fmt, ...) {
@@ -125,10 +167,8 @@ static std::atomic<bool> g_install_running{false};
 static std::atomic<bool> g_disc_anogs_done{false};
 static std::atomic<bool> g_disc_st_done{false};
 static std::atomic<bool> g_batch_done{false};
-static std::atomic<bool> g_callsite_done{false};
 static std::atomic<int>  g_count_got{0};
 static std::atomic<int>  g_count_inline{0};
-static std::atomic<int>  g_count_callsite{0};
 static std::atomic<int>  g_count_skipped{0};
 
 // ---------- hex ----------
@@ -246,7 +286,7 @@ static bool ptr_readable_safe(const void* p, size_t len) {
     return true;
 }
 
-// ---------- query_prot with max_protection fallback ----------
+// ---------- query_prot ----------
 static vm_prot_t query_prot(uintptr_t page_start, size_t span) {
     vm_address_t raddr = (vm_address_t)page_start;
     vm_size_t rsize = 0;
@@ -340,141 +380,6 @@ static bool patch_got(void* got_slot, void* new_fn) {
     __atomic_store_n((uint64_t*)got_slot, (uint64_t)(uintptr_t)new_fn, __ATOMIC_RELEASE);
 
     vm_protect(mach_task_self(), page_start, ps, false, orig_prot);
-    return true;
-}
-
-// ---------- inline bytes patch [v23.fix2: no COPY on restore] ----------
-static bool patch_live_bytes(void* target, const char* patch_hex) {
-    if (!target || !patch_hex) return false;
-    if (((uintptr_t)target & 3) != 0) return false;
-
-    size_t hex_len = strlen(patch_hex);
-    if (hex_len == 0 || (hex_len % 2) != 0) return false;
-    size_t n = hex_len / 2;
-    if (n != 4 && n != 8) return false;
-
-    alignas(8) uint8_t bytes[8] = {0};
-    if (!hex2bytes_sized(patch_hex, bytes, sizeof(bytes))) return false;
-    if (!ptr_readable_safe(target, n)) return false;
-
-    uintptr_t addr = (uintptr_t)target;
-    uintptr_t ps = (uintptr_t)vm_page_size;
-    uintptr_t page_start = addr & ~(ps - 1);
-    uintptr_t end = 0;
-    if (__builtin_add_overflow(addr, (uintptr_t)n, &end)) return false;
-    size_t span = ((end - page_start) + ps - 1) & ~(ps - 1);
-
-    vm_prot_t orig_prot = query_prot(page_start, span);
-
-    kern_return_t kr = vm_protect(mach_task_self(), page_start, span, false,
-                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) {
-        HUDLog('E', "INL_protect fail kr=%d target=0x%llx", (int)kr,
-               (unsigned long long)addr);
-        return false;
-    }
-
-    if (n == 8 && (((uintptr_t)target & 7) == 0)) {
-        uint64_t v; memcpy(&v, bytes, 8);
-        __atomic_store_n((uint64_t*)target, v, __ATOMIC_RELEASE);
-    } else if (n == 8) {
-        uint32_t lo, hi;
-        memcpy(&lo, bytes, 4); memcpy(&hi, bytes + 4, 4);
-        __atomic_store_n((uint32_t*)target,     lo, __ATOMIC_RELEASE);
-        __atomic_store_n((uint32_t*)target + 1, hi, __ATOMIC_RELEASE);
-    } else {
-        uint32_t v; memcpy(&v, bytes, 4);
-        __atomic_store_n((uint32_t*)target, v, __ATOMIC_RELEASE);
-    }
-
-    bool ok_memcmp = (memcmp(target, bytes, n) == 0);
-
-    sys_icache_invalidate(target, n);
-    __builtin_arm_isb(0xf);
-
-    // [v23.fix2] restore WITHOUT COPY — COPY causes kr=3 on iOS return path
-    kern_return_t k2 = vm_protect(mach_task_self(), page_start, span, false,
-                                   orig_prot);
-    if (k2 != KERN_SUCCESS) {
-        HUDLog('E', "INL_restore fail kr=%d orig=0x%x", (int)k2, (unsigned)orig_prot);
-    }
-
-    if (!ok_memcmp) {
-        uint32_t got[2] = {0}, want[2] = {0};
-        memcpy(got,  target, n <= 8 ? n : 8);
-        memcpy(want, bytes,  n <= 8 ? n : 8);
-        HUDLog('E', "INL_memcmp target=0x%llx n=%zu got=%08x%08x want=%08x%08x",
-               (unsigned long long)addr, n, got[1], got[0], want[1], want[0]);
-        return false;
-    }
-    return true;
-}
-
-// ---------- inline ptr patch [v23.fix2: no COPY on restore] ----------
-static bool patch_live_ptr(void* target, void* return_ptr, uint32_t avail) {
-    if (!target || !return_ptr) return false;
-    if (((uintptr_t)target & 3) != 0) return false;
-    if (((uintptr_t)return_ptr & 7) != 0) return false;
-    if (avail < 16) return false;
-
-    uint8_t bytes[16] = {0};
-    if (!encode_ldr_lit_ret(bytes, (uint64_t)(uintptr_t)return_ptr)) return false;
-    if (!ptr_readable_safe(target, 16)) return false;
-
-    uintptr_t addr = (uintptr_t)target;
-    uintptr_t ps = (uintptr_t)vm_page_size;
-    uintptr_t page_start = addr & ~(ps - 1);
-    uintptr_t end = 0;
-    if (__builtin_add_overflow(addr, (uintptr_t)16, &end)) return false;
-    size_t span = ((end - page_start) + ps - 1) & ~(ps - 1);
-
-    vm_prot_t orig_prot = query_prot(page_start, span);
-
-    kern_return_t kr = vm_protect(mach_task_self(), page_start, span, false,
-                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) {
-        HUDLog('E', "PTR_protect fail kr=%d target=0x%llx", (int)kr,
-               (unsigned long long)addr);
-        return false;
-    }
-
-    uint32_t ldr, ret;
-    memcpy(&ldr, bytes, 4);
-    memcpy(&ret, bytes + 4, 4);
-    __atomic_store_n((uint32_t*)((uint8_t*)target + 4), ret, __ATOMIC_RELEASE);
-
-    if ((((uintptr_t)target + 8) & 7) == 0) {
-        uint64_t lit; memcpy(&lit, bytes + 8, 8);
-        __atomic_store_n((uint64_t*)((uint8_t*)target + 8), lit, __ATOMIC_RELEASE);
-    } else {
-        uint32_t lo, hi;
-        memcpy(&lo, bytes + 8, 4); memcpy(&hi, bytes + 12, 4);
-        __atomic_store_n((uint32_t*)((uint8_t*)target + 8),  lo, __ATOMIC_RELEASE);
-        __atomic_store_n((uint32_t*)((uint8_t*)target + 12), hi, __ATOMIC_RELEASE);
-    }
-
-    __atomic_store_n((uint32_t*)target, ldr, __ATOMIC_RELEASE);
-
-    bool ok_memcmp = (memcmp(target, bytes, 16) == 0);
-
-    sys_icache_invalidate(target, 16);
-    __builtin_arm_isb(0xf);
-
-    kern_return_t k2 = vm_protect(mach_task_self(), page_start, span, false,
-                                   orig_prot);
-    if (k2 != KERN_SUCCESS) {
-        HUDLog('E', "PTR_restore fail kr=%d orig=0x%x", (int)k2, (unsigned)orig_prot);
-    }
-
-    if (!ok_memcmp) {
-        uint32_t got[4] = {0}, want[4] = {0};
-        memcpy(got,  target, 16);
-        memcpy(want, bytes,  16);
-        HUDLog('E', "PTR_memcmp target=0x%llx got=%08x%08x%08x%08x want=%08x%08x%08x%08x",
-               (unsigned long long)addr, got[3], got[2], got[1], got[0],
-               want[3], want[2], want[1], want[0]);
-        return false;
-    }
     return true;
 }
 
@@ -1007,10 +912,6 @@ static bool is_ptr_return_name(const char* name) {
     return false;
 }
 
-static bool is_init_symbol(const char* name) {
-    return strcmp(name, "_AnoSDKInit") == 0 || strcmp(name, "_AnoSDKInitEx") == 0;
-}
-
 static const char* kImportNames[] = {
     "_ptrace", "_vm_read", "_vm_read_overwrite",
     "_vm_region_64", "_vm_region_recurse_64", "_mach_vm_region_recurse",
@@ -1142,19 +1043,37 @@ static void discover_st_live(void) {
             st_imports, sdk_stub, sdk_sym);
 }
 
-// ---------- select fake by tag ----------
+// ============================================================
+// [v24] pick_fake — per-SDK fakes with logging
+// ============================================================
 static void* pick_fake(const Slot& s) {
     const char* tag = s.tag;
-    if (strcmp(tag, "_vm_read") == 0)
-        return (void*)&ano_fake_vm_read;
-    if (strcmp(tag, "_vm_read_overwrite") == 0)
-        return (void*)&ano_fake_vm_read_overwrite;
-    if (s.patch == NULL)
-        return (void*)&ano_fake_get_report_data;
+    if (strcmp(tag, "_vm_read") == 0) return (void*)&ano_fake_vm_read;
+    if (strcmp(tag, "_vm_read_overwrite") == 0) return (void*)&ano_fake_vm_read_overwrite;
+    if (strcmp(tag, "_AnoSDKGetReportData") == 0) return (void*)&ano_fake_AnoSDKGetReportData;
+    if (strcmp(tag, "_AnoSDKGetReportData2") == 0) return (void*)&ano_fake_AnoSDKGetReportData2;
+    if (strcmp(tag, "_AnoSDKGetReportData3") == 0) return (void*)&ano_fake_AnoSDKGetReportData3;
+    if (strcmp(tag, "_AnoSDKGetReportData4") == 0) return (void*)&ano_fake_AnoSDKGetReportData4;
+    if (strcmp(tag, "_AnoSDKOnRecvSignature") == 0) return (void*)&ano_fake_AnoSDKOnRecvSignature;
+    if (strcmp(tag, "_AnoSDKDelReportData") == 0) return (void*)&ano_fake_AnoSDKDelReportData;
+    if (strcmp(tag, "_AnoSDKDelReportData3") == 0) return (void*)&ano_fake_AnoSDKDelReportData3;
+    if (strcmp(tag, "_AnoSDKDelReportData4") == 0) return (void*)&ano_fake_AnoSDKDelReportData4;
+    if (strcmp(tag, "_AnoSDKSetUserInfo") == 0) return (void*)&ano_fake_AnoSDKSetUserInfo;
+    if (strcmp(tag, "_AnoSDKSetUserInfoWithLicense") == 0) return (void*)&ano_fake_AnoSDKSetUserInfoWithLicense;
+    if (strcmp(tag, "_AnoSDKOnPause") == 0) return (void*)&ano_fake_AnoSDKOnPause;
+    if (strcmp(tag, "_AnoSDKOnResume") == 0) return (void*)&ano_fake_AnoSDKOnResume;
+    if (strcmp(tag, "_AnoSDKRegistInfoListener") == 0) return (void*)&ano_fake_AnoSDKRegistInfoListener;
+    if (strcmp(tag, "_AnoSDKFree") == 0) return (void*)&ano_fake_AnoSDKFree;
+    if (strcmp(tag, "_AnoSDKInit") == 0) return (void*)&ano_fake_AnoSDKInit;
+    if (strcmp(tag, "_AnoSDKInitEx") == 0) return (void*)&ano_fake_AnoSDKInitEx;
+    if (strcmp(tag, "_AnoSDKOnRecvData") == 0) return (void*)&ano_fake_AnoSDKOnRecvData;
+    if (strcmp(tag, "_AnoSDKIoctl") == 0) return (void*)&ano_fake_AnoSDKIoctl;
+    if (strcmp(tag, "_AnoSDKIoctlOld") == 0) return (void*)&ano_fake_AnoSDKIoctlOld;
+    if (s.patch == NULL) return (void*)&ano_fake_get_report_data;
     return (void*)&ano_fake_return_zero;
 }
 
-// ---------- batch-per-page inline patching [v23.fix2: no COPY on restore] ----------
+// ---------- batch-per-page inline patching (v19) ----------
 static bool install_page_batch(void) {
     struct PB {
         uintptr_t page_start;
@@ -1299,7 +1218,6 @@ static bool install_page_batch(void) {
         sys_icache_invalidate((void*)B->page_start, B->span);
         __builtin_arm_isb(0xf);
 
-        // [v23.fix2] restore WITHOUT COPY — COPY returns kr=3 on iOS
         kern_return_t k2 = vm_protect(mach_task_self(), B->page_start, B->span,
                                        false, prot);
         if (k2 != KERN_SUCCESS) {
@@ -1313,284 +1231,14 @@ static bool install_page_batch(void) {
 }
 
 // ============================================================
-// [v22.fix1] direct ST callsite patching from encrypted table
-// [v23.fix2] restore WITHOUT COPY
+// [v24] callsite patches DISABLED — see header comment
 // ============================================================
-static int patch_st_callsites_direct(void) {
-    if (kStCount == 0 || kStCount > 512) {
-        HUDLog('E', "ST_CS: bad count %u", (unsigned)kStCount);
-        return 0;
-    }
-    size_t bytes = (size_t)kStCount * kStEntrySize;
-    uint8_t* buf = (uint8_t*)calloc(1, bytes);
-    if (!buf) return 0;
-    memcpy(buf, kStEncData, bytes);
-    chacha20_xor(buf, bytes, kStKey, kStNonce);
-
-    int patched = 0;
-    int skipped = 0;
-    uintptr_t ps = (uintptr_t)vm_page_size;
-
-    struct PageSlot {
-        uintptr_t page;
-        int entries[64];
-        int n;
-    };
-    struct PageSlot pages[32];
-    int n_pages = 0;
-
-    for (uint32_t i = 0; i < kStCount; i++) {
-        uint64_t addr;
-        uint32_t insn;
-        memcpy(&addr, buf + (size_t)i * kStEntrySize, 8);
-        memcpy(&insn, buf + (size_t)i * kStEntrySize + 8, 4);
-
-        if (addr == 0 || insn == 0) { skipped++; continue; }
-
-        if (!ptr_readable_safe((void*)(uintptr_t)addr, 4)) {
-            HUDLog('W', "ST_CS 0x%llx not readable, skip",
-                   (unsigned long long)addr);
-            skipped++;
-            continue;
-        }
-        uint32_t cur;
-        memcpy(&cur, (void*)(uintptr_t)addr, 4);
-        if ((cur & 0xFC000000u) != 0x94000000u) {
-            HUDLog('W', "ST_CS 0x%llx not BL (0x%08x), skip",
-                   (unsigned long long)addr, cur);
-            skipped++;
-            continue;
-        }
-
-        uintptr_t page = (uintptr_t)addr & ~(ps - 1);
-        int pi = -1;
-        for (int p = 0; p < n_pages; p++) {
-            if (pages[p].page == page) { pi = p; break; }
-        }
-        if (pi < 0 && n_pages < 32) {
-            pi = n_pages++;
-            pages[pi].page = page;
-            pages[pi].n = 0;
-        }
-        if (pi < 0 || pages[pi].n >= 64) { skipped++; continue; }
-        pages[pi].entries[pages[pi].n++] = i;
-    }
-
-    for (int p = 0; p < n_pages; p++) {
-        struct PageSlot* P = &pages[p];
-        if (P->n == 0) continue;
-
-        vm_prot_t orig = query_prot(P->page, ps);
-        if (orig == 0) orig = VM_PROT_READ | VM_PROT_EXECUTE;
-
-        kern_return_t kr = vm_protect(mach_task_self(), P->page, ps, false,
-                                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-        if (kr != KERN_SUCCESS) {
-            HUDLog('E', "ST_CS protect fail page=0x%llx kr=%d",
-                   (unsigned long long)P->page, (int)kr);
-            skipped += P->n;
-            continue;
-        }
-
-        for (int k = 0; k < P->n; k++) {
-            int idx = P->entries[k];
-            uint64_t addr;
-            uint32_t insn;
-            memcpy(&addr, buf + (size_t)idx * kStEntrySize, 8);
-            memcpy(&insn, buf + (size_t)idx * kStEntrySize + 8, 4);
-
-            __atomic_store_n((uint32_t*)(uintptr_t)addr, insn, __ATOMIC_RELEASE);
-            patched++;
-            HUDLog('O', "ST_CS patched 0x%llx -> 0x%08x",
-                   (unsigned long long)addr, insn);
-        }
-
-        sys_icache_invalidate((void*)P->page, ps);
-        __builtin_arm_isb(0xf);
-
-        // [v23.fix2] restore WITHOUT COPY
-        kern_return_t k2 = vm_protect(mach_task_self(), P->page, ps, false, orig);
-        if (k2 != KERN_SUCCESS) {
-            HUDLog('E', "ST_CS restore fail kr=%d orig=0x%x", (int)k2, (unsigned)orig);
-        }
-    }
-
-    memset(buf, 0, bytes);
-    free(buf);
-
-    HUDLog('O', "ST_CS direct: patched=%d skipped=%d", patched, skipped);
-    diag_bc("OK", "ST_CS direct: patched=%d skipped=%d", patched, skipped);
-    g_count_callsite.fetch_add(patched);
-    g_count_skipped.fetch_add(skipped);
-    return patched;
-}
-
-// ============================================================
-// scan_st_callsites — RVA/slide independent, uses live __text
-// [v22.fix2] BL mask corrected. [v23.fix2] restore WITHOUT COPY.
-// ============================================================
-struct BlHit {
-    uintptr_t addr;
-    uint32_t  new_insn;
-    uint64_t  rva;
-    const char* symbol;
-};
-
-static int scan_st_callsites(void) {
-    uint8_t uuid[16] = {0};
-    void* st_hdr = find_loaded_image("ShadowTrackerExtra", uuid);
-    if (!st_hdr) {
-        HUDLog('W', "callsite: ST not loaded");
-        return 0;
-    }
-
-    ImageInfo st_info;
-    if (!get_image_info(st_hdr, &st_info)) return 0;
-
-    MachO st_macho;
-    if (!load_macho_from_image(&st_info, &st_macho)) return 0;
-
-    if (st_macho.text_size < 4 || st_macho.text_vmaddr < st_macho.base_vmaddr) {
-        HUDLog('W', "callsite: ST text invalid");
-        return 0;
-    }
-
-    struct Target { uint64_t stub_va; const char* symbol; };
-    struct Target targets[64];
-    int n_targets = 0;
-    for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames) && n_targets < 64; i++) {
-        uint32_t stub_sz = 0;
-        uint64_t sva = mem_stub_for(&st_macho, kAnoSDKNames[i], &stub_sz);
-        if (sva && sva >= st_macho.base_vmaddr) {
-            targets[n_targets].stub_va = sva;
-            targets[n_targets].symbol  = kAnoSDKNames[i];
-            n_targets++;
-        }
-    }
-    if (n_targets == 0) {
-        HUDLog('I', "callsite: no ST stubs for AnoSDK");
-        return 0;
-    }
-
-    HUDLog('I', "callsite: scanning ST __text, %d targets, size=0x%llx",
-           n_targets, (unsigned long long)st_macho.text_size);
-
-    uint64_t text_start_va = st_macho.text_vmaddr;
-    uint64_t text_off = text_start_va - st_macho.base_vmaddr;
-    const uint8_t* text_base = st_macho.bytes + text_off;
-    uint64_t text_size = st_macho.text_size;
-
-    static struct BlHit hits[4096];
-    int n_hits = 0;
-    int n_scanned = 0;
-    int n_skipped = 0;
-
-    for (uint64_t off = 0; off + 4 <= text_size; off += 4) {
-        uint32_t insn;
-        memcpy(&insn, text_base + off, 4);
-
-        if ((insn & 0xFC000000u) != 0x94000000u) continue;
-
-        int32_t imm26 = (int32_t)(insn & 0x03FFFFFFu);
-        if (imm26 & 0x02000000) imm26 |= 0xFC000000;
-
-        int64_t pc_va = (int64_t)text_start_va + (int64_t)off;
-        int64_t target_va = pc_va + ((int64_t)imm26 << 2);
-
-        for (int t = 0; t < n_targets; t++) {
-            if ((uint64_t)target_va != targets[t].stub_va) continue;
-
-            if (is_ptr_return_name(targets[t].symbol)) {
-                HUDLog('I', "0x%llx: BL %s -> skip (ptr-return, batch handles)",
-                       (unsigned long long)(text_base + off),
-                       targets[t].symbol);
-                n_skipped++;
-                break;
-            }
-
-            uint32_t new_insn = is_init_symbol(targets[t].symbol)
-                                ? INSN_MOV_W0_NEG1 : INSN_MOV_W0_ZERO;
-            if (n_hits < 4096) {
-                hits[n_hits].addr     = (uintptr_t)(text_base + off);
-                hits[n_hits].new_insn = new_insn;
-                hits[n_hits].rva      = (uint64_t)hits[n_hits].addr
-                                        - (uint64_t)st_macho.bytes
-                                        + st_macho.base_vmaddr;
-                hits[n_hits].symbol   = targets[t].symbol;
-                HUDLog('O', "0x%llx: BL %s -> MOV W0,#%d",
-                       (unsigned long long)hits[n_hits].addr,
-                       targets[t].symbol,
-                       is_init_symbol(targets[t].symbol) ? -1 : 0);
-                n_hits++;
-            }
-            break;
-        }
-        n_scanned++;
-    }
-
-    HUDLog('I', "callsite: scanned %d insns, %d hits, %d skipped",
-           n_scanned, n_hits, n_skipped);
-    if (n_hits == 0) {
-        g_count_skipped.fetch_add(n_skipped);
-        return 0;
-    }
-
-    for (int i = 1; i < n_hits; i++) {
-        struct BlHit key = hits[i];
-        uintptr_t key_page = key.addr & ~((uintptr_t)vm_page_size - 1);
-        int j = i - 1;
-        while (j >= 0 && (hits[j].addr & ~((uintptr_t)vm_page_size - 1)) > key_page) {
-            hits[j + 1] = hits[j];
-            j--;
-        }
-        hits[j + 1] = key;
-    }
-
-    uintptr_t ps = (uintptr_t)vm_page_size;
-    int patched = 0;
-    int i = 0;
-    while (i < n_hits) {
-        uintptr_t page = hits[i].addr & ~(ps - 1);
-        int j = i + 1;
-        while (j < n_hits && (hits[j].addr & ~(ps - 1)) == page) j++;
-
-        vm_prot_t orig = query_prot(page, ps);
-        if (orig == 0) orig = VM_PROT_READ | VM_PROT_EXECUTE;
-
-        kern_return_t kr = vm_protect(mach_task_self(), page, ps, false,
-                                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-        if (kr != KERN_SUCCESS) {
-            HUDLog('E', "callsite protect fail page=0x%llx kr=%d",
-                   (unsigned long long)page, (int)kr);
-            i = j;
-            continue;
-        }
-
-        for (int k = i; k < j; k++) {
-            __atomic_store_n((uint32_t*)hits[k].addr, hits[k].new_insn, __ATOMIC_RELEASE);
-            patched++;
-        }
-
-        sys_icache_invalidate((void*)page, ps);
-        __builtin_arm_isb(0xf);
-
-        // [v23.fix2] restore WITHOUT COPY
-        kern_return_t k2 = vm_protect(mach_task_self(), page, ps, false, orig);
-        if (k2 != KERN_SUCCESS) {
-            HUDLog('E', "callsite restore fail kr=%d orig=0x%x", (int)k2, (unsigned)orig);
-        }
-
-        i = j;
-    }
-
-    HUDLog('O', "callsite patched: %d/%d hits in ST (%d skipped)",
-           patched, n_hits + n_skipped, n_skipped);
-    diag_bc("OK", "callsite patched: %d/%d skipped=%d",
-            patched, n_hits + n_skipped, n_skipped);
-    g_count_callsite.fetch_add(patched);
-    g_count_skipped.fetch_add(n_skipped);
-    return patched;
-}
+// patch_st_callsites_direct() and scan_st_callsites() are removed:
+//   - direct table: absolute addresses break under ASLR (crash at ~10s)
+//   - scan:           would skip GOT fakes (no logging → total_calls=0)
+// GOT fakes + anogs batch patches are sufficient to disable SDK.
+// If you need callsite patching later, generate RVAs (relative to ST base)
+// instead of absolute addresses.
 
 // ---------- install ----------
 static void install_all(void) {
@@ -1640,21 +1288,11 @@ static void install_all(void) {
                          g_disc_st_done.load(std::memory_order_acquire);
 
         if (both_disc && !g_batch_done.load(std::memory_order_acquire)) {
+            CrashDiag_MarkBootStep("BATCH_START");
             CrashDiag_SetPhase("batch_patching");
             install_page_batch();
             g_batch_done.store(true, std::memory_order_release);
-        }
-
-        // [v23.fix1] try direct table first; if ASLR shift made the
-        // encrypted absolute addresses unreadable (0 hits), scan fallback
-        if (both_disc && !g_callsite_done.load(std::memory_order_acquire)) {
-            CrashDiag_SetPhase("callsite_patching");
-            int p = patch_st_callsites_direct();
-            if (p == 0) {
-                HUDLog('W', "ST_CS direct 0 hits (ASLR shift suspected), scan fallback");
-                p = scan_st_callsites();
-            }
-            g_callsite_done.store(true, std::memory_order_release);
+            CrashDiag_MarkBootStep("BATCH_DONE");
         }
 
         CrashDiag_SetPhase("patching");
@@ -1726,8 +1364,12 @@ static void install_all(void) {
                 const char* fn_name =
                     (new_fn == (void*)&ano_fake_vm_read)           ? "vm_read" :
                     (new_fn == (void*)&ano_fake_vm_read_overwrite) ? "vm_read_overwrite" :
-                    (new_fn == (void*)&ano_fake_get_report_data)   ? "get_report_data" :
-                                                                     "return_zero";
+                    (new_fn == (void*)&ano_fake_AnoSDKGetReportData)  ? "sdk_getreport1" :
+                    (new_fn == (void*)&ano_fake_AnoSDKGetReportData2) ? "sdk_getreport2" :
+                    (new_fn == (void*)&ano_fake_AnoSDKInit)           ? "sdk_init" :
+                    (new_fn == (void*)&ano_fake_AnoSDKInitEx)         ? "sdk_initex" :
+                    (new_fn == (void*)&ano_fake_get_report_data)      ? "get_report_data" :
+                                                                         "sdk_return_zero";
                 HUDLog('O', "GOT_PATCH [%s] stub=0x%llx got=0x%llx [%s] -> %s",
                        g_slots[i].image, stub_va, got_slot, g_slots[i].tag, fn_name);
                 diag_bc("OK", "GOT_PATCH [%s] stub=0x%llx [%s] -> %s",
@@ -1753,12 +1395,11 @@ static void install_all(void) {
 
         if (done_ok != last_ok || done_fail != last_fail || pending != last_pend) {
             if (round < 5 || round % 20 == 0) {
-                HUDLog('I', "round %d: ok=%d fail=%d pending=%d anogs=%d st=%d batch=%d cs=%d",
+                HUDLog('I', "round %d: ok=%d fail=%d pending=%d anogs=%d st=%d batch=%d",
                        round, done_ok, done_fail, pending,
                        g_disc_anogs_done.load() ? 1 : 0,
                        g_disc_st_done.load() ? 1 : 0,
-                       g_batch_done.load() ? 1 : 0,
-                       g_callsite_done.load() ? 1 : 0);
+                       g_batch_done.load() ? 1 : 0);
             }
             last_ok = done_ok; last_fail = done_fail; last_pend = pending;
         }
@@ -1776,6 +1417,7 @@ static void install_all(void) {
                                (st == INSTALL_PARTIAL)  ? "PARTIAL"  : "FAILED";
             HUDLog(st == INSTALL_COMPLETE ? 'O' : 'W',
                    "===== %s: ok=%d fail=%d pending=0 =====", st_s, done_ok, done_fail);
+            CrashDiag_MarkBootStep("BOOT_COMPLETE");
             drained = true;
             break;
         }
@@ -1788,14 +1430,13 @@ static void install_all(void) {
         g_install_state.store(st, std::memory_order_release);
         HUDLog('W', "===== TIMEOUT: ok=%d fail=%d pending=%d =====",
                final_ok, final_fail, final_pend);
+        CrashDiag_MarkBootStep("BOOT_TIMEOUT");
     }
 
-    HUDLog('I', "===== GOT=%d inline=%d callsite=%d skipped=%d =====",
-           g_count_got.load(), g_count_inline.load(),
-           g_count_callsite.load(), g_count_skipped.load());
-    diag_bc("INF", "install_all done: GOT=%d inline=%d callsite=%d skipped=%d",
-            g_count_got.load(), g_count_inline.load(),
-            g_count_callsite.load(), g_count_skipped.load());
+    HUDLog('I', "===== GOT=%d inline=%d skipped=%d =====",
+           g_count_got.load(), g_count_inline.load(), g_count_skipped.load());
+    diag_bc("INF", "install_all done: GOT=%d inline=%d skipped=%d",
+            g_count_got.load(), g_count_inline.load(), g_count_skipped.load());
 
     CrashDiag_SetPhase("done");
 }
@@ -1805,10 +1446,8 @@ static void reset_install_state(void) {
     g_disc_anogs_done.store(false, std::memory_order_release);
     g_disc_st_done.store(false, std::memory_order_release);
     g_batch_done.store(false, std::memory_order_release);
-    g_callsite_done.store(false, std::memory_order_release);
     g_count_got.store(0, std::memory_order_release);
     g_count_inline.store(0, std::memory_order_release);
-    g_count_callsite.store(0, std::memory_order_release);
     g_count_skipped.store(0, std::memory_order_release);
     pthread_mutex_lock(&g_slots_lock);
     for (int i = 0; i < g_slot_n; i++) {
