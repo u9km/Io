@@ -1,8 +1,14 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v13 GOT patching + CrashDiag integration
-// Crash root cause: CD_L2 detected 45 thread-suspend cycles → CrashSight kill after 3s.
+// ano_hook.mm — iOS arm64 non-jailbroken — v14 GOT patching + CrashDiag integration
+// Fixes over v13:
+//   [1] decode_stub_got: BR encoding was 0xD61F0200 (invalid) → 0xD61F0000|Rn.
+//       Also accepts x16 OR x17 (linker uses both scratch regs).
+//   [2] SKIP_TEXT no longer counted as fail (failed=false).
+//       DECODE_FAIL now logs the actual instructions for pattern diagnosis.
+//   [3] install_state_t logic: COMPLETE when ok>0 && fail==0, PARTIAL otherwise.
+//
+// Crash root cause from log: CD_L2 detected thread-suspend cycles → CrashSight kill.
 // Fix: patch GOT (__DATA_CONST.__la_symbol_ptr) — data page, 8-byte atomic,
 //      NO thread suspension, NO __TEXT modification.
-// Integration: phase tracking + breadcrumbs + pre-patch handler inspection.
 
 #import <Foundation/Foundation.h>
 #import "PatchNonJB.h"
@@ -186,6 +192,9 @@ static bool ptr_readable_safe(const void* p, size_t len) {
 }
 
 // ---------- GOT stub decoder ----------
+// Decodes: adrp xR, page ; ldr xR, [xR, #off] ; br xR  (12-byte __stubs)
+// R can be x16 (ip0) or x17 (ip1) — linkers use both.
+// Returns GOT slot address, or 0 if the stub doesn't match.
 static uint64_t decode_stub_got(uint64_t stub_va) {
     if (!ptr_readable_safe((void*)stub_va, 12)) return 0;
     uint32_t i0, i1, i2;
@@ -193,8 +202,10 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
     memcpy(&i1, (void*)(stub_va + 4), 4);
     memcpy(&i2, (void*)(stub_va + 8), 4);
 
+    // ADRP xR, page — R = x16 or x17
     if ((i0 & 0x9F000000u) != 0x90000000u) return 0;
-    if ((i0 & 0x1Fu) != 16u) return 0;
+    uint32_t adrp_rd = i0 & 0x1Fu;
+    if (adrp_rd != 16u && adrp_rd != 17u) return 0;
 
     int64_t immlo = (i0 >> 29) & 3u;
     int64_t immhi = (i0 >> 5) & 0x7FFFFu;
@@ -211,13 +222,15 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
         page = pc_page - mag;
     }
 
+    // LDR xR, [xR, #off] — Rt == Rn == adrp_rd
     if ((i1 & 0xFFC00000u) != 0xF9400000u) return 0;
-    if ((i1 & 0x1Fu) != 16u) return 0;
-    if (((i1 >> 5) & 0x1Fu) != 16u) return 0;
+    if ((i1 & 0x1Fu) != adrp_rd) return 0;
+    if (((i1 >> 5) & 0x1Fu) != adrp_rd) return 0;
     uint64_t off = ((i1 >> 10) & 0xFFFu) << 3;
 
-    if ((i2 & 0xFFFFFC1Fu) != 0xD61F0200u) return 0;
-    if ((i2 & 0x1Fu) != 16u) return 0;
+    // BR xR — encoding: 0xD61F0000 | Rn
+    if ((i2 & 0xFFFFFC1Fu) != 0xD61F0000u) return 0;
+    if ((i2 & 0x1Fu) != adrp_rd) return 0;
 
     return page + off;
 }
@@ -864,10 +877,13 @@ static void install_all(void) {
             }
 
             if (!g_slots[i].is_stub) {
-                g_slots[i].done = true; g_slots[i].failed = true;
+                g_slots[i].done = true;
+                g_slots[i].failed = false;   // تخطٍّ مقصود — ليس فشلاً
                 g_count_skipped.fetch_add(1);
-                HUDLog('I', "SKIP_TEXT [%s] 0x%llx [%s]", g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
-                diag_bc("INF", "SKIP_TEXT [%s] 0x%llx [%s]", g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
+                HUDLog('I', "SKIP_TEXT [%s] 0x%llx [%s]",
+                       g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
+                diag_bc("INF", "SKIP_TEXT [%s] 0x%llx [%s]",
+                        g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
                 continue;
             }
 
@@ -875,8 +891,14 @@ static void install_all(void) {
             uint64_t got_slot = decode_stub_got(stub_va);
             if (!got_slot) {
                 g_slots[i].done = true; g_slots[i].failed = true;
-                HUDLog('E', "DECODE_FAIL [%s] stub=0x%llx [%s]",
-                       g_slots[i].image, stub_va, g_slots[i].tag);
+                uint32_t d0 = 0, d1 = 0, d2 = 0;
+                if (ptr_readable_safe(target, 12)) {
+                    memcpy(&d0, target, 4);
+                    memcpy(&d1, (uint8_t*)target + 4, 4);
+                    memcpy(&d2, (uint8_t*)target + 8, 4);
+                }
+                HUDLog('E', "DECODE_FAIL [%s] stub=0x%llx [%s] insns=[%08x %08x %08x]",
+                       g_slots[i].image, stub_va, g_slots[i].tag, d0, d1, d2);
                 diag_bc("ERR", "DECODE_FAIL [%s] stub=0x%llx [%s]",
                         g_slots[i].image, stub_va, g_slots[i].tag);
                 continue;
@@ -928,8 +950,9 @@ static void install_all(void) {
                          g_disc_st_done.load(std::memory_order_acquire);
         if (pending == 0 && both_disc) {
             install_state_t st;
-            if (done_ok > 0) st = INSTALL_PARTIAL;
-            else             st = INSTALL_FAILED;
+            if (done_fail == 0 && done_ok > 0) st = INSTALL_COMPLETE;
+            else if (done_ok > 0)              st = INSTALL_PARTIAL;
+            else                               st = INSTALL_FAILED;
             g_install_state.store(st, std::memory_order_release);
 
             const char* st_s = (st == INSTALL_COMPLETE) ? "COMPLETE" :
