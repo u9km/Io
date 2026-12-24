@@ -1,19 +1,16 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v21
-// Over v20:
-//   [v21.fix1] anogs SDK split by return kind:
-//     - non-ptr (15): bare ret (C0 03 5F D6)   — ltn spec
-//     - ptr-return GetReportData{1-4} (4): movz x0,#0; ret — safety
-//       (bare ret returned arg0 = &out_size; anogs callers read that
-//        as report pointer → immediate crash. movz returns NULL,
-//        caller takes the null path safely. Still "disables" the fn.)
-//   [v21.fix2] ST SDK unchanged: movz x0,#0; ret on all 12 stubs
-//              (ltn spec — BL → stub → movz+ret).
-//
-// Everything else is v20: known14 PATCH_ZERO, GOT for crypto/import stubs,
-// batch-per-page inline, UUID drift detection, GOT fake dispatch.
-//
-// If anogs GetReportData{1-4} bare ret was NOT the crash source, revert
-// fix1 by changing the ptr_ret branch back to PATCH_RET — one line.
+// ano_hook.mm — iOS arm64 non-jailbroken — v19-S
+// Base: v19 (works, no crash).
+// Single change over v19:
+//   [st.movret] add_ano_sdk_slots_from_macho — when image_tag == "ShadowTrackerExtra",
+//     every ST SDK stub slot is added with is_stub=false + PATCH_ZERO.
+//     That puts the stub on the inline batch path — the stub itself becomes
+//     `movz x0,#0 ; ret`. ST does BL stub → mov+ret → returns 0. anogs is
+//     never reached from ST for those calls.
+//   anogs path unchanged: SDK via symtab → PATCH_ZERO (non-ptr) / PATCH=NULL
+//     (ptr-return → ldr_lit_ret → ano_sdk_report_stub). No anogs behavior
+//     change vs v19.
+//   Everything else is byte-identical to v19: known14 PATCH_ZERO, GOT for
+//     crypto/import stubs, batch-per-page, UUID drift, discovery, log format.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -971,49 +968,52 @@ static const char* kImportNames[] = {
     "_getmntinfo", "_proc_regionfilename", "_dladdr",
 };
 
-// ============================================================
-// [v21.fix1, fix2] ANO SDK dual-path add helper
-//   ST context    → movz x0,#0; ret on all SDK (spec)
-//   anogs context → bare ret on non-ptr SDK (spec);
-//                   movz x0,#0; ret on ptr-return (safety — bare ret
-//                   returns arg0 = &out_size which callers misread)
-// ============================================================
+// ---------- ANO SDK dual-path add helper ----------
+// [st.movret] ST: every SDK stub becomes PATCH_ZERO inline (is_stub=false)
+//               — the stub the BL lands on turns into movz x0,#0; ret.
+//             anogs: unchanged from v19 — stub path is_stub=true (GOT),
+//                    symtab path PATCH_ZERO or NULL(ptr_ret).
 static void add_ano_sdk_slots_from_macho(const MachO* m,
                                          const char* image_tag,
                                          const void* image_hdr,
-                                         bool is_st_ctx,
                                          int* out_stub, int* out_sym) {
     int stub_cnt = 0;
     int sym_cnt  = 0;
     const uint8_t* uuid_ptr = m->has_uuid ? m->uuid : nullptr;
+    const bool is_st = (strcmp(image_tag, "ShadowTrackerExtra") == 0);
 
     for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames); i++) {
         const char* name = kAnoSDKNames[i];
+        bool ptr_return = is_ptr_return_name(name);
 
-        // [v21.fix1] anogs ptr-return uses PATCH_ZERO for safety;
-        //            ST uses PATCH_ZERO for all per spec.
-        const char* patch_choice;
-        if (is_st_ctx) {
-            patch_choice = PATCH_ZERO;
-        } else {
-            patch_choice = is_ptr_return_name(name) ? PATCH_ZERO : PATCH_RET;
-        }
-
-        // Path A: stub
         uint32_t stub_sz = 0;
         uint64_t sva = mem_stub_for(m, name, &stub_sz);
         if (sva) {
-            if (add_slot_ex(sva - m->base_vmaddr, image_tag, name,
-                            patch_choice, stub_sz, false,
-                            uuid_ptr, image_hdr)) {
-                stub_cnt++;
+            if (is_st) {
+                // [st.movret] ST: stub inline → movz x0,#0 ; ret.
+                // is_stub=false puts it on the batch path so the stub
+                // bytes themselves get overwritten.
+                if (add_slot_ex(sva - m->base_vmaddr, image_tag, name,
+                                PATCH_ZERO, stub_sz, false,
+                                uuid_ptr, image_hdr)) {
+                    stub_cnt++;
+                }
+            } else {
+                // anogs: unchanged from v19.
+                const char* patch = ptr_return
+                    ? NULL
+                    : ((stub_sz >= 8) ? PATCH_ZERO : PATCH_RET);
+                if (add_slot_ex(sva - m->base_vmaddr, image_tag, name,
+                                patch, stub_sz, true, uuid_ptr, image_hdr)) {
+                    stub_cnt++;
+                }
             }
         }
 
-        // Path B: symtab
         uint64_t rva = macho_symtab_lookup(m, name);
         if (rva) {
-            if (add_slot_ex(rva, image_tag, name, patch_choice, 16, false,
+            const char* patch = ptr_return ? NULL : PATCH_ZERO;
+            if (add_slot_ex(rva, image_tag, name, patch, 16, false,
                             uuid_ptr, image_hdr)) {
                 sym_cnt++;
             }
@@ -1051,8 +1051,7 @@ static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
         }
     }
 
-    add_ano_sdk_slots_from_macho(m, "anogs", m->bytes, /*is_st_ctx=*/false,
-                                  &sdk_stub, &sdk_sym);
+    add_ano_sdk_slots_from_macho(m, "anogs", m->bytes, &sdk_stub, &sdk_sym);
 
     HUDLog('I', "anogs: crypto_stub=%d SDK_stub=%d SDK_sym=%d (slots=%d ovf=%d)",
            stub_hits, sdk_stub, sdk_sym, g_slot_n, g_slot_overflow);
@@ -1099,8 +1098,7 @@ static void discover_st_live(void) {
             if (load_macho_from_image(&info, &st_macho)) {
                 strlcpy(st_macho.image_name, "ShadowTrackerExtra", sizeof(st_macho.image_name));
                 add_ano_sdk_slots_from_macho(&st_macho, "ShadowTrackerExtra",
-                                              hdr, /*is_st_ctx=*/true,
-                                              &sdk_stub, &sdk_sym);
+                                              hdr, &sdk_stub, &sdk_sym);
             }
         }
     }
@@ -1245,7 +1243,7 @@ static bool install_page_batch(void) {
                     __atomic_store_n((uint32_t*)target, v, __ATOMIC_RELEASE);
                 }
                 ok = (memcmp(target, bytes, nb) == 0);
-                method = (strcmp(s->patch, PATCH_RET) == 0) ? "batch_ret" : "batch_zero";
+                method = "batch_zero";
             }
 
             if (ok) {
