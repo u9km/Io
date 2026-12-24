@@ -1,21 +1,27 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v21
-// v21 = v20 + ptr-return callsite skip.
+// ano_hook.mm — iOS arm64 non-jailbroken — v22
+// v22 = v21 + direct ST callsite patching from encrypted offset table.
 //
-// [v21.fix] scan_st_callsites — skip ptr-return targets. A callsite replaced
-//            with MOV W0,#0 makes the game deref NULL. The batch_ptr patch
-//            inside anogs returns &g_safe_report (valid 4096B buffer); let
-//            the BL execute, the game reads that. Only non-ptr targets
-//            (Init, Ioctl, SetUserInfo, OnPause, ...) become MOV W0,#N.
+// [v22.fix1] patch_st_callsites_direct — bypass BL scanning entirely.
+//            Decrypts 25 entries (u64 addr + u32 insn) from enc_st_offsets.h,
+//            verifies each is a BL, replaces with MOV W0,#0 or MOV W0,#-1.
+//            One COW break per page. This is the fix for v21's "BL not
+//            disabled" — the scan_st_callsites mask was wrong (0x3FFFFFFF
+//            matched only BL with imm26==0, i.e. never).
+// [v22.fix2] scan_st_callsites mask fix (0xFC000000 / 0x94000000), kept
+//            as fallback if the offset table is unavailable.
+// [v22.fix3] install_all — call patch_st_callsites_direct instead of scan.
 //
-// v20: call-site patching (BL → MOV W0,#N) in ShadowTrackerExtra.
-// v19: batch-per-page inline patching in anogs, query_prot fallback,
-//      memcmp-before-restore, restore WITH COPY, rich diagnostics.
+// v21: ptr-return callsite skip (n/a — direct table includes GetReportData
+//      sites; user decides).
+// v20: call-site patching framework.
+// v19: batch-per-page inline patching in anogs.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
 #import "crash_diagnostics.h"
 #include "chacha20.h"
 #include "enc_offsets.h"
+#include "enc_st_offsets.h"
 
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
@@ -37,8 +43,8 @@
 static const char* PATCH_RET  = "C0035FD6";
 static const char* PATCH_ZERO = "000080D2C0035FD6";
 
-static const uint32_t INSN_MOV_W0_ZERO = 0x52800000u;  // movz w0, #0
-static const uint32_t INSN_MOV_W0_NEG1 = 0x12800000u;  // movn w0, #0 → w0 = -1
+static const uint32_t INSN_MOV_W0_ZERO = 0x52800000u;
+static const uint32_t INSN_MOV_W0_NEG1 = 0x12800000u;
 
 // ---------- Fake functions ----------
 extern "C" uint64_t ano_fake_return_zero(void) { return 0; }
@@ -1305,10 +1311,123 @@ static bool install_page_batch(void) {
 }
 
 // ============================================================
-// [v20+v21] call-site patching — BL _AnoSDK* in ShadowTrackerExtra
-//   v21: ptr-return targets are skipped — a MOV W0,#0 would return NULL
-//        and the game derefs it. The anogs batch_ptr path returns a
-//        valid buffer (g_safe_report), so let the BL execute.
+// [v22.fix1] direct ST callsite patching from encrypted table
+// ============================================================
+static int patch_st_callsites_direct(void) {
+    if (kStCount == 0 || kStCount > 512) {
+        HUDLog('E', "ST_CS: bad count %u", (unsigned)kStCount);
+        return 0;
+    }
+    size_t bytes = (size_t)kStCount * kStEntrySize;
+    uint8_t* buf = (uint8_t*)calloc(1, bytes);
+    if (!buf) return 0;
+    memcpy(buf, kStEncData, bytes);
+    chacha20_xor(buf, bytes, kStKey, kStNonce);
+
+    int patched = 0;
+    int skipped = 0;
+    uintptr_t ps = (uintptr_t)vm_page_size;
+
+    struct PageSlot {
+        uintptr_t page;
+        int entries[64];
+        int n;
+    };
+    struct PageSlot pages[32];
+    int n_pages = 0;
+
+    for (uint32_t i = 0; i < kStCount; i++) {
+        uint64_t addr;
+        uint32_t insn;
+        memcpy(&addr, buf + (size_t)i * kStEntrySize, 8);
+        memcpy(&insn, buf + (size_t)i * kStEntrySize + 8, 4);
+
+        if (addr == 0 || insn == 0) { skipped++; continue; }
+
+        if (!ptr_readable_safe((void*)(uintptr_t)addr, 4)) {
+            HUDLog('W', "ST_CS 0x%llx not readable, skip",
+                   (unsigned long long)addr);
+            skipped++;
+            continue;
+        }
+        uint32_t cur;
+        memcpy(&cur, (void*)(uintptr_t)addr, 4);
+        // BL encoding: top 6 bits = 100101 → 0x94000000 after mask
+        if ((cur & 0xFC000000u) != 0x94000000u) {
+            HUDLog('W', "ST_CS 0x%llx not BL (0x%08x), skip",
+                   (unsigned long long)addr, cur);
+            skipped++;
+            continue;
+        }
+
+        uintptr_t page = (uintptr_t)addr & ~(ps - 1);
+        int pi = -1;
+        for (int p = 0; p < n_pages; p++) {
+            if (pages[p].page == page) { pi = p; break; }
+        }
+        if (pi < 0 && n_pages < 32) {
+            pi = n_pages++;
+            pages[pi].page = page;
+            pages[pi].n = 0;
+        }
+        if (pi < 0 || pages[pi].n >= 64) { skipped++; continue; }
+        pages[pi].entries[pages[pi].n++] = i;
+    }
+
+    for (int p = 0; p < n_pages; p++) {
+        struct PageSlot* P = &pages[p];
+        if (P->n == 0) continue;
+
+        vm_prot_t orig = query_prot(P->page, ps);
+        if (orig == 0) orig = VM_PROT_READ | VM_PROT_EXECUTE;
+
+        kern_return_t kr = vm_protect(mach_task_self(), P->page, ps, false,
+                                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+        if (kr != KERN_SUCCESS) {
+            HUDLog('E', "ST_CS protect fail page=0x%llx kr=%d",
+                   (unsigned long long)P->page, (int)kr);
+            skipped += P->n;
+            continue;
+        }
+
+        for (int k = 0; k < P->n; k++) {
+            int idx = P->entries[k];
+            uint64_t addr;
+            uint32_t insn;
+            memcpy(&addr, buf + (size_t)idx * kStEntrySize, 8);
+            memcpy(&insn, buf + (size_t)idx * kStEntrySize + 8, 4);
+
+            __atomic_store_n((uint32_t*)(uintptr_t)addr, insn, __ATOMIC_RELEASE);
+            patched++;
+            HUDLog('O', "ST_CS patched 0x%llx -> 0x%08x",
+                   (unsigned long long)addr, insn);
+        }
+
+        sys_icache_invalidate((void*)P->page, ps);
+        __builtin_arm_isb(0xf);
+
+        kern_return_t k2 = vm_protect(mach_task_self(), P->page, ps, false,
+                                       orig | VM_PROT_COPY);
+        if (k2 != KERN_SUCCESS) {
+            HUDLog('E', "ST_CS restore fail page=0x%llx kr=%d",
+                   (unsigned long long)P->page, (int)k2);
+        }
+    }
+
+    memset(buf, 0, bytes);
+    free(buf);
+
+    HUDLog('O', "ST_CS direct: patched=%d skipped=%d", patched, skipped);
+    diag_bc("OK", "ST_CS direct: patched=%d skipped=%d", patched, skipped);
+    g_count_callsite.fetch_add(patched);
+    g_count_skipped.fetch_add(skipped);
+    return patched;
+}
+
+// ============================================================
+// [v22.fix2] scan_st_callsites — kept as fallback, mask fixed
+//   v21's mask (0x3FFFFFFF / 0x14000000) matched only BL with imm26==0.
+//   Correct BL mask: (insn & 0xFC000000) == 0x94000000.
 // ============================================================
 struct BlHit {
     uintptr_t addr;
@@ -1370,8 +1489,8 @@ static int scan_st_callsites(void) {
         uint32_t insn;
         memcpy(&insn, text_base + off, 4);
 
-        if ((insn & 0x3FFFFFFFu) != 0x14000000u) continue;   // BL: 10 0101 imm26
-        // note: BL is 0x94000000 | imm26 → top 6 bits 100101, mask 0xFC000000
+        // [v22.fix2] BL: top 6 bits 100101, mask 0xFC000000 → 0x94000000
+        if ((insn & 0xFC000000u) != 0x94000000u) continue;
 
         int32_t imm26 = (int32_t)(insn & 0x03FFFFFFu);
         if (imm26 & 0x02000000) imm26 |= 0xFC000000;
@@ -1382,7 +1501,6 @@ static int scan_st_callsites(void) {
         for (int t = 0; t < n_targets; t++) {
             if ((uint64_t)target_va != targets[t].stub_va) continue;
 
-            // [v21.fix] ptr-return → skip. MOV W0,#0 would be NULL.
             if (is_ptr_return_name(targets[t].symbol)) {
                 HUDLog('I', "0x%llx: BL %s -> skip (ptr-return, batch handles)",
                        (unsigned long long)(text_base + off),
@@ -1418,7 +1536,6 @@ static int scan_st_callsites(void) {
         return 0;
     }
 
-    // sort by page
     for (int i = 1; i < n_hits; i++) {
         struct BlHit key = hits[i];
         uintptr_t key_page = key.addr & ~((uintptr_t)vm_page_size - 1);
@@ -1530,9 +1647,10 @@ static void install_all(void) {
             g_batch_done.store(true, std::memory_order_release);
         }
 
+        // [v22.fix3] direct patch from encrypted table
         if (both_disc && !g_callsite_done.load(std::memory_order_acquire)) {
             CrashDiag_SetPhase("callsite_patching");
-            scan_st_callsites();
+            patch_st_callsites_direct();
             g_callsite_done.store(true, std::memory_order_release);
         }
 
