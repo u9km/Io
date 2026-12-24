@@ -1,18 +1,16 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v15 GOT patching + CrashDiag
-// Fixes over v14:
-//   [1] decode_stub_got: BR Rn is at bits 9-5, not 4-0 (v14 checked wrong bits
-//       → all 28 stubs hit DECODE_FAIL → GOT=0).
-//   [2] Pattern A: NOP + LDR x16/x17, literal + BR (anogs uses this, ST uses ADRP).
-//   [3] ano_fake_get_report_data(void* out_size) now zeroes *out_size — v14's
-//       no-arg version returned a stale value → caller saw non-zero size.
-//   [4] ano_fake_vm_read / ano_fake_vm_read_overwrite — proper KERN_SUCCESS
-//       with zeroed buffer (was returning-zero generic that corrupted output
-//       pointers).
-//   [5] patch_got saves original page prot via vm_region_64 and restores it
-//       instead of hardcoding VM_PROT_READ.
+// ano_hook.mm — iOS arm64 non-jailbroken — v17
+// Dual-image AnoSDK kill: anogs + ShadowTrackerExtra
+// Changes over v16:
+//   [1] discover_anogs_live + discover_st_live: stub AND symtab checked
+//       independently — no more `else`. If a symbol exists in both (rare
+//       but possible with weak symbols), BOTH endpoints are patched.
+//   [2] inline non-ptr-return uses PATCH_ZERO (8 bytes) instead of
+//       PATCH_RET (4 bytes). Caller sees x0=0 (int success / NULL).
+//   [3] Clearer per-image counters: anogs vs ST, stub vs symtab.
+//   [4] Dedup preserved by (rva, image) — same tag in both images = two
+//       separate slots, both patched.
 
 #import <Foundation/Foundation.h>
-#import "PatchNonJB.h"
 #import "log_overlay.h"
 #import "crash_diagnostics.h"
 #include "chacha20.h"
@@ -23,6 +21,7 @@
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <mach/vm_page_size.h>
+#include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <atomic>
 #include <unistd.h>
@@ -38,15 +37,10 @@ static const char* PATCH_RET  = "C0035FD6";
 static const char* PATCH_ZERO = "000080D2C0035FD6";
 
 // ---------- Fake functions ----------
-extern "C" uint64_t ano_fake_return_zero(void) {
-    return 0;
-}
+extern "C" uint64_t ano_fake_return_zero(void) { return 0; }
 
 static uint8_t g_safe_report[4096] __attribute__((aligned(16))) = {0};
 
-// Takes out_size pointer, zeroes *out_size when safe, returns empty buffer.
-// An SDK caller that reads *out_size sees 0 → no report data → SDK thinks
-// there is nothing to upload.
 extern "C" void* ano_fake_get_report_data(void* out_size) {
     uintptr_t p = (uintptr_t)out_size;
     if (p > 0x100000 && p < 0x7000000000ULL) {
@@ -55,17 +49,23 @@ extern "C" void* ano_fake_get_report_data(void* out_size) {
     return g_safe_report;
 }
 
-// vm_read fake — returns KERN_SUCCESS with a zeroed buffer.
-// Anti-cheat treats "vm_read failed" as suspicious; success-with-garbage
-// is less noticed than a hard failure.
+extern "C" void* ano_sdk_report_stub(void* a0, void* a1, void* a2, void* a3) {
+    (void)a1; (void)a2; (void)a3;
+    uintptr_t p = (uintptr_t)a0;
+    if (p > 0x100000 && p < 0x7000000000ULL) {
+        *(size_t*)a0 = 0;
+    }
+    return g_safe_report;
+}
+
 extern "C" int ano_fake_vm_read(uint32_t task, uintptr_t addr, size_t size,
                                  uintptr_t* out_data, uint32_t* out_cnt) {
-    if (size == 0 || size > 65536) return 5;   // KERN_FAILURE
+    if (size == 0 || size > 65536) return 5;
     void* buf = calloc(1, size);
     if (!buf) return 5;
     if (out_data) *out_data = (uintptr_t)buf;
     if (out_cnt)  *out_cnt  = (uint32_t)size;
-    return 0;   // KERN_SUCCESS
+    return 0;
 }
 
 extern "C" int ano_fake_vm_read_overwrite(uint32_t task, uintptr_t addr, size_t size,
@@ -76,7 +76,7 @@ extern "C" int ano_fake_vm_read_overwrite(uint32_t task, uintptr_t addr, size_t 
     return 0;
 }
 
-// ---------- diagnostics helpers ----------
+// ---------- diagnostics ----------
 static std::atomic<uint64_t> g_diag_seq{0};
 static inline void diag_bc(const char* level, const char* fmt, ...) {
     char buf[192];
@@ -90,8 +90,6 @@ static inline void diag_bc(const char* level, const char* fmt, ...) {
 
 // ---------- slot table ----------
 #define SLOT_CAP    4096
-#define PER_KW_CAP  32
-
 struct Slot {
     uint64_t    rva;
     char        image[32];
@@ -119,6 +117,7 @@ static std::atomic<bool> g_install_running{false};
 static std::atomic<bool> g_disc_anogs_done{false};
 static std::atomic<bool> g_disc_st_done{false};
 static std::atomic<int>  g_count_got{0};
+static std::atomic<int>  g_count_inline{0};
 static std::atomic<int>  g_count_skipped{0};
 
 // ---------- hex ----------
@@ -138,6 +137,16 @@ static bool hex2bytes_sized(const char* hex, uint8_t* out, size_t out_size) {
         if (i % 2 == 0) out[i/2]  = (uint8_t)(v << 4);
         else            out[i/2] |= v;
     }
+    return true;
+}
+
+// ---------- ARM64 encoders ----------
+static bool encode_ldr_lit_ret(uint8_t out[16], uint64_t target) {
+    uint32_t ldr = 0x58000000u | (2u << 5) | 0u;
+    uint32_t ret = 0xD65F03C0u;
+    memcpy(out + 0, &ldr, 4);
+    memcpy(out + 4, &ret, 4);
+    memcpy(out + 8, &target, 8);
     return true;
 }
 
@@ -220,16 +229,7 @@ static bool ptr_readable_safe(const void* p, size_t len) {
     return true;
 }
 
-// ---------- GOT stub decoder (fixed) ----------
-// Two patterns handled:
-//   Pattern A (anogs):       NOP ; LDR x16/x17, literal ; BR x16/x17
-//   Pattern B (ShadowTracker): ADRP x16/x17, page ; LDR x16/x17, [x16/x17, #off] ; BR x16/x17
-// Returns the address holding the 8-byte function pointer (GOT slot or literal),
-// or 0 on mismatch.
-//
-// CRITICAL FIX: BR Xn encoding is 0xD61F0000 | (Rn << 5), Rn lives in bits 9-5,
-// bits 4-0 are always 00000. v14's check `(i2 & 0x1F) != adrp_rd` was wrong —
-// it compared against 0 and failed every time.
+// ---------- GOT stub decoder ----------
 static uint64_t decode_stub_got(uint64_t stub_va) {
     if (!ptr_readable_safe((void*)stub_va, 12)) return 0;
     uint32_t i0, i1, i2;
@@ -237,12 +237,9 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
     memcpy(&i1, (void*)(stub_va + 4), 4);
     memcpy(&i2, (void*)(stub_va + 8), 4);
 
-    // === Pattern A: NOP + LDR literal + BR (anogs) ===
     if (i0 == 0xD503201Fu && (i1 & 0xFF000000u) == 0x58000000u) {
         uint32_t ldr_rt = i1 & 0x1Fu;
         if (ldr_rt != 16u && ldr_rt != 17u) return 0;
-
-        // BR x{ldr_rt}: encoding 0xD61F0000 | (Rn << 5)
         if ((i2 & 0xFFFFFC1Fu) != 0xD61F0000u) return 0;
         if (((i2 >> 5) & 0x1Fu) != ldr_rt) return 0;
 
@@ -250,9 +247,8 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
         if (imm19 & (1LL << 18)) imm19 |= ~((1LL << 19) - 1);
         uint64_t ldr_pc = stub_va + 4;
         uint64_t target;
-        if (imm19 >= 0) {
-            target = ldr_pc + ((uint64_t)imm19 << 2);
-        } else {
+        if (imm19 >= 0) target = ldr_pc + ((uint64_t)imm19 << 2);
+        else {
             uint64_t mag = (uint64_t)(-imm19) << 2;
             if (ldr_pc < mag) return 0;
             target = ldr_pc - mag;
@@ -261,7 +257,6 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
         return target;
     }
 
-    // === Pattern B: ADRP + LDR + BR (ShadowTrackerExtra) ===
     if ((i0 & 0x9F000000u) != 0x90000000u) return 0;
     uint32_t adrp_rd = i0 & 0x1Fu;
     if (adrp_rd != 16u && adrp_rd != 17u) return 0;
@@ -286,14 +281,13 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
     if (((i1 >> 5) & 0x1Fu) != adrp_rd) return 0;
     uint64_t off = ((i1 >> 10) & 0xFFFu) << 3;
 
-    // BR Rn — Rn lives in bits 9-5
     if ((i2 & 0xFFFFFC1Fu) != 0xD61F0000u) return 0;
     if (((i2 >> 5) & 0x1Fu) != adrp_rd) return 0;
 
     return page + off;
 }
 
-// ---------- GOT patch (save/restore original protection) ----------
+// ---------- GOT patch ----------
 static bool patch_got(void* got_slot, void* new_fn) {
     if (!got_slot || !new_fn) return false;
     if (((uintptr_t)got_slot & 7) != 0) return false;
@@ -302,7 +296,6 @@ static bool patch_got(void* got_slot, void* new_fn) {
     uintptr_t ps = (uintptr_t)vm_page_size;
     uintptr_t page_start = (uintptr_t)got_slot & ~(ps - 1);
 
-    // Query original protection — restore after write, don't hardcode RW→R.
     vm_address_t raddr = (vm_address_t)page_start;
     vm_size_t rsize = 0;
     mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
@@ -315,7 +308,6 @@ static bool patch_got(void* got_slot, void* new_fn) {
     if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
     if (kr == KERN_SUCCESS && rsize > 0) orig_prot = info.protection;
 
-    // Make writable — COW for __DATA_CONST on iOS 15+
     kr = vm_protect(mach_task_self(), page_start, ps, false,
                     VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) return false;
@@ -324,6 +316,98 @@ static bool patch_got(void* got_slot, void* new_fn) {
 
     vm_protect(mach_task_self(), page_start, ps, false, orig_prot);
     return true;
+}
+
+// ---------- inline patch ----------
+static bool patch_live_bytes(void* target, const char* patch_hex) {
+    if (!target || !patch_hex) return false;
+    if (((uintptr_t)target & 3) != 0) return false;
+
+    size_t hex_len = strlen(patch_hex);
+    if (hex_len == 0 || (hex_len % 2) != 0) return false;
+    size_t n = hex_len / 2;
+    if (n != 4 && n != 8) return false;
+
+    alignas(8) uint8_t bytes[8] = {0};
+    if (!hex2bytes_sized(patch_hex, bytes, sizeof(bytes))) return false;
+    if (!ptr_readable_safe(target, n)) return false;
+
+    uintptr_t addr = (uintptr_t)target;
+    uintptr_t ps = (uintptr_t)vm_page_size;
+    uintptr_t page_start = addr & ~(ps - 1);
+    uintptr_t end = 0;
+    if (__builtin_add_overflow(addr, (uintptr_t)n, &end)) return false;
+    size_t span = ((end - page_start) + ps - 1) & ~(ps - 1);
+
+    kern_return_t kr = vm_protect(mach_task_self(), page_start, span, false,
+                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) return false;
+
+    if (n == 8 && (((uintptr_t)target & 7) == 0)) {
+        uint64_t v; memcpy(&v, bytes, 8);
+        __atomic_store_n((uint64_t*)target, v, __ATOMIC_RELEASE);
+    } else if (n == 8) {
+        uint32_t hi; memcpy(&hi, bytes + 4, 4);
+        __atomic_store_n((uint32_t*)target + 1, hi, __ATOMIC_RELEASE);
+        uint32_t lo; memcpy(&lo, bytes, 4);
+        __atomic_store_n((uint32_t*)target,     lo, __ATOMIC_RELEASE);
+    } else {
+        uint32_t v; memcpy(&v, bytes, 4);
+        __atomic_store_n((uint32_t*)target, v, __ATOMIC_RELEASE);
+    }
+
+    sys_icache_invalidate(target, n);
+    __builtin_arm_isb(0xf);
+    vm_protect(mach_task_self(), page_start, span, false,
+               VM_PROT_READ | VM_PROT_EXECUTE);
+
+    return memcmp(target, bytes, n) == 0;
+}
+
+static bool patch_live_ptr(void* target, void* return_ptr, uint32_t avail) {
+    if (!target || !return_ptr) return false;
+    if (((uintptr_t)target & 3) != 0) return false;
+    if (((uintptr_t)return_ptr & 7) != 0) return false;
+    if (avail < 16) return false;
+
+    uint8_t bytes[16] = {0};
+    if (!encode_ldr_lit_ret(bytes, (uint64_t)(uintptr_t)return_ptr)) return false;
+    if (!ptr_readable_safe(target, 16)) return false;
+
+    uintptr_t addr = (uintptr_t)target;
+    uintptr_t ps = (uintptr_t)vm_page_size;
+    uintptr_t page_start = addr & ~(ps - 1);
+    uintptr_t end = 0;
+    if (__builtin_add_overflow(addr, (uintptr_t)16, &end)) return false;
+    size_t span = ((end - page_start) + ps - 1) & ~(ps - 1);
+
+    kern_return_t kr = vm_protect(mach_task_self(), page_start, span, false,
+                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) return false;
+
+    uint32_t ret_i, ldr_i;
+    memcpy(&ret_i, bytes + 4, 4);
+    memcpy(&ldr_i, bytes + 0, 4);
+    __atomic_store_n((uint32_t*)target + 1, ret_i, __ATOMIC_RELEASE);
+
+    if ((((uintptr_t)target + 8) & 7) == 0) {
+        uint64_t lit; memcpy(&lit, bytes + 8, 8);
+        __atomic_store_n((uint64_t*)((uint8_t*)target + 8), lit, __ATOMIC_RELEASE);
+    } else {
+        uint32_t lit_lo, lit_hi;
+        memcpy(&lit_lo, bytes + 8, 4); memcpy(&lit_hi, bytes + 12, 4);
+        __atomic_store_n((uint32_t*)((uint8_t*)target + 8),  lit_hi, __ATOMIC_RELEASE);
+        __atomic_store_n((uint32_t*)((uint8_t*)target + 12), lit_lo, __ATOMIC_RELEASE);
+    }
+
+    __atomic_store_n((uint32_t*)target, ldr_i, __ATOMIC_RELEASE);
+
+    sys_icache_invalidate(target, 16);
+    __builtin_arm_isb(0xf);
+    vm_protect(mach_task_self(), page_start, span, false,
+               VM_PROT_READ | VM_PROT_EXECUTE);
+
+    return memcmp(target, bytes, 16) == 0;
 }
 
 // ---------- ImageInfo + Mach-O ----------
@@ -411,7 +495,7 @@ static bool get_image_info(void* header, ImageInfo* out) {
     const struct mach_header_64* hdr = (const struct mach_header_64*)header;
     if (hdr->magic != MH_MAGIC_64) return false;
 
-    struct img_scan_ctx ctx = {0};
+    struct img_scan_ctx ctx = {};
     if (!walk_load_commands(hdr, img_scan_cb, &ctx)) return false;
     if (!ctx.found_base) return false;
 
@@ -590,7 +674,7 @@ static bool load_macho_from_image(const ImageInfo* info, MachO* m) {
     m->base_vmaddr = info->base_vmaddr;
     m->slide = info->slide;
 
-    struct macho_scan_ctx ctx = {0};
+    struct macho_scan_ctx ctx = {};
     ctx.m = m;
     if (!walk_load_commands(info->hdr, macho_scan_cb, &ctx)) return false;
 
@@ -650,6 +734,24 @@ static bool load_macho_from_image(const ImageInfo* info, MachO* m) {
         }
     }
     return m->text_size > 0;
+}
+
+static uint64_t macho_symtab_lookup(const MachO* m, const char* sym_name) {
+    if (!m || !m->syms || !m->strs || !sym_name) return 0;
+    if (m->nsyms == 0 || m->strsize == 0) return 0;
+    for (uint32_t i = 0; i < m->nsyms; i++) {
+        uint32_t strx = m->syms[i].n_un.n_strx;
+        if (strx == 0 || strx >= m->strsize) continue;
+        if ((m->syms[i].n_type & N_TYPE) != N_SECT) continue;
+        if (strcmp(m->strs + strx, sym_name) != 0) continue;
+        uint64_t n_value = m->syms[i].n_value;
+        if (n_value == 0) continue;
+        if (n_value < m->base_vmaddr) continue;
+        uint64_t rva = n_value - m->base_vmaddr;
+        if ((rva & 3ULL) != 0) continue;
+        return rva;
+    }
+    return 0;
 }
 
 static uint64_t mem_stub_for(const MachO* m, const char* sym_name, uint32_t* out_size) {
@@ -815,10 +917,59 @@ static const char* kImportNames[] = {
     "_getmntinfo", "_proc_regionfilename", "_dladdr",
 };
 
-// ---------- discovery ----------
+// ============================================================
+// ANO SDK dual-path add helper
+//   Path A: stub (import from another dylib) → GOT patch
+//   Path B: symtab (local definition) → inline patch
+// Both run independently. If both exist (weak symbol edge case),
+// both endpoints are patched.
+// ============================================================
+static void add_ano_sdk_slots_from_macho(const MachO* m,
+                                         const char* image_tag,
+                                         int* out_stub, int* out_sym) {
+    int stub_cnt = 0;
+    int sym_cnt  = 0;
+
+    for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames); i++) {
+        const char* name = kAnoSDKNames[i];
+        bool ptr_return = is_ptr_return_name(name);
+
+        // --- Path A: stub ---
+        uint32_t stub_sz = 0;
+        uint64_t sva = mem_stub_for(m, name, &stub_sz);
+        if (sva) {
+            const char* patch = ptr_return
+                ? NULL
+                : ((stub_sz >= 8) ? PATCH_ZERO : PATCH_RET);
+            if (add_slot(sva - m->base_vmaddr, image_tag, name,
+                         patch, stub_sz, true)) {
+                stub_cnt++;
+            }
+        }
+
+        // --- Path B: symtab (independent) ---
+        uint64_t rva = macho_symtab_lookup(m, name);
+        if (rva) {
+            // Inline patch: PATCH_ZERO (8B movz x0,#0; ret) for non-ptr.
+            // sz=16 means plenty of room; for ptr_return, patch_live_ptr
+            // needs 16B (ldr + ret + literal).
+            const char* patch = ptr_return ? NULL : PATCH_ZERO;
+            if (add_slot(rva, image_tag, name, patch, 16, false)) {
+                sym_cnt++;
+            }
+        }
+    }
+
+    if (out_stub) *out_stub = stub_cnt;
+    if (out_sym)  *out_sym  = sym_cnt;
+}
+
+// ---------- discovery: anogs ----------
 static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
-    int stub_hits = 0;
+    int stub_hits = 0, sdk_stub = 0, sdk_sym = 0;
     (void)info;
+
+    // 1) crypto/import stubs
     for (size_t i = 0; i < ARRAYSIZE(kStubSymbols); i++) {
         uint32_t stub_sz = 0;
         uint64_t sva = mem_stub_for(m, kStubSymbols[i], &stub_sz);
@@ -837,12 +988,22 @@ static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
             stub_hits++;
         }
     }
-    HUDLog('I', "anogs discovery: %d stub (slots=%d ovf=%d)",
-           stub_hits, g_slot_n, g_slot_overflow);
-    diag_bc("INF", "anogs discovery: %d stubs, slots=%d", stub_hits, g_slot_n);
+
+    // 2) AnoSDK — dual path (stub + symtab)
+    add_ano_sdk_slots_from_macho(m, "anogs", &sdk_stub, &sdk_sym);
+
+    HUDLog('I', "anogs: crypto_stub=%d SDK_stub=%d SDK_sym=%d (slots=%d ovf=%d)",
+           stub_hits, sdk_stub, sdk_sym, g_slot_n, g_slot_overflow);
+    diag_bc("INF", "anogs: crypto=%d sdk_stub=%d sdk_sym=%d",
+            stub_hits, sdk_stub, sdk_sym);
 }
 
+// ---------- discovery: ShadowTrackerExtra ----------
 static void discover_st_live(void) {
+    int sdk_stub = 0, sdk_sym = 0;
+    int st_imports = 0;
+
+    // 1) Every non-system image: import stubs
     uint32_t img_count = _dyld_image_count();
     for (uint32_t j = 0; j < img_count; j++) {
         const char* p = _dyld_get_image_name(j);
@@ -856,22 +1017,30 @@ static void discover_st_live(void) {
             for (int k = 0; k < n; k++) {
                 const char* patch = (sizes[k] >= 8) ? PATCH_ZERO : PATCH_RET;
                 add_slot(rvas[k], base, kImportNames[i], patch, sizes[k], true);
+                st_imports++;
             }
         }
     }
-    for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames); i++) {
-        uint64_t rvas[8];
-        uint32_t sizes[8] = {0};
-        int n = runtime_stub_rvas("ShadowTrackerExtra", kAnoSDKNames[i], rvas, sizes, 8);
-        for (int k = 0; k < n; k++) {
-            const char* patch = is_ptr_return_name(kAnoSDKNames[i])
-                ? NULL
-                : ((sizes[k] >= 8) ? PATCH_ZERO : PATCH_RET);
-            add_slot(rvas[k], "ShadowTrackerExtra", kAnoSDKNames[i], patch, sizes[k], true);
+
+    // 2) ShadowTrackerExtra: AnoSDK — dual path
+    uint8_t uuid[16] = {0};
+    void* hdr = find_loaded_image("ShadowTrackerExtra", uuid);
+    if (hdr) {
+        ImageInfo info;
+        if (get_image_info(hdr, &info)) {
+            MachO st_macho;
+            if (load_macho_from_image(&info, &st_macho)) {
+                strlcpy(st_macho.image_name, "ShadowTrackerExtra", sizeof(st_macho.image_name));
+                add_ano_sdk_slots_from_macho(&st_macho, "ShadowTrackerExtra",
+                                              &sdk_stub, &sdk_sym);
+            }
         }
     }
-    HUDLog('I', "ST discovery: slots=%d ovf=%d", g_slot_n, g_slot_overflow);
-    diag_bc("INF", "ST discovery: slots=%d", g_slot_n);
+
+    HUDLog('I', "ST: imports=%d SDK_stub=%d SDK_sym=%d (slots=%d ovf=%d)",
+           st_imports, sdk_stub, sdk_sym, g_slot_n, g_slot_overflow);
+    diag_bc("INF", "ST: imports=%d sdk_stub=%d sdk_sym=%d",
+            st_imports, sdk_stub, sdk_sym);
 }
 
 // ---------- select fake by tag ----------
@@ -886,7 +1055,7 @@ static void* pick_fake(const Slot& s) {
     return (void*)&ano_fake_return_zero;
 }
 
-// ---------- install — GOT patching + diagnostics ----------
+// ---------- install ----------
 static void install_all(void) {
     CrashDiag_EnsureThreadAltStack();
     CrashDiag_SetPhase("install_start");
@@ -949,22 +1118,50 @@ static void install_all(void) {
 
             if (!exec) {
                 g_slots[i].done = true; g_slots[i].failed = true;
-                HUDLog('E', "NOEXEC [%s] 0x%llx [%s]", g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
-                diag_bc("ERR", "NOEXEC [%s] 0x%llx [%s]", g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
-                continue;
-            }
-
-            if (!g_slots[i].is_stub) {
-                g_slots[i].done = true;
-                g_slots[i].failed = false;
-                g_count_skipped.fetch_add(1);
-                HUDLog('I', "SKIP_TEXT [%s] 0x%llx [%s]",
+                HUDLog('E', "NOEXEC [%s] 0x%llx [%s]",
                        g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
-                diag_bc("INF", "SKIP_TEXT [%s] 0x%llx [%s]",
+                diag_bc("ERR", "NOEXEC [%s] 0x%llx [%s]",
                         g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
                 continue;
             }
 
+            // === INLINE PATH ===
+            if (!g_slots[i].is_stub) {
+                if (!ptr_readable_safe(target, 4)) {
+                    g_slots[i].done = true; g_slots[i].failed = true;
+                    HUDLog('E', "UNMAP [%s] 0x%llx [%s]",
+                           g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
+                    continue;
+                }
+                bool ok;
+                const char* method;
+                if (g_slots[i].patch == NULL) {
+                    ok = patch_live_ptr(target, (void*)&ano_sdk_report_stub,
+                                        g_slots[i].stub_size ? g_slots[i].stub_size : 16);
+                    method = "inline_ptr";
+                } else {
+                    ok = patch_live_bytes(target, g_slots[i].patch);
+                    method = "inline_zero";
+                }
+                if (ok) {
+                    g_slots[i].done = true;
+                    g_count_inline.fetch_add(1);
+                    HUDLog('O', "INLINE_PATCH [%s] 0x%llx [%s] -> %s",
+                           g_slots[i].image, g_slots[i].rva, g_slots[i].tag, method);
+                    diag_bc("OK", "INLINE_PATCH [%s] 0x%llx [%s] -> %s",
+                            g_slots[i].image, g_slots[i].rva, g_slots[i].tag, method);
+                } else {
+                    g_slots[i].done = true; g_slots[i].failed = true;
+                    HUDLog('E', "INLINE_FAIL [%s] 0x%llx [%s] avail=%u",
+                           g_slots[i].image, g_slots[i].rva, g_slots[i].tag,
+                           g_slots[i].stub_size);
+                    diag_bc("ERR", "INLINE_FAIL [%s] 0x%llx [%s]",
+                            g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
+                }
+                continue;
+            }
+
+            // === GOT PATH ===
             uint64_t stub_va = (uint64_t)(uintptr_t)target;
             uint64_t got_slot = decode_stub_got(stub_va);
             if (!got_slot) {
@@ -988,10 +1185,10 @@ static void install_all(void) {
                 g_slots[i].done = true;
                 g_count_got.fetch_add(1);
                 const char* fn_name =
-                    (new_fn == (void*)&ano_fake_vm_read)              ? "vm_read" :
-                    (new_fn == (void*)&ano_fake_vm_read_overwrite)    ? "vm_read_overwrite" :
-                    (new_fn == (void*)&ano_fake_get_report_data)      ? "get_report_data" :
-                                                                         "return_zero";
+                    (new_fn == (void*)&ano_fake_vm_read)           ? "vm_read" :
+                    (new_fn == (void*)&ano_fake_vm_read_overwrite) ? "vm_read_overwrite" :
+                    (new_fn == (void*)&ano_fake_get_report_data)   ? "get_report_data" :
+                                                                     "return_zero";
                 HUDLog('O', "GOT_PATCH [%s] stub=0x%llx got=0x%llx [%s] -> %s",
                        g_slots[i].image, stub_va, got_slot, g_slots[i].tag, fn_name);
                 diag_bc("OK", "GOT_PATCH [%s] stub=0x%llx [%s] -> %s",
@@ -1052,10 +1249,10 @@ static void install_all(void) {
                final_ok, final_fail, final_pend);
     }
 
-    HUDLog('I', "===== GOT=%d skipped_text=%d =====",
-           g_count_got.load(), g_count_skipped.load());
-    diag_bc("INF", "install_all done: GOT=%d skipped=%d",
-            g_count_got.load(), g_count_skipped.load());
+    HUDLog('I', "===== GOT=%d inline=%d skipped=%d =====",
+           g_count_got.load(), g_count_inline.load(), g_count_skipped.load());
+    diag_bc("INF", "install_all done: GOT=%d inline=%d skipped=%d",
+            g_count_got.load(), g_count_inline.load(), g_count_skipped.load());
 
     CrashDiag_SetPhase("done");
 }
@@ -1065,6 +1262,7 @@ static void reset_install_state(void) {
     g_disc_anogs_done.store(false, std::memory_order_release);
     g_disc_st_done.store(false, std::memory_order_release);
     g_count_got.store(0, std::memory_order_release);
+    g_count_inline.store(0, std::memory_order_release);
     g_count_skipped.store(0, std::memory_order_release);
     pthread_mutex_lock(&g_slots_lock);
     for (int i = 0; i < g_slot_n; i++) {
