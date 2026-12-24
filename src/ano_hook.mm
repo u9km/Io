@@ -2,12 +2,13 @@
 // [v24] SDK tracking applied to pick_fake + per-SDK fakes.
 // [v24.callsite-off] ALL callsite patches disabled:
 //   - patch_st_callsites_direct() uses absolute addresses (broken under ASLR —
-//     log shows ST_CS patched 3 wrong BLs → crash after ~10s)
+//     log showed ST_CS patched 3 wrong BLs → crash after ~10s)
 //   - scan_st_callsites() not called either (would skip GOT fakes → no logging)
 //   SDK is disabled via GOT fakes only (ST → stub → GOT → fake → return 0/-1/ptr)
 //   plus anogs batch patches (anogs internal calls → body patch).
-//
-// Base: v23 (batch inline patching + GOT + per-image discovery).
+// [v24.defs] Local CD_SDK_ID_* definitions — the v25 crash_diagnostics.h
+//   declares CrashDiag_RecordSDKCall but does not export the CD_SDK_ID_*
+//   macros. Guarded by #ifndef so a future header addition is a no-op.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -15,6 +16,31 @@
 #include "chacha20.h"
 #include "enc_offsets.h"
 #include "enc_st_offsets.h"
+
+// [v24.defs] Local SDK IDs — must match crash_diagnostics.mm's internal numbering
+#ifndef CD_SDK_ID_GETREPORTDATA
+#define CD_SDK_ID_GETREPORTDATA       1   // _AnoSDKGetReportData
+#define CD_SDK_ID_GETREPORTDATA2      2   // _AnoSDKGetReportData2
+#define CD_SDK_ID_GETREPORTDATA3      3   // _AnoSDKGetReportData3
+#define CD_SDK_ID_GETREPORTDATA4      4   // _AnoSDKGetReportData4
+#define CD_SDK_ID_ONRECVSIG           5   // _AnoSDKOnRecvSignature
+#define CD_SDK_ID_DELREPORTDATA       6   // _AnoSDKDelReportData
+#define CD_SDK_ID_DELREPORTDATA3      7   // _AnoSDKDelReportData3
+#define CD_SDK_ID_DELREPORTDATA4      8   // _AnoSDKDelReportData4
+#define CD_SDK_ID_SETUSERINFO         9   // _AnoSDKSetUserInfo
+#define CD_SDK_ID_SETUSERINFOLIC      10  // _AnoSDKSetUserInfoWithLicense
+#define CD_SDK_ID_ONPAUSE             11  // _AnoSDKOnPause
+#define CD_SDK_ID_ONRESUME            12  // _AnoSDKOnResume
+#define CD_SDK_ID_REGINFO             13  // _AnoSDKRegistInfoListener
+#define CD_SDK_ID_FREE                14  // _AnoSDKFree
+#define CD_SDK_ID_INIT                15  // _AnoSDKInit
+#define CD_SDK_ID_INITEX              16  // _AnoSDKInitEx
+#define CD_SDK_ID_ONRECVDATA          17  // _AnoSDKOnRecvData
+#define CD_SDK_ID_IOCTL               18  // _AnoSDKIoctl
+#define CD_SDK_ID_IOCTLOLD            19  // _AnoSDKIoctlOld
+#define CD_SDK_ID_VMREAD              20  // _vm_read
+#define CD_SDK_ID_VMREADOW            21  // _vm_read_overwrite
+#endif
 
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
@@ -1229,16 +1255,6 @@ static bool install_page_batch(void) {
     diag_bc("INF", "batch done: batches=%d patched=%d", n_batches, patched);
     return patched > 0;
 }
-
-// ============================================================
-// [v24] callsite patches DISABLED — see header comment
-// ============================================================
-// patch_st_callsites_direct() and scan_st_callsites() are removed:
-//   - direct table: absolute addresses break under ASLR (crash at ~10s)
-//   - scan:           would skip GOT fakes (no logging → total_calls=0)
-// GOT fakes + anogs batch patches are sufficient to disable SDK.
-// If you need callsite patching later, generate RVAs (relative to ST base)
-// instead of absolute addresses.
 
 // ---------- install ----------
 static void install_all(void) {
