@@ -1,24 +1,22 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v18
-// Fixes over v17 (each annotated in-line with [v18.fixN]):
-//   fix1: decrypt_known — known14 uses PATCH_ZERO (8B), not PATCH_RET (4B)
-//         → resolves #0019 INLINE_FAIL avail=4
-//   fix2: find_loaded_image returns the FIRST match deterministically; uuid
-//         becomes an explicit out-param (never a filter, never a swap)
-//   fix3: Slot carries discovered_uuid + discovered_hdr; install_all checks
-//         the live header against the discovered one before patching
-//         → kills the UNMAP cascade (#0042..#0054)
-//   fix4: patch_live_bytes / patch_live_ptr save & restore orig_prot
-//         (were forcing RX unconditionally, clobbering R/RW/RWX pages)
-//   fix5: patch_live_ptr — literal 8-byte write was byte-swapped on 4-aligned
-//         targets (lit_hi@+8, lit_lo@+12). Corrected: lit_lo@+8, lit_hi@+12.
-//         → resolves #0036..#0039 INLINE_FAIL (all 4 ptr returns)
-//   fix6: macho_symtab_lookup verifies the symbol lies in an executable
-//         segment (N_SECT alone is not enough — data sections also match)
-//   fix7: UNMAP diagnostic now records vm_region_64's answer (kr, raddr,
-//         rsize, prot) so a remaining UNMAP self-explains
+// ano_hook.mm — iOS arm64 non-jailbroken — v19
+// Fixes over v18 (each annotated with [v19.fixN]):
+//   fix1: query_prot — fall back to max_protection when protection==0
+//         (iOS XOM reports prot=0 on __TEXT; v18 restored to 0 → page VM_PROT_NONE
+//          → entire SDK page went UNMAP after DelReportData INLINE_FAIL)
+//   fix2: patch_live_bytes — verify memcmp BEFORE restore, restore WITH
+//         VM_PROT_COPY (v18 restored to orig_prot without COPY → write lost,
+//         memcmp read the shared backing store → false INLINE_FAIL)
+//   fix3: patch_live_ptr — same pattern as fix2
+//   fix4: install_page_batch — collect all inline slots per page, one
+//         vm_protect(RWC|COPY) per page, write all, verify all, one restore
+//         (avoids repeated COW break on the same page — 19 slots on one page
+//          in anogs is the root of the UNMAP cascade; 1 COW break is enough)
+//   fix5: g_batch_done flag — batch runs once after both discoveries
+//   fix6: richer diagnostics — INL_memcmp/PTR_memcmp print got/want
+//         so a residual failure self-explains in the log
 //
-// Unchanged behavior: dual-image discovery, dual-path (stub + symtab)
-// independent endpoints, dedup by (rva, image), crash diag breadcrumbs.
+// Unchanged from v18: dual-image dual-path discovery, dedup by (rva, image),
+// UUID drift detection, GOT patching, known14 with PATCH_ZERO.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -53,18 +51,14 @@ static uint8_t g_safe_report[4096] __attribute__((aligned(16))) = {0};
 
 extern "C" void* ano_fake_get_report_data(void* out_size) {
     uintptr_t p = (uintptr_t)out_size;
-    if (p > 0x100000 && p < 0x7000000000ULL) {
-        *(size_t*)out_size = 0;
-    }
+    if (p > 0x100000 && p < 0x7000000000ULL) *(size_t*)out_size = 0;
     return g_safe_report;
 }
 
 extern "C" void* ano_sdk_report_stub(void* a0, void* a1, void* a2, void* a3) {
     (void)a1; (void)a2; (void)a3;
     uintptr_t p = (uintptr_t)a0;
-    if (p > 0x100000 && p < 0x7000000000ULL) {
-        *(size_t*)a0 = 0;
-    }
+    if (p > 0x100000 && p < 0x7000000000ULL) *(size_t*)a0 = 0;
     return g_safe_report;
 }
 
@@ -109,7 +103,6 @@ struct Slot {
     bool        is_stub;
     bool        done;
     bool        failed;
-    // [v18.fix3] identity of the image the slot was discovered in.
     uint8_t     discovered_uuid[16];
     const void* discovered_hdr;
 };
@@ -129,6 +122,7 @@ static std::atomic<install_state_t> g_install_state{INSTALL_NONE};
 static std::atomic<bool> g_install_running{false};
 static std::atomic<bool> g_disc_anogs_done{false};
 static std::atomic<bool> g_disc_st_done{false};
+static std::atomic<bool> g_batch_done{false};   // [v19.fix5]
 static std::atomic<int>  g_count_got{0};
 static std::atomic<int>  g_count_inline{0};
 static std::atomic<int>  g_count_skipped{0};
@@ -163,7 +157,7 @@ static bool encode_ldr_lit_ret(uint8_t out[16], uint64_t target) {
     return true;
 }
 
-// ---------- slot helpers ----------
+// ---------- slot helper ----------
 static int add_slot_ex(uint64_t rva, const char* image, const char* tag,
                        const char* patch, uint32_t stub_size, bool is_stub,
                        const uint8_t discovered_uuid[16], const void* discovered_hdr) {
@@ -203,7 +197,6 @@ static int add_slot_ex(uint64_t rva, const char* image, const char* tag,
     return added;
 }
 
-// ---------- [v18.fix1] known14 -> PATCH_ZERO ----------
 static void decrypt_known(void) {
     if (kOffsetsCount == 0 || kOffsetsCount > 4096) return;
     size_t bytes = (size_t)kOffsetsCount * sizeof(uint32_t);
@@ -212,7 +205,6 @@ static void decrypt_known(void) {
     memcpy(known, kEncOffsets, bytes);
     chacha20_xor((uint8_t*)known, bytes, kOffsetsKey, kOffsetsNonce);
     for (uint32_t i = 0; i < kOffsetsCount; i++) {
-        // [v18.fix1] non-ptr inline always 8B movz+ret.
         add_slot_ex(known[i], "anogs", "known14", PATCH_ZERO, 8, false,
                     nullptr, nullptr);
     }
@@ -248,6 +240,25 @@ static bool ptr_readable_safe(const void* p, size_t len) {
         cur = rend;
     }
     return true;
+}
+
+// ---------- [v19.fix1] query_prot with max_protection fallback ----------
+static vm_prot_t query_prot(uintptr_t page_start, size_t span) {
+    vm_address_t raddr = (vm_address_t)page_start;
+    vm_size_t rsize = 0;
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    vm_region_basic_info_data_64_t info = {};
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64(mach_task_self(), &raddr, &rsize,
+                                     VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
+                                     &cnt, &obj);
+    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+    (void)span;
+    if (kr != KERN_SUCCESS || rsize == 0) return VM_PROT_READ | VM_PROT_EXECUTE;
+    vm_prot_t p = info.protection;
+    if (p == 0) p = info.max_protection;
+    if (p == 0) p = VM_PROT_READ | VM_PROT_EXECUTE;
+    return p;
 }
 
 // ---------- GOT stub decoder ----------
@@ -308,25 +319,6 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
     return page + off;
 }
 
-// ---------- query orig protection ----------
-static vm_prot_t query_prot(uintptr_t page_start, size_t span) {
-    vm_prot_t orig = VM_PROT_READ | VM_PROT_EXECUTE;
-    vm_address_t raddr = (vm_address_t)page_start;
-    vm_size_t rsize = 0;
-    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
-    vm_region_basic_info_data_64_t info;
-    mach_port_t obj = MACH_PORT_NULL;
-    kern_return_t kr = vm_region_64(mach_task_self(), &raddr, &rsize,
-                                     VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
-                                     &cnt, &obj);
-    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-    if (kr == KERN_SUCCESS && rsize > 0 && (vm_address_t)page_start >= raddr) {
-        orig = info.protection;
-    }
-    (void)span;
-    return orig;
-}
-
 // ---------- GOT patch ----------
 static bool patch_got(void* got_slot, void* new_fn) {
     if (!got_slot || !new_fn) return false;
@@ -347,7 +339,7 @@ static bool patch_got(void* got_slot, void* new_fn) {
     return true;
 }
 
-// ---------- inline bytes patch [v18.fix4] ----------
+// ---------- [v19.fix2, fix6] inline bytes patch (fallback) ----------
 static bool patch_live_bytes(void* target, const char* patch_hex) {
     if (!target || !patch_hex) return false;
     if (((uintptr_t)target & 3) != 0) return false;
@@ -368,40 +360,53 @@ static bool patch_live_bytes(void* target, const char* patch_hex) {
     if (__builtin_add_overflow(addr, (uintptr_t)n, &end)) return false;
     size_t span = ((end - page_start) + ps - 1) & ~(ps - 1);
 
-    // [v18.fix4] preserve original protection.
     vm_prot_t orig_prot = query_prot(page_start, span);
 
     kern_return_t kr = vm_protect(mach_task_self(), page_start, span, false,
                                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) return false;
+    if (kr != KERN_SUCCESS) {
+        HUDLog('E', "INL_protect fail kr=%d target=0x%llx", (int)kr,
+               (unsigned long long)addr);
+        return false;
+    }
 
     if (n == 8 && (((uintptr_t)target & 7) == 0)) {
         uint64_t v; memcpy(&v, bytes, 8);
         __atomic_store_n((uint64_t*)target, v, __ATOMIC_RELEASE);
     } else if (n == 8) {
-        // 4-aligned only: write lo half then hi half (little-endian order).
-        uint32_t lo; memcpy(&lo, bytes, 4);
+        uint32_t lo, hi;
+        memcpy(&lo, bytes, 4); memcpy(&hi, bytes + 4, 4);
         __atomic_store_n((uint32_t*)target,     lo, __ATOMIC_RELEASE);
-        uint32_t hi; memcpy(&hi, bytes + 4, 4);
         __atomic_store_n((uint32_t*)target + 1, hi, __ATOMIC_RELEASE);
     } else {
         uint32_t v; memcpy(&v, bytes, 4);
         __atomic_store_n((uint32_t*)target, v, __ATOMIC_RELEASE);
     }
 
+    bool ok_memcmp = (memcmp(target, bytes, n) == 0);
+
     sys_icache_invalidate(target, n);
     __builtin_arm_isb(0xf);
 
-    kern_return_t k2 = vm_protect(mach_task_self(), page_start, span, false, orig_prot);
+    // restore WITH COPY so the private page survives
+    kern_return_t k2 = vm_protect(mach_task_self(), page_start, span, false,
+                                   orig_prot | VM_PROT_COPY);
     if (k2 != KERN_SUCCESS) {
-        // restore failed — page is left writable. Log, continue.
-        diag_bc("ERR", "restore_prot fail kr=%d orig=%x", (int)k2, (unsigned)orig_prot);
+        HUDLog('E', "INL_restore fail kr=%d orig=0x%x", (int)k2, (unsigned)orig_prot);
     }
 
-    return memcmp(target, bytes, n) == 0;
+    if (!ok_memcmp) {
+        uint32_t got[2] = {0}, want[2] = {0};
+        memcpy(got,  target, n <= 8 ? n : 8);
+        memcpy(want, bytes,  n <= 8 ? n : 8);
+        HUDLog('E', "INL_memcmp target=0x%llx n=%zu got=%08x%08x want=%08x%08x",
+               (unsigned long long)addr, n, got[1], got[0], want[1], want[0]);
+        return false;
+    }
+    return true;
 }
 
-// ---------- inline ptr patch [v18.fix4, fix5] ----------
+// ---------- [v19.fix3, fix6] inline ptr patch (fallback) ----------
 static bool patch_live_ptr(void* target, void* return_ptr, uint32_t avail) {
     if (!target || !return_ptr) return false;
     if (((uintptr_t)target & 3) != 0) return false;
@@ -419,42 +424,54 @@ static bool patch_live_ptr(void* target, void* return_ptr, uint32_t avail) {
     if (__builtin_add_overflow(addr, (uintptr_t)16, &end)) return false;
     size_t span = ((end - page_start) + ps - 1) & ~(ps - 1);
 
-    // [v18.fix4] preserve original protection.
     vm_prot_t orig_prot = query_prot(page_start, span);
 
     kern_return_t kr = vm_protect(mach_task_self(), page_start, span, false,
                                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) return false;
+    if (kr != KERN_SUCCESS) {
+        HUDLog('E', "PTR_protect fail kr=%d target=0x%llx", (int)kr,
+               (unsigned long long)addr);
+        return false;
+    }
 
-    // Write instructions first (bytes 0..7), then literal (bytes 8..15).
-    uint32_t ret_i, ldr_i;
-    memcpy(&ret_i, bytes + 4, 4);
-    memcpy(&ldr_i, bytes + 0, 4);
-    __atomic_store_n((uint32_t*)target + 1, ret_i, __ATOMIC_RELEASE);
+    uint32_t ldr, ret;
+    memcpy(&ldr, bytes, 4);
+    memcpy(&ret, bytes + 4, 4);
+    __atomic_store_n((uint32_t*)((uint8_t*)target + 4), ret, __ATOMIC_RELEASE);
 
     if ((((uintptr_t)target + 8) & 7) == 0) {
         uint64_t lit; memcpy(&lit, bytes + 8, 8);
         __atomic_store_n((uint64_t*)((uint8_t*)target + 8), lit, __ATOMIC_RELEASE);
     } else {
-        // [v18.fix5] little-endian: lo@+8, hi@+12 (v17 had these swapped).
-        uint32_t lit_lo, lit_hi;
-        memcpy(&lit_lo, bytes + 8, 4);
-        memcpy(&lit_hi, bytes + 12, 4);
-        __atomic_store_n((uint32_t*)((uint8_t*)target + 8),  lit_lo, __ATOMIC_RELEASE);
-        __atomic_store_n((uint32_t*)((uint8_t*)target + 12), lit_hi, __ATOMIC_RELEASE);
+        uint32_t lo, hi;
+        memcpy(&lo, bytes + 8, 4); memcpy(&hi, bytes + 12, 4);
+        __atomic_store_n((uint32_t*)((uint8_t*)target + 8),  lo, __ATOMIC_RELEASE);
+        __atomic_store_n((uint32_t*)((uint8_t*)target + 12), hi, __ATOMIC_RELEASE);
     }
 
-    __atomic_store_n((uint32_t*)target, ldr_i, __ATOMIC_RELEASE);
+    __atomic_store_n((uint32_t*)target, ldr, __ATOMIC_RELEASE);
+
+    bool ok_memcmp = (memcmp(target, bytes, 16) == 0);
 
     sys_icache_invalidate(target, 16);
     __builtin_arm_isb(0xf);
 
-    kern_return_t k2 = vm_protect(mach_task_self(), page_start, span, false, orig_prot);
+    kern_return_t k2 = vm_protect(mach_task_self(), page_start, span, false,
+                                   orig_prot | VM_PROT_COPY);
     if (k2 != KERN_SUCCESS) {
-        diag_bc("ERR", "restore_prot fail kr=%d orig=%x", (int)k2, (unsigned)orig_prot);
+        HUDLog('E', "PTR_restore fail kr=%d orig=0x%x", (int)k2, (unsigned)orig_prot);
     }
 
-    return memcmp(target, bytes, 16) == 0;
+    if (!ok_memcmp) {
+        uint32_t got[4] = {0}, want[4] = {0};
+        memcpy(got,  target, 16);
+        memcpy(want, bytes,  16);
+        HUDLog('E', "PTR_memcmp target=0x%llx got=%08x%08x%08x%08x want=%08x%08x%08x%08x",
+               (unsigned long long)addr, got[3], got[2], got[1], got[0],
+               want[3], want[2], want[1], want[0]);
+        return false;
+    }
+    return true;
 }
 
 // ---------- ImageInfo + Mach-O ----------
@@ -584,7 +601,6 @@ static bool get_image_uuid(const struct mach_header_64* hdr, uint8_t out[16]) {
     return true;
 }
 
-// [v18.fix2] deterministic first match; uuid is a pure out-param.
 static void* find_loaded_image(const char* name, uint8_t uuid[16]) {
     if (!name || !name[0]) { if (uuid) memset(uuid, 0, 16); return NULL; }
     size_t nlen = strlen(name);
@@ -659,7 +675,6 @@ struct MachO {
     const uint32_t* indirect;
     uint32_t nindirect;
     StubSec stubs[4]; int n_stubs;
-    // [v18.fix3] identity carried with the MachO view
     uint8_t  uuid[16];
     bool     has_uuid;
 };
@@ -784,7 +799,6 @@ static bool load_macho_from_image(const ImageInfo* info, MachO* m) {
     return m->text_size > 0;
 }
 
-// [v18.fix6] verify symbol is in an executable segment before returning its RVA.
 static uint64_t macho_symtab_lookup(const MachO* m, const char* sym_name) {
     if (!m || !m->syms || !m->strs || !sym_name) return 0;
     if (m->nsyms == 0 || m->strsize == 0) return 0;
@@ -803,7 +817,6 @@ static uint64_t macho_symtab_lookup(const MachO* m, const char* sym_name) {
         uint64_t rva = n_value - m->base_vmaddr;
         if ((rva & 3ULL) != 0) continue;
 
-        // verify symbol lands in an executable segment
         const struct load_command* lc = (const struct load_command*)(hdr + 1);
         uint64_t off = sizeof(struct mach_header_64);
         uint64_t cmds_end = sizeof(struct mach_header_64) + hdr->sizeofcmds;
@@ -997,9 +1010,7 @@ static const char* kImportNames[] = {
     "_getmntinfo", "_proc_regionfilename", "_dladdr",
 };
 
-// ============================================================
-// ANO SDK dual-path add helper (v18: carries uuid + hdr)
-// ============================================================
+// ---------- ANO SDK dual-path add helper ----------
 static void add_ano_sdk_slots_from_macho(const MachO* m,
                                          const char* image_tag,
                                          const void* image_hdr,
@@ -1012,7 +1023,6 @@ static void add_ano_sdk_slots_from_macho(const MachO* m,
         const char* name = kAnoSDKNames[i];
         bool ptr_return = is_ptr_return_name(name);
 
-        // Path A: stub
         uint32_t stub_sz = 0;
         uint64_t sva = mem_stub_for(m, name, &stub_sz);
         if (sva) {
@@ -1025,7 +1035,6 @@ static void add_ano_sdk_slots_from_macho(const MachO* m,
             }
         }
 
-        // Path B: symtab (independent)
         uint64_t rva = macho_symtab_lookup(m, name);
         if (rva) {
             const char* patch = ptr_return ? NULL : PATCH_ZERO;
@@ -1086,7 +1095,6 @@ static void discover_st_live(void) {
         if (!p || strncmp(p, "/usr/lib/", 9) == 0 || strncmp(p, "/System/", 8) == 0) continue;
         const char* base = strrchr(p, '/');
         base = base ? base + 1 : p;
-        // per-image uuid for the slot identity
         uint8_t uuid[16] = {0};
         const void* hdr_ptr = _dyld_get_image_header(j);
         bool have_uuid = false;
@@ -1138,6 +1146,164 @@ static void* pick_fake(const Slot& s) {
     return (void*)&ano_fake_return_zero;
 }
 
+// ---------- [v19.fix4] batch-per-page inline patching ----------
+static bool install_page_batch(void) {
+    struct PB {
+        uintptr_t page_start;
+        size_t    span;
+        vm_prot_t orig;
+        int       slots[64];
+        void*     targets[64];
+        int       n;
+    };
+    struct PB batches[128];
+    int n_batches = 0;
+
+    uintptr_t ps = (uintptr_t)vm_page_size;
+
+    pthread_mutex_lock(&g_slots_lock);
+    for (int i = 0; i < g_slot_n; i++) {
+        Slot* s = &g_slots[i];
+        if (s->done || s->is_stub) continue;
+
+        uint8_t uuid[16] = {0};
+        void* header = find_loaded_image(s->image, uuid);
+        if (!header) continue;
+
+        bool has_uuid = false;
+        for (int b = 0; b < 16; b++) if (s->discovered_uuid[b]) { has_uuid = true; break; }
+        if (has_uuid && memcmp(uuid, s->discovered_uuid, 16) != 0) continue;
+
+        ImageInfo info;
+        if (!get_image_info(header, &info)) continue;
+        bool exec = false;
+        void* target = rva_to_live(&info, s->rva, &exec, nullptr);
+        if (!target || !exec) continue;
+
+        size_t need = s->patch ? strlen(s->patch) / 2 : 16;
+        if (need == 0) need = 4;
+        uintptr_t t = (uintptr_t)target;
+
+        // slot must not straddle a page boundary
+        if (((t & (ps - 1)) + need) > ps) continue;
+        if (!ptr_readable_safe(target, need)) continue;
+
+        uintptr_t page = t & ~(ps - 1);
+        int bi = -1;
+        for (int b = 0; b < n_batches; b++) {
+            if (batches[b].page_start == page) { bi = b; break; }
+        }
+        if (bi < 0 && n_batches < 128) {
+            bi = n_batches++;
+            batches[bi].page_start = page;
+            batches[bi].span = ps;
+            batches[bi].orig = query_prot(page, ps);
+            batches[bi].n = 0;
+        }
+        if (bi < 0 || batches[bi].n >= 64) continue;
+        int k = batches[bi].n++;
+        batches[bi].slots[k] = i;
+        batches[bi].targets[k] = target;
+    }
+    pthread_mutex_unlock(&g_slots_lock);
+
+    int patched = 0;
+    for (int b = 0; b < n_batches; b++) {
+        struct PB* B = &batches[b];
+        if (B->n == 0) continue;
+
+        vm_prot_t prot = B->orig;
+        if (prot == 0) prot = VM_PROT_READ | VM_PROT_EXECUTE;
+
+        kern_return_t kr = vm_protect(mach_task_self(), B->page_start, B->span,
+                                       false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+        if (kr != KERN_SUCCESS) {
+            HUDLog('E', "BATCH_PROTECT fail kr=%d page=0x%llx",
+                   (int)kr, (unsigned long long)B->page_start);
+            for (int k = 0; k < B->n; k++) {
+                Slot* s = &g_slots[B->slots[k]];
+                s->done = true; s->failed = true;
+            }
+            continue;
+        }
+
+        for (int k = 0; k < B->n; k++) {
+            int idx = B->slots[k];
+            Slot* s = &g_slots[idx];
+            void* target = B->targets[k];
+            bool ok = false;
+            const char* method = "";
+
+            if (s->patch == NULL) {
+                uint8_t bytes[16] = {0};
+                encode_ldr_lit_ret(bytes, (uint64_t)(uintptr_t)&ano_sdk_report_stub);
+                uint32_t ldr, ret; uint64_t lit;
+                memcpy(&ldr, bytes, 4);
+                memcpy(&ret, bytes + 4, 4);
+                memcpy(&lit, bytes + 8, 8);
+                __atomic_store_n((uint32_t*)((uint8_t*)target + 4), ret, __ATOMIC_RELEASE);
+                if ((((uintptr_t)target + 8) & 7) == 0) {
+                    __atomic_store_n((uint64_t*)((uint8_t*)target + 8), lit, __ATOMIC_RELEASE);
+                } else {
+                    uint32_t lo = (uint32_t)lit, hi = (uint32_t)(lit >> 32);
+                    __atomic_store_n((uint32_t*)((uint8_t*)target + 8),  lo, __ATOMIC_RELEASE);
+                    __atomic_store_n((uint32_t*)((uint8_t*)target + 12), hi, __ATOMIC_RELEASE);
+                }
+                __atomic_store_n((uint32_t*)target, ldr, __ATOMIC_RELEASE);
+                ok = (memcmp(target, bytes, 16) == 0);
+                method = "batch_ptr";
+            } else {
+                size_t nb = strlen(s->patch) / 2;
+                uint8_t bytes[8] = {0};
+                hex2bytes_sized(s->patch, bytes, 8);
+                if (nb == 8 && (((uintptr_t)target & 7) == 0)) {
+                    uint64_t v; memcpy(&v, bytes, 8);
+                    __atomic_store_n((uint64_t*)target, v, __ATOMIC_RELEASE);
+                } else if (nb == 8) {
+                    uint32_t lo, hi;
+                    memcpy(&lo, bytes, 4); memcpy(&hi, bytes + 4, 4);
+                    __atomic_store_n((uint32_t*)target, lo, __ATOMIC_RELEASE);
+                    __atomic_store_n((uint32_t*)target + 1, hi, __ATOMIC_RELEASE);
+                } else {
+                    uint32_t v; memcpy(&v, bytes, 4);
+                    __atomic_store_n((uint32_t*)target, v, __ATOMIC_RELEASE);
+                }
+                ok = (memcmp(target, bytes, nb) == 0);
+                method = "batch_zero";
+            }
+
+            if (ok) {
+                s->done = true;
+                g_count_inline.fetch_add(1);
+                patched++;
+                HUDLog('O', "BATCH_INLINE [%s] 0x%llx [%s] -> %s",
+                       s->image, s->rva, s->tag, method);
+                diag_bc("OK", "BATCH_INLINE [%s] 0x%llx [%s] -> %s",
+                        s->image, s->rva, s->tag, method);
+            } else {
+                s->done = true; s->failed = true;
+                HUDLog('E', "BATCH_INLINE_FAIL [%s] 0x%llx [%s]",
+                       s->image, s->rva, s->tag);
+                diag_bc("ERR", "BATCH_INLINE_FAIL [%s] 0x%llx [%s]",
+                        s->image, s->rva, s->tag);
+            }
+        }
+
+        sys_icache_invalidate((void*)B->page_start, B->span);
+        __builtin_arm_isb(0xf);
+
+        kern_return_t k2 = vm_protect(mach_task_self(), B->page_start, B->span,
+                                       false, prot | VM_PROT_COPY);
+        if (k2 != KERN_SUCCESS) {
+            HUDLog('E', "BATCH_RESTORE fail kr=%d orig=0x%x", (int)k2, (unsigned)prot);
+        }
+    }
+
+    HUDLog('I', "batch done: batches=%d patched=%d", n_batches, patched);
+    diag_bc("INF", "batch done: batches=%d patched=%d", n_batches, patched);
+    return patched > 0;
+}
+
 // ---------- install ----------
 static void install_all(void) {
     CrashDiag_EnsureThreadAltStack();
@@ -1182,33 +1348,41 @@ static void install_all(void) {
             }
         }
 
+        // [v19.fix5] run batch once after both discoveries complete
+        bool both_disc = g_disc_anogs_done.load(std::memory_order_acquire) &&
+                         g_disc_st_done.load(std::memory_order_acquire);
+        if (both_disc && !g_batch_done.load(std::memory_order_acquire)) {
+            CrashDiag_SetPhase("batch_patching");
+            install_page_batch();
+            g_batch_done.store(true, std::memory_order_release);
+        }
+
         CrashDiag_SetPhase("patching");
 
         pthread_mutex_lock(&g_slots_lock);
         for (int i = 0; i < g_slot_n; i++) {
             if (g_slots[i].done) continue;
+            // inline slots are handled by install_page_batch; skip here
+            if (!g_slots[i].is_stub) continue;
 
             uint8_t uuid[16] = {0};
             void* header = find_loaded_image(g_slots[i].image, uuid);
             if (!header) continue;
 
-            // [v18.fix3] verify the image is the one the slot was discovered in.
             bool slot_has_uuid = false;
             for (int b = 0; b < 16; b++) {
                 if (g_slots[i].discovered_uuid[b] != 0) { slot_has_uuid = true; break; }
             }
             if (slot_has_uuid && memcmp(uuid, g_slots[i].discovered_uuid, 16) != 0) {
-                HUDLog('W', "UUID_DRIFT [%s] 0x%llx [%s] — forcing re-discovery",
+                HUDLog('W', "UUID_DRIFT [%s] 0x%llx [%s]",
                        g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
                 diag_bc("WRN", "UUID_DRIFT [%s] 0x%llx [%s]",
                         g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
-                // wipe discovery state so next round rediscovers against the live image
                 if (strcmp(g_slots[i].image, "anogs") == 0) {
                     g_disc_anogs_done.store(false, std::memory_order_release);
                 } else if (strcmp(g_slots[i].image, "ShadowTrackerExtra") == 0) {
                     g_disc_st_done.store(false, std::memory_order_release);
                 }
-                // leave slot pending — next round will re-run this slot against new discovery
                 continue;
             }
 
@@ -1228,60 +1402,7 @@ static void install_all(void) {
                 continue;
             }
 
-            // === INLINE PATH ===
-            if (!g_slots[i].is_stub) {
-                if (!ptr_readable_safe(target, 4)) {
-                    // [v18.fix7] richer UNMAP diagnostic
-                    vm_address_t raddr = (vm_address_t)target;
-                    vm_size_t rsize = 0;
-                    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
-                    vm_region_basic_info_data_64_t rinfo;
-                    mach_port_t obj = MACH_PORT_NULL;
-                    kern_return_t kr = vm_region_64(mach_task_self(), &raddr, &rsize,
-                                                     VM_REGION_BASIC_INFO_64,
-                                                     (vm_region_info_t)&rinfo, &cnt, &obj);
-                    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-                    g_slots[i].done = true; g_slots[i].failed = true;
-                    HUDLog('E', "UNMAP [%s] 0x%llx [%s] kr=%d rstart=0x%llx rsize=0x%llx prot=0x%x",
-                           g_slots[i].image, g_slots[i].rva, g_slots[i].tag,
-                           (int)kr,
-                           (unsigned long long)(kr == KERN_SUCCESS ? (uint64_t)raddr : 0),
-                           (unsigned long long)rsize,
-                           (unsigned)(kr == KERN_SUCCESS ? rinfo.protection : 0));
-                    diag_bc("ERR", "UNMAP [%s] 0x%llx [%s] kr=%d prot=0x%x",
-                            g_slots[i].image, g_slots[i].rva, g_slots[i].tag,
-                            (int)kr, (unsigned)(kr == KERN_SUCCESS ? rinfo.protection : 0));
-                    continue;
-                }
-                bool ok;
-                const char* method;
-                if (g_slots[i].patch == NULL) {
-                    ok = patch_live_ptr(target, (void*)&ano_sdk_report_stub,
-                                        g_slots[i].stub_size ? g_slots[i].stub_size : 16);
-                    method = "inline_ptr";
-                } else {
-                    ok = patch_live_bytes(target, g_slots[i].patch);
-                    method = "inline_zero";
-                }
-                if (ok) {
-                    g_slots[i].done = true;
-                    g_count_inline.fetch_add(1);
-                    HUDLog('O', "INLINE_PATCH [%s] 0x%llx [%s] -> %s",
-                           g_slots[i].image, g_slots[i].rva, g_slots[i].tag, method);
-                    diag_bc("OK", "INLINE_PATCH [%s] 0x%llx [%s] -> %s",
-                            g_slots[i].image, g_slots[i].rva, g_slots[i].tag, method);
-                } else {
-                    g_slots[i].done = true; g_slots[i].failed = true;
-                    HUDLog('E', "INLINE_FAIL [%s] 0x%llx [%s] avail=%u",
-                           g_slots[i].image, g_slots[i].rva, g_slots[i].tag,
-                           g_slots[i].stub_size);
-                    diag_bc("ERR", "INLINE_FAIL [%s] 0x%llx [%s]",
-                            g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
-                }
-                continue;
-            }
-
-            // === GOT PATH ===
+            // GOT path
             uint64_t stub_va = (uint64_t)(uintptr_t)target;
             uint64_t got_slot = decode_stub_got(stub_va);
             if (!got_slot) {
@@ -1334,16 +1455,17 @@ static void install_all(void) {
 
         if (done_ok != last_ok || done_fail != last_fail || pending != last_pend) {
             if (round < 5 || round % 20 == 0) {
-                HUDLog('I', "round %d: ok=%d fail=%d pending=%d anogs=%d st=%d",
+                HUDLog('I', "round %d: ok=%d fail=%d pending=%d anogs=%d st=%d batch=%d",
                        round, done_ok, done_fail, pending,
                        g_disc_anogs_done.load() ? 1 : 0,
-                       g_disc_st_done.load() ? 1 : 0);
+                       g_disc_st_done.load() ? 1 : 0,
+                       g_batch_done.load() ? 1 : 0);
             }
             last_ok = done_ok; last_fail = done_fail; last_pend = pending;
         }
 
-        bool both_disc = g_disc_anogs_done.load(std::memory_order_acquire) &&
-                         g_disc_st_done.load(std::memory_order_acquire);
+        both_disc = g_disc_anogs_done.load(std::memory_order_acquire) &&
+                    g_disc_st_done.load(std::memory_order_acquire);
         if (pending == 0 && both_disc) {
             install_state_t st;
             if (done_fail == 0 && done_ok > 0) st = INSTALL_COMPLETE;
@@ -1381,6 +1503,7 @@ static void install_all(void) {
 static void reset_install_state(void) {
     g_disc_anogs_done.store(false, std::memory_order_release);
     g_disc_st_done.store(false, std::memory_order_release);
+    g_batch_done.store(false, std::memory_order_release);
     g_count_got.store(0, std::memory_order_release);
     g_count_inline.store(0, std::memory_order_release);
     g_count_skipped.store(0, std::memory_order_release);
