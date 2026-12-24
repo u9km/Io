@@ -1,14 +1,15 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v14 GOT patching + CrashDiag integration
-// Fixes over v13:
-//   [1] decode_stub_got: BR encoding was 0xD61F0200 (invalid) → 0xD61F0000|Rn.
-//       Also accepts x16 OR x17 (linker uses both scratch regs).
-//   [2] SKIP_TEXT no longer counted as fail (failed=false).
-//       DECODE_FAIL now logs the actual instructions for pattern diagnosis.
-//   [3] install_state_t logic: COMPLETE when ok>0 && fail==0, PARTIAL otherwise.
-//
-// Crash root cause from log: CD_L2 detected thread-suspend cycles → CrashSight kill.
-// Fix: patch GOT (__DATA_CONST.__la_symbol_ptr) — data page, 8-byte atomic,
-//      NO thread suspension, NO __TEXT modification.
+// ano_hook.mm — iOS arm64 non-jailbroken — v15 GOT patching + CrashDiag
+// Fixes over v14:
+//   [1] decode_stub_got: BR Rn is at bits 9-5, not 4-0 (v14 checked wrong bits
+//       → all 28 stubs hit DECODE_FAIL → GOT=0).
+//   [2] Pattern A: NOP + LDR x16/x17, literal + BR (anogs uses this, ST uses ADRP).
+//   [3] ano_fake_get_report_data(void* out_size) now zeroes *out_size — v14's
+//       no-arg version returned a stale value → caller saw non-zero size.
+//   [4] ano_fake_vm_read / ano_fake_vm_read_overwrite — proper KERN_SUCCESS
+//       with zeroed buffer (was returning-zero generic that corrupted output
+//       pointers).
+//   [5] patch_got saves original page prot via vm_region_64 and restores it
+//       instead of hardcoding VM_PROT_READ.
 
 #import <Foundation/Foundation.h>
 #import "PatchNonJB.h"
@@ -43,8 +44,36 @@ extern "C" uint64_t ano_fake_return_zero(void) {
 
 static uint8_t g_safe_report[4096] __attribute__((aligned(16))) = {0};
 
-extern "C" void* ano_fake_get_report_data(void) {
+// Takes out_size pointer, zeroes *out_size when safe, returns empty buffer.
+// An SDK caller that reads *out_size sees 0 → no report data → SDK thinks
+// there is nothing to upload.
+extern "C" void* ano_fake_get_report_data(void* out_size) {
+    uintptr_t p = (uintptr_t)out_size;
+    if (p > 0x100000 && p < 0x7000000000ULL) {
+        *(size_t*)out_size = 0;
+    }
     return g_safe_report;
+}
+
+// vm_read fake — returns KERN_SUCCESS with a zeroed buffer.
+// Anti-cheat treats "vm_read failed" as suspicious; success-with-garbage
+// is less noticed than a hard failure.
+extern "C" int ano_fake_vm_read(uint32_t task, uintptr_t addr, size_t size,
+                                 uintptr_t* out_data, uint32_t* out_cnt) {
+    if (size == 0 || size > 65536) return 5;   // KERN_FAILURE
+    void* buf = calloc(1, size);
+    if (!buf) return 5;
+    if (out_data) *out_data = (uintptr_t)buf;
+    if (out_cnt)  *out_cnt  = (uint32_t)size;
+    return 0;   // KERN_SUCCESS
+}
+
+extern "C" int ano_fake_vm_read_overwrite(uint32_t task, uintptr_t addr, size_t size,
+                                           uintptr_t buffer, uintptr_t* out_size) {
+    if (size == 0 || size > 65536) return 5;
+    if (buffer) memset((void*)buffer, 0, size);
+    if (out_size) *out_size = size;
+    return 0;
 }
 
 // ---------- diagnostics helpers ----------
@@ -191,10 +220,16 @@ static bool ptr_readable_safe(const void* p, size_t len) {
     return true;
 }
 
-// ---------- GOT stub decoder ----------
-// Decodes: adrp xR, page ; ldr xR, [xR, #off] ; br xR  (12-byte __stubs)
-// R can be x16 (ip0) or x17 (ip1) — linkers use both.
-// Returns GOT slot address, or 0 if the stub doesn't match.
+// ---------- GOT stub decoder (fixed) ----------
+// Two patterns handled:
+//   Pattern A (anogs):       NOP ; LDR x16/x17, literal ; BR x16/x17
+//   Pattern B (ShadowTracker): ADRP x16/x17, page ; LDR x16/x17, [x16/x17, #off] ; BR x16/x17
+// Returns the address holding the 8-byte function pointer (GOT slot or literal),
+// or 0 on mismatch.
+//
+// CRITICAL FIX: BR Xn encoding is 0xD61F0000 | (Rn << 5), Rn lives in bits 9-5,
+// bits 4-0 are always 00000. v14's check `(i2 & 0x1F) != adrp_rd` was wrong —
+// it compared against 0 and failed every time.
 static uint64_t decode_stub_got(uint64_t stub_va) {
     if (!ptr_readable_safe((void*)stub_va, 12)) return 0;
     uint32_t i0, i1, i2;
@@ -202,7 +237,31 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
     memcpy(&i1, (void*)(stub_va + 4), 4);
     memcpy(&i2, (void*)(stub_va + 8), 4);
 
-    // ADRP xR, page — R = x16 or x17
+    // === Pattern A: NOP + LDR literal + BR (anogs) ===
+    if (i0 == 0xD503201Fu && (i1 & 0xFF000000u) == 0x58000000u) {
+        uint32_t ldr_rt = i1 & 0x1Fu;
+        if (ldr_rt != 16u && ldr_rt != 17u) return 0;
+
+        // BR x{ldr_rt}: encoding 0xD61F0000 | (Rn << 5)
+        if ((i2 & 0xFFFFFC1Fu) != 0xD61F0000u) return 0;
+        if (((i2 >> 5) & 0x1Fu) != ldr_rt) return 0;
+
+        int64_t imm19 = (int64_t)((i1 >> 5) & 0x7FFFFu);
+        if (imm19 & (1LL << 18)) imm19 |= ~((1LL << 19) - 1);
+        uint64_t ldr_pc = stub_va + 4;
+        uint64_t target;
+        if (imm19 >= 0) {
+            target = ldr_pc + ((uint64_t)imm19 << 2);
+        } else {
+            uint64_t mag = (uint64_t)(-imm19) << 2;
+            if (ldr_pc < mag) return 0;
+            target = ldr_pc - mag;
+        }
+        if (!ptr_readable_safe((void*)target, 8)) return 0;
+        return target;
+    }
+
+    // === Pattern B: ADRP + LDR + BR (ShadowTrackerExtra) ===
     if ((i0 & 0x9F000000u) != 0x90000000u) return 0;
     uint32_t adrp_rd = i0 & 0x1Fu;
     if (adrp_rd != 16u && adrp_rd != 17u) return 0;
@@ -222,20 +281,19 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
         page = pc_page - mag;
     }
 
-    // LDR xR, [xR, #off] — Rt == Rn == adrp_rd
     if ((i1 & 0xFFC00000u) != 0xF9400000u) return 0;
     if ((i1 & 0x1Fu) != adrp_rd) return 0;
     if (((i1 >> 5) & 0x1Fu) != adrp_rd) return 0;
     uint64_t off = ((i1 >> 10) & 0xFFFu) << 3;
 
-    // BR xR — encoding: 0xD61F0000 | Rn
+    // BR Rn — Rn lives in bits 9-5
     if ((i2 & 0xFFFFFC1Fu) != 0xD61F0000u) return 0;
-    if ((i2 & 0x1Fu) != adrp_rd) return 0;
+    if (((i2 >> 5) & 0x1Fu) != adrp_rd) return 0;
 
     return page + off;
 }
 
-// ---------- GOT patch ----------
+// ---------- GOT patch (save/restore original protection) ----------
 static bool patch_got(void* got_slot, void* new_fn) {
     if (!got_slot || !new_fn) return false;
     if (((uintptr_t)got_slot & 7) != 0) return false;
@@ -244,17 +302,27 @@ static bool patch_got(void* got_slot, void* new_fn) {
     uintptr_t ps = (uintptr_t)vm_page_size;
     uintptr_t page_start = (uintptr_t)got_slot & ~(ps - 1);
 
-    kern_return_t kr = vm_protect(mach_task_self(), page_start, ps, false,
-                                   VM_PROT_READ | VM_PROT_WRITE);
-    if (kr != KERN_SUCCESS) {
-        kr = vm_protect(mach_task_self(), page_start, ps, false,
-                        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    }
+    // Query original protection — restore after write, don't hardcode RW→R.
+    vm_address_t raddr = (vm_address_t)page_start;
+    vm_size_t rsize = 0;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    vm_region_basic_info_data_64_t info;
+    mach_port_t obj = MACH_PORT_NULL;
+    vm_prot_t orig_prot = VM_PROT_READ;
+    kern_return_t kr = vm_region_64(mach_task_self(), &raddr, &rsize,
+                                     VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
+                                     &count, &obj);
+    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+    if (kr == KERN_SUCCESS && rsize > 0) orig_prot = info.protection;
+
+    // Make writable — COW for __DATA_CONST on iOS 15+
+    kr = vm_protect(mach_task_self(), page_start, ps, false,
+                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) return false;
 
     __atomic_store_n((uint64_t*)got_slot, (uint64_t)(uintptr_t)new_fn, __ATOMIC_RELEASE);
 
-    vm_protect(mach_task_self(), page_start, ps, false, VM_PROT_READ);
+    vm_protect(mach_task_self(), page_start, ps, false, orig_prot);
     return true;
 }
 
@@ -806,9 +874,20 @@ static void discover_st_live(void) {
     diag_bc("INF", "ST discovery: slots=%d", g_slot_n);
 }
 
+// ---------- select fake by tag ----------
+static void* pick_fake(const Slot& s) {
+    const char* tag = s.tag;
+    if (strcmp(tag, "_vm_read") == 0)
+        return (void*)&ano_fake_vm_read;
+    if (strcmp(tag, "_vm_read_overwrite") == 0)
+        return (void*)&ano_fake_vm_read_overwrite;
+    if (s.patch == NULL)
+        return (void*)&ano_fake_get_report_data;
+    return (void*)&ano_fake_return_zero;
+}
+
 // ---------- install — GOT patching + diagnostics ----------
 static void install_all(void) {
-    // === CrashDiag integration: pre-flight ===
     CrashDiag_EnsureThreadAltStack();
     CrashDiag_SetPhase("install_start");
     CrashDiag_InspectRuntimeHandlers("pre_patch");
@@ -822,7 +901,6 @@ static void install_all(void) {
     bool drained = false;
 
     for (int round = 0; round < 600; round++) {
-        // === Discovery phase ===
         if (!g_disc_anogs_done.load(std::memory_order_acquire)) {
             CrashDiag_SetPhase("discover_anogs");
             uint8_t uuid[16] = {0};
@@ -878,7 +956,7 @@ static void install_all(void) {
 
             if (!g_slots[i].is_stub) {
                 g_slots[i].done = true;
-                g_slots[i].failed = false;   // تخطٍّ مقصود — ليس فشلاً
+                g_slots[i].failed = false;
                 g_count_skipped.fetch_add(1);
                 HUDLog('I', "SKIP_TEXT [%s] 0x%llx [%s]",
                        g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
@@ -904,19 +982,20 @@ static void install_all(void) {
                 continue;
             }
 
-            void* new_fn = (g_slots[i].patch == NULL)
-                ? (void*)&ano_fake_get_report_data
-                : (void*)&ano_fake_return_zero;
-
+            void* new_fn = pick_fake(g_slots[i]);
             bool ok = patch_got((void*)got_slot, new_fn);
             if (ok) {
                 g_slots[i].done = true;
                 g_count_got.fetch_add(1);
+                const char* fn_name =
+                    (new_fn == (void*)&ano_fake_vm_read)              ? "vm_read" :
+                    (new_fn == (void*)&ano_fake_vm_read_overwrite)    ? "vm_read_overwrite" :
+                    (new_fn == (void*)&ano_fake_get_report_data)      ? "get_report_data" :
+                                                                         "return_zero";
                 HUDLog('O', "GOT_PATCH [%s] stub=0x%llx got=0x%llx [%s] -> %s",
-                       g_slots[i].image, stub_va, got_slot, g_slots[i].tag,
-                       (g_slots[i].patch == NULL) ? "get_report_data" : "return_zero");
-                diag_bc("OK", "GOT_PATCH [%s] stub=0x%llx [%s]",
-                        g_slots[i].image, stub_va, g_slots[i].tag);
+                       g_slots[i].image, stub_va, got_slot, g_slots[i].tag, fn_name);
+                diag_bc("OK", "GOT_PATCH [%s] stub=0x%llx [%s] -> %s",
+                        g_slots[i].image, stub_va, g_slots[i].tag, fn_name);
             } else {
                 g_slots[i].done = true; g_slots[i].failed = true;
                 HUDLog('E', "GOT_FAIL [%s] stub=0x%llx got=0x%llx [%s]",
