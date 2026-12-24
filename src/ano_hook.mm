@@ -1,16 +1,22 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v19-S
-// Base: v19 (works, no crash).
-// Single change over v19:
-//   [st.movret] add_ano_sdk_slots_from_macho — when image_tag == "ShadowTrackerExtra",
-//     every ST SDK stub slot is added with is_stub=false + PATCH_ZERO.
-//     That puts the stub on the inline batch path — the stub itself becomes
-//     `movz x0,#0 ; ret`. ST does BL stub → mov+ret → returns 0. anogs is
-//     never reached from ST for those calls.
-//   anogs path unchanged: SDK via symtab → PATCH_ZERO (non-ptr) / PATCH=NULL
-//     (ptr-return → ldr_lit_ret → ano_sdk_report_stub). No anogs behavior
-//     change vs v19.
-//   Everything else is byte-identical to v19: known14 PATCH_ZERO, GOT for
-//     crypto/import stubs, batch-per-page, UUID drift, discovery, log format.
+// ano_hook.mm — iOS arm64 non-jailbroken — v19
+// Fixes over v18 (each annotated with [v19.fixN]):
+//   fix1: query_prot — fall back to max_protection when protection==0
+//         (iOS XOM reports prot=0 on __TEXT; v18 restored to 0 → page VM_PROT_NONE
+//          → entire SDK page went UNMAP after DelReportData INLINE_FAIL)
+//   fix2: patch_live_bytes — verify memcmp BEFORE restore, restore WITH
+//         VM_PROT_COPY (v18 restored to orig_prot without COPY → write lost,
+//         memcmp read the shared backing store → false INLINE_FAIL)
+//   fix3: patch_live_ptr — same pattern as fix2
+//   fix4: install_page_batch — collect all inline slots per page, one
+//         vm_protect(RWC|COPY) per page, write all, verify all, one restore
+//         (avoids repeated COW break on the same page — 19 slots on one page
+//          in anogs is the root of the UNMAP cascade; 1 COW break is enough)
+//   fix5: g_batch_done flag — batch runs once after both discoveries
+//   fix6: richer diagnostics — INL_memcmp/PTR_memcmp print got/want
+//         so a residual failure self-explains in the log
+//
+// Unchanged from v18: dual-image dual-path discovery, dedup by (rva, image),
+// UUID drift detection, GOT patching, known14 with PATCH_ZERO.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -116,7 +122,7 @@ static std::atomic<install_state_t> g_install_state{INSTALL_NONE};
 static std::atomic<bool> g_install_running{false};
 static std::atomic<bool> g_disc_anogs_done{false};
 static std::atomic<bool> g_disc_st_done{false};
-static std::atomic<bool> g_batch_done{false};
+static std::atomic<bool> g_batch_done{false};   // [v19.fix5]
 static std::atomic<int>  g_count_got{0};
 static std::atomic<int>  g_count_inline{0};
 static std::atomic<int>  g_count_skipped{0};
@@ -236,7 +242,7 @@ static bool ptr_readable_safe(const void* p, size_t len) {
     return true;
 }
 
-// ---------- query_prot with max_protection fallback ----------
+// ---------- [v19.fix1] query_prot with max_protection fallback ----------
 static vm_prot_t query_prot(uintptr_t page_start, size_t span) {
     vm_address_t raddr = (vm_address_t)page_start;
     vm_size_t rsize = 0;
@@ -333,7 +339,7 @@ static bool patch_got(void* got_slot, void* new_fn) {
     return true;
 }
 
-// ---------- fallback inline bytes patch ----------
+// ---------- [v19.fix2, fix6] inline bytes patch (fallback) ----------
 static bool patch_live_bytes(void* target, const char* patch_hex) {
     if (!target || !patch_hex) return false;
     if (((uintptr_t)target & 3) != 0) return false;
@@ -358,7 +364,11 @@ static bool patch_live_bytes(void* target, const char* patch_hex) {
 
     kern_return_t kr = vm_protect(mach_task_self(), page_start, span, false,
                                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) return false;
+    if (kr != KERN_SUCCESS) {
+        HUDLog('E', "INL_protect fail kr=%d target=0x%llx", (int)kr,
+               (unsigned long long)addr);
+        return false;
+    }
 
     if (n == 8 && (((uintptr_t)target & 7) == 0)) {
         uint64_t v; memcpy(&v, bytes, 8);
@@ -378,11 +388,25 @@ static bool patch_live_bytes(void* target, const char* patch_hex) {
     sys_icache_invalidate(target, n);
     __builtin_arm_isb(0xf);
 
-    vm_protect(mach_task_self(), page_start, span, false, orig_prot | VM_PROT_COPY);
-    return ok_memcmp;
+    // restore WITH COPY so the private page survives
+    kern_return_t k2 = vm_protect(mach_task_self(), page_start, span, false,
+                                   orig_prot | VM_PROT_COPY);
+    if (k2 != KERN_SUCCESS) {
+        HUDLog('E', "INL_restore fail kr=%d orig=0x%x", (int)k2, (unsigned)orig_prot);
+    }
+
+    if (!ok_memcmp) {
+        uint32_t got[2] = {0}, want[2] = {0};
+        memcpy(got,  target, n <= 8 ? n : 8);
+        memcpy(want, bytes,  n <= 8 ? n : 8);
+        HUDLog('E', "INL_memcmp target=0x%llx n=%zu got=%08x%08x want=%08x%08x",
+               (unsigned long long)addr, n, got[1], got[0], want[1], want[0]);
+        return false;
+    }
+    return true;
 }
 
-// ---------- fallback inline ptr patch ----------
+// ---------- [v19.fix3, fix6] inline ptr patch (fallback) ----------
 static bool patch_live_ptr(void* target, void* return_ptr, uint32_t avail) {
     if (!target || !return_ptr) return false;
     if (((uintptr_t)target & 3) != 0) return false;
@@ -404,7 +428,11 @@ static bool patch_live_ptr(void* target, void* return_ptr, uint32_t avail) {
 
     kern_return_t kr = vm_protect(mach_task_self(), page_start, span, false,
                                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) return false;
+    if (kr != KERN_SUCCESS) {
+        HUDLog('E', "PTR_protect fail kr=%d target=0x%llx", (int)kr,
+               (unsigned long long)addr);
+        return false;
+    }
 
     uint32_t ldr, ret;
     memcpy(&ldr, bytes, 4);
@@ -428,8 +456,22 @@ static bool patch_live_ptr(void* target, void* return_ptr, uint32_t avail) {
     sys_icache_invalidate(target, 16);
     __builtin_arm_isb(0xf);
 
-    vm_protect(mach_task_self(), page_start, span, false, orig_prot | VM_PROT_COPY);
-    return ok_memcmp;
+    kern_return_t k2 = vm_protect(mach_task_self(), page_start, span, false,
+                                   orig_prot | VM_PROT_COPY);
+    if (k2 != KERN_SUCCESS) {
+        HUDLog('E', "PTR_restore fail kr=%d orig=0x%x", (int)k2, (unsigned)orig_prot);
+    }
+
+    if (!ok_memcmp) {
+        uint32_t got[4] = {0}, want[4] = {0};
+        memcpy(got,  target, 16);
+        memcpy(want, bytes,  16);
+        HUDLog('E', "PTR_memcmp target=0x%llx got=%08x%08x%08x%08x want=%08x%08x%08x%08x",
+               (unsigned long long)addr, got[3], got[2], got[1], got[0],
+               want[3], want[2], want[1], want[0]);
+        return false;
+    }
+    return true;
 }
 
 // ---------- ImageInfo + Mach-O ----------
@@ -969,10 +1011,6 @@ static const char* kImportNames[] = {
 };
 
 // ---------- ANO SDK dual-path add helper ----------
-// [st.movret] ST: every SDK stub becomes PATCH_ZERO inline (is_stub=false)
-//               — the stub the BL lands on turns into movz x0,#0; ret.
-//             anogs: unchanged from v19 — stub path is_stub=true (GOT),
-//                    symtab path PATCH_ZERO or NULL(ptr_ret).
 static void add_ano_sdk_slots_from_macho(const MachO* m,
                                          const char* image_tag,
                                          const void* image_hdr,
@@ -980,7 +1018,6 @@ static void add_ano_sdk_slots_from_macho(const MachO* m,
     int stub_cnt = 0;
     int sym_cnt  = 0;
     const uint8_t* uuid_ptr = m->has_uuid ? m->uuid : nullptr;
-    const bool is_st = (strcmp(image_tag, "ShadowTrackerExtra") == 0);
 
     for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames); i++) {
         const char* name = kAnoSDKNames[i];
@@ -989,24 +1026,12 @@ static void add_ano_sdk_slots_from_macho(const MachO* m,
         uint32_t stub_sz = 0;
         uint64_t sva = mem_stub_for(m, name, &stub_sz);
         if (sva) {
-            if (is_st) {
-                // [st.movret] ST: stub inline → movz x0,#0 ; ret.
-                // is_stub=false puts it on the batch path so the stub
-                // bytes themselves get overwritten.
-                if (add_slot_ex(sva - m->base_vmaddr, image_tag, name,
-                                PATCH_ZERO, stub_sz, false,
-                                uuid_ptr, image_hdr)) {
-                    stub_cnt++;
-                }
-            } else {
-                // anogs: unchanged from v19.
-                const char* patch = ptr_return
-                    ? NULL
-                    : ((stub_sz >= 8) ? PATCH_ZERO : PATCH_RET);
-                if (add_slot_ex(sva - m->base_vmaddr, image_tag, name,
-                                patch, stub_sz, true, uuid_ptr, image_hdr)) {
-                    stub_cnt++;
-                }
+            const char* patch = ptr_return
+                ? NULL
+                : ((stub_sz >= 8) ? PATCH_ZERO : PATCH_RET);
+            if (add_slot_ex(sva - m->base_vmaddr, image_tag, name,
+                            patch, stub_sz, true, uuid_ptr, image_hdr)) {
+                stub_cnt++;
             }
         }
 
@@ -1121,7 +1146,7 @@ static void* pick_fake(const Slot& s) {
     return (void*)&ano_fake_return_zero;
 }
 
-// ---------- batch-per-page inline patching ----------
+// ---------- [v19.fix4] batch-per-page inline patching ----------
 static bool install_page_batch(void) {
     struct PB {
         uintptr_t page_start;
@@ -1159,6 +1184,7 @@ static bool install_page_batch(void) {
         if (need == 0) need = 4;
         uintptr_t t = (uintptr_t)target;
 
+        // slot must not straddle a page boundary
         if (((t & (ps - 1)) + need) > ps) continue;
         if (!ptr_readable_safe(target, need)) continue;
 
@@ -1322,6 +1348,7 @@ static void install_all(void) {
             }
         }
 
+        // [v19.fix5] run batch once after both discoveries complete
         bool both_disc = g_disc_anogs_done.load(std::memory_order_acquire) &&
                          g_disc_st_done.load(std::memory_order_acquire);
         if (both_disc && !g_batch_done.load(std::memory_order_acquire)) {
@@ -1335,6 +1362,7 @@ static void install_all(void) {
         pthread_mutex_lock(&g_slots_lock);
         for (int i = 0; i < g_slot_n; i++) {
             if (g_slots[i].done) continue;
+            // inline slots are handled by install_page_batch; skip here
             if (!g_slots[i].is_stub) continue;
 
             uint8_t uuid[16] = {0};
@@ -1374,6 +1402,7 @@ static void install_all(void) {
                 continue;
             }
 
+            // GOT path
             uint64_t stub_va = (uint64_t)(uintptr_t)target;
             uint64_t got_slot = decode_stub_got(stub_va);
             if (!got_slot) {
