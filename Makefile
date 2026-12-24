@@ -1,7 +1,9 @@
 # ============================================================
 # Makefile — AnoHook.dylib for iOS arm64
 # Builds: PatchNonJB + ano_hook + log_overlay + main
-# Auto-generates: src/enc_offsets.h from tools/gen_offsets.py
+# Auto-generates:
+#   src/enc_offsets.h     from tools/gen_offsets.py
+#   src/enc_st_offsets.h  from tools/gen_st_offsets.py
 # ============================================================
 
 .DELETE_ON_ERROR:
@@ -34,8 +36,8 @@ SRCS := src/PatchNonJB.mm \
         src/ano_hook.mm \
         src/log_overlay.mm \
         src/self_hide.mm \
-		src/crash_diagnostics.mm \
-		src/main.mm
+        src/crash_diagnostics.mm \
+        src/main.mm
 OBJS := $(patsubst src/%.mm,build/obj/%.o,$(SRCS))
 DEPS := $(OBJS:.o=.d)
 
@@ -76,9 +78,12 @@ LD_FLAGS := -target $(TARGET) \
             -lc++ \
             $(if $(filter 0,$(DEBUG)),-Wl,-dead_strip,)
 
-OFFSETS_DEPS := tools/gen_offsets.py
+# ── Offset generator inputs ─────────────────────────────────────
+OFFSETS_DEPS    := tools/gen_offsets.py
+ST_OFFSETS_DEPS := tools/gen_st_offsets.py
 ifeq ($(FORCE_OFFSETS),1)
-  OFFSETS_DEPS += FORCE
+  OFFSETS_DEPS    += FORCE
+  ST_OFFSETS_DEPS += FORCE
 endif
 
 .PHONY: all clean distclean FORCE regen
@@ -88,17 +93,25 @@ all: $(OUT)
 FORCE:
 
 regen:
-	@echo "  REGEN src/enc_offsets.h"
-	$(Q)rm -f src/enc_offsets.h
+	@echo "  REGEN src/enc_offsets.h src/enc_st_offsets.h"
+	$(Q)rm -f src/enc_offsets.h src/enc_st_offsets.h
 	$(Q)$(MAKE) --no-print-directory all
 
+# ── Header generation ───────────────────────────────────────────
 src/enc_offsets.h: $(OFFSETS_DEPS)
 	@mkdir -p $(dir $@)
 	@echo "  GEN $@"
 	$(Q)python3 tools/gen_offsets.py
 
-build/obj/ano_hook.o: src/enc_offsets.h
+src/enc_st_offsets.h: $(ST_OFFSETS_DEPS)
+	@mkdir -p $(dir $@)
+	@echo "  GEN $@"
+	$(Q)python3 tools/gen_st_offsets.py
 
+# ── Per-object header dependencies ──────────────────────────────
+build/obj/ano_hook.o: src/enc_offsets.h src/enc_st_offsets.h
+
+# ── Compile / link ──────────────────────────────────────────────
 build/obj/%.o: src/%.mm
 	@mkdir -p $(dir $@)
 	@echo "  CC  $<"
@@ -114,6 +127,6 @@ clean:
 	$(Q)rm -rf build
 
 distclean: clean
-	$(Q)rm -f src/enc_offsets.h
+	$(Q)rm -f src/enc_offsets.h src/enc_st_offsets.h
 
 -include $(DEPS)
