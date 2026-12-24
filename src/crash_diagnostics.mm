@@ -1,4 +1,7 @@
 // crash_diagnostics.mm — Unified 3-Layer iOS arm64 Crash Diagnostics Engine
+// [v24] + SDK call tracking: RecordSDKCall / MarkBootStep / DumpSDKAnalysis /
+//        AnalyzeBootCrash. Analyzes AnoSDK activity across the runtime and
+//        correlates it with boot-phase crashes.
 // Compile with: -std=c++17 -fobjc-arc
 
 #if !__has_feature(objc_arc)
@@ -59,7 +62,7 @@ enum SessionState : int {
 };
 
 // ============================================================================
-//  حالة Layer 1 (مسارات POSIX + Breadcrumbs بـ Seqlock + مراقب Hang/OOM)
+//  Layer 1 (POSIX paths + breadcrumbs seqlock + hang/OOM monitors)
 // ============================================================================
 
 static constexpr size_t kBreadcrumbSlots = 24;
@@ -68,7 +71,7 @@ static constexpr size_t kPhaseLen        = 96;
 static constexpr size_t kMaxReportBytes  = 7800;
 
 struct BreadcrumbSlot {
-    std::atomic<uint32_t> guard{0}; // زوجي = مستقر، فردي = قيد الكتابة
+    std::atomic<uint32_t> guard{0};
     char                  text[kBreadcrumbLen];
 };
 
@@ -84,7 +87,6 @@ static BreadcrumbSlot        g_breadcrumbs[kBreadcrumbSlots];
 static std::atomic<uint64_t> g_bc_write_idx{0};
 static std::mutex            g_bc_write_mtx;
 
-// Seqlock مستقل لحفظ phase= بشكل Async-Signal-Safe
 static std::atomic<uint32_t> g_phase_guard{0};
 static char                  g_phase_buf[kPhaseLen] = "boot";
 static std::mutex            g_phase_write_mtx;
@@ -103,7 +105,34 @@ static struct timespec       g_start_mono = {};
 static std::mutex            g_session_io_mtx;
 
 // ============================================================================
-//  حالة Layer 2 (حوض AltStack متعدد الخيوط + كاش صور Mach-O + معالجات)
+//  [v24] SDK call tracking
+// ============================================================================
+static constexpr uint32_t kSDKMaxIds   = 32;
+static constexpr size_t   kSDKCallRing = 128;
+
+struct SDKCallRecord {
+    uint32_t sdk_id;
+    uint32_t state;
+    uint64_t ret_val;
+    uint64_t timestamp_ms;
+    char     phase[kPhaseLen];
+};
+
+static SDKCallRecord         g_sdk_calls[kSDKCallRing];
+static std::atomic<uint64_t> g_sdk_call_ring_idx{0};
+static std::atomic<uint64_t> g_sdk_total{0};
+static std::atomic<uint64_t> g_sdk_per_id[kSDKMaxIds] = {};
+static std::atomic<uint64_t> g_sdk_first_ms[kSDKMaxIds] = {};
+static std::atomic<uint64_t> g_sdk_last_ms[kSDKMaxIds] = {};
+static std::atomic<uint32_t> g_last_sdk_id{0xFFFFFFFF};
+static std::atomic<uint64_t> g_last_sdk_call_ms{0};
+static std::atomic<uint64_t> g_boot_complete_ms{0};
+static std::atomic<uint32_t> g_boot_step_count{0};
+static std::mutex            g_boot_step_mtx;
+static char                  g_boot_step_name[64] = "BOOT_START";
+
+// ============================================================================
+//  Layer 2 (AltStack pool + image cache + fallback handlers)
 // ============================================================================
 
 static constexpr size_t kAltStackSlots = 8;
@@ -132,7 +161,7 @@ static std::atomic<bool>     g_l2_crash_captured{false};
 static std::atomic<bool>     g_chain_mode{false};
 
 // ============================================================================
-//  حالة Layer 3 (الاستعادة والربط مع sbxk و CrashSight)
+//  Layer 3 (recovery + sbxk + CrashSight)
 // ============================================================================
 
 static std::atomic<bool>     g_bootstrapped{false};
@@ -151,7 +180,7 @@ static std::atomic<bool>              g_cs_last_crash_reported{false};
 static dispatch_source_t     g_watchdog_timer = nil;
 
 // ============================================================================
-//  أدوات Async-Signal-Safe خالصة (POSIX write فقط — صفر malloc/mutex/ObjC)
+//  Async-Signal-Safe primitives
 // ============================================================================
 
 static void raw_write_all(int fd, const char* s, size_t len) {
@@ -286,7 +315,7 @@ static double available_jetsam_mb(void) {
 }
 
 // ============================================================================
-//  قراءة Seqlock (Phase + Breadcrumbs) بدون Mutex
+//  Seqlock reads
 // ============================================================================
 
 static void read_phase_lockfree(char* out, size_t out_sz) {
@@ -335,7 +364,7 @@ static void raw_dump_breadcrumbs(int fd) {
 }
 
 // ============================================================================
-//  كاش صور Mach-O + فك ستاك arm64 بدون dladdr() ولا backtrace()
+//  Mach-O image cache + arm64 FP unwind (no dladdr, no backtrace)
 // ============================================================================
 
 static void refresh_image_cache(void) {
@@ -490,7 +519,7 @@ static void raw_walk_arm64_fp(int fd, uint64_t pc, uint64_t lr, uint64_t fp, uin
 }
 
 // ============================================================================
-//  Layer 2 Handlers (Async-Signal-Safe + تمرير كامل للـ Handler السابق مثل sbxk)
+//  Layer 2 handlers
 // ============================================================================
 
 static void cd_signal_handler(int sig, siginfo_t* info, void* uap) {
@@ -520,6 +549,17 @@ static void cd_signal_handler(int sig, siginfo_t* info, void* uap) {
             raw_write_hex(fd, tid);
             raw_write_str(fd, " | si_addr=");
             raw_write_hex(fd, fault_addr);
+            raw_write_str(fd, "\n");
+
+            // [v24] SDK summary — async-safe atomic reads
+            raw_write_str(fd, "SDK: total=");
+            raw_write_dec(fd, (int64_t)g_sdk_total.load(std::memory_order_relaxed));
+            raw_write_str(fd, " last_id=");
+            raw_write_dec(fd, (int64_t)g_last_sdk_id.load(std::memory_order_relaxed));
+            raw_write_str(fd, " last_ms=");
+            raw_write_dec(fd, (int64_t)g_last_sdk_call_ms.load(std::memory_order_relaxed));
+            raw_write_str(fd, " boot_complete_ms=");
+            raw_write_dec(fd, (int64_t)g_boot_complete_ms.load(std::memory_order_relaxed));
             raw_write_str(fd, "\n");
 
 #if defined(__arm64__) || defined(__aarch64__)
@@ -566,7 +606,6 @@ static void cd_signal_handler(int sig, siginfo_t* info, void* uap) {
         }
     }
 
-    // تمرير دقيق للـ Handler السابق (مثل _sbxk_on_signal) مع الحفاظ على siginfo و ucontext
     size_t idx = kCrashSignalCount;
     for (size_t i = 0; i < kCrashSignalCount; ++i) {
         if (kCrashSignals[i] == sig) {
@@ -665,7 +704,7 @@ static void cd_cpp_terminate_handler(void) {
 }
 
 // ============================================================================
-//  أدوات POSIX I/O لـ Layer 1 و Layer 3
+//  POSIX I/O for L1 and L3
 // ============================================================================
 
 static bool posix_dir_writable(const char* dir) {
@@ -809,7 +848,7 @@ static void flush_l1_session_file(bool force) {
 }
 
 // ============================================================================
-//  قراءة ملفات sbxk (مع منع التكرار في المحاولة الثالثة عبر FNV-1a Hash)
+//  sbxk (with FNV-1a dedup)
 // ============================================================================
 
 static uint64_t load_committed_sbxk_hash(void) {
@@ -832,7 +871,6 @@ static bool collect_sbxk_crash(std::string& out, uint64_t& out_hash) {
     uint64_t prev_committed = load_committed_sbxk_hash();
     const char* home = std::getenv("HOME");
     const char* subs[] = { "/Documents", "/Library/Caches", "/tmp" };
-    // prev أولاً لأنه ناتج تدوير المحاولة الأولى، ثم الحالي إن لم يُدوَّر بعد
     const char* files[] = { "sbxk_crash_prev.log", "sbxk_crash.log" };
 
     if (!home || home[0] == '\0') return false;
@@ -853,10 +891,7 @@ static bool collect_sbxk_crash(std::string& out, uint64_t& out_hash) {
             if (!has_marker) continue;
 
             uint64_t h = fnv1a_64(body);
-            if (h == prev_committed) {
-                // عُرض مسبقاً في محاولة سابقة — لا نكرره
-                continue;
-            }
+            if (h == prev_committed) continue;
             out = std::string("[SBXK:") + fname + "]\n" + body;
             out_hash = h;
             return true;
@@ -866,14 +901,13 @@ static bool collect_sbxk_crash(std::string& out, uint64_t& out_hash) {
 }
 
 // ============================================================================
-//  استعلام سلبي لدوال CrashSight / UQMCrash (IsLastSessionCrash / GetCrashThreadId)
+//  CrashSight probes
 // ============================================================================
 
 static bool query_crashsight_last_crash(bool* out_available, int64_t* out_tid) {
     if (out_available) *out_available = false;
     if (out_tid) *out_tid = -1;
 
-    // 1) مؤشرات مسجلة يدوياً من كودك (أعلى أولوية — تعمل حتى مع Stripped Binary)
     if (auto fn_last = g_probe_is_last_crash.load(std::memory_order_acquire)) {
         if (out_available) *out_available = true;
         bool crashed = fn_last();
@@ -883,7 +917,6 @@ static bool query_crashsight_last_crash(bool* out_available, int64_t* out_tid) {
         return crashed;
     }
 
-    // 2) بحث ديناميكي عبر ObjC Runtime في CrashSightMobileAgent
     Class cls = NSClassFromString(@"CrashSightMobileAgent");
     if (cls) {
         SEL sel_last = NSSelectorFromString(@"isLastSessionCrash");
@@ -911,7 +944,6 @@ static bool query_crashsight_last_crash(bool* out_available, int64_t* out_tid) {
         }
     }
 
-    // 3) بحث ديناميكي عبر dlsym للرموز غير المخفية
     const char* c_names[] = { "IsLastSessionCrash", "CS_IsLastSessionCrash", "UQMCrash_IsLastSessionCrash" };
     for (const char* sym : c_names) {
         void* p = dlsym(RTLD_DEFAULT, sym);
@@ -932,7 +964,7 @@ static bool query_crashsight_last_crash(bool* out_available, int64_t* out_tid) {
 }
 
 // ============================================================================
-//  Layer 3: دمج نتائج المحاولة الأولى (sbxk + L2 + L1) وتجهيزها للمحاولة الثانية
+//  L3 staging
 // ============================================================================
 
 static double extract_field_double(const std::string& text, const char* key, double fallback) {
@@ -954,13 +986,11 @@ static void stage_previous_session_l3(void) {
     std::string combined;
     uint64_t sbxk_hash = 0;
 
-    // 1) الإبقاء على تقرير معلق لم يُعرض بعد إذا انهارت المحاولة السابقة قبل بناء الـ HUD
     std::string old_pending;
     if (posix_read_file(g_path_l3_pending, old_pending, kMaxReportBytes)) {
         combined = std::move(old_pending);
     }
 
-    // 2) جمع sbxk + L2 + L1 من المحاولة الأولى
     std::string sbxk_text;
     bool has_sbxk = collect_sbxk_crash(sbxk_text, sbxk_hash);
 
@@ -1022,6 +1052,10 @@ static void stage_previous_session_l3(void) {
     }
 }
 
+// ============================================================================
+//  Lifecycle + watchdog
+// ============================================================================
+
 static void start_lifecycle_and_watchdog_monitors(void) {
     if (g_observers_installed.exchange(true, std::memory_order_acq_rel)) return;
 
@@ -1072,7 +1106,6 @@ static void start_lifecycle_and_watchdog_monitors(void) {
             flush_l1_session_file(true);
         }];
 
-        // مؤقت خلفي (كل 500ms): يفحص تجمّد Main Thread + يحدّث ملف Layer 1 + يراقب هبوط ذاكرة Jetsam
         g_watchdog_timer = dispatch_source_create(
             DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
             dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
@@ -1107,7 +1140,6 @@ static void start_lifecycle_and_watchdog_monitors(void) {
         });
         dispatch_resume(g_watchdog_timer);
 
-        // فحص تلقائي لمنافذ Mach ومالكي الإشارات بعد تحميل SDKs اللعبة
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             refresh_image_cache();
@@ -1126,10 +1158,21 @@ static const char* mach_behavior_str(exception_behavior_t beh) {
     }
 }
 
+// Helper for analysis: snapshot boot step name (safe read)
+static void read_boot_step_snapshot(char* out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    std::unique_lock<std::mutex> lk(g_boot_step_mtx, std::try_to_lock);
+    if (!lk.owns_lock()) {
+        std::snprintf(out, out_sz, "?");
+        return;
+    }
+    std::snprintf(out, out_sz, "%s", g_boot_step_name);
+}
+
 } // namespace
 
 // ============================================================================
-//  الواجهات العامة (Public C API)
+//  Public C API
 // ============================================================================
 
 void CrashDiag_Bootstrap(void) {
@@ -1138,18 +1181,13 @@ void CrashDiag_Bootstrap(void) {
     clock_gettime(CLOCK_MONOTONIC, &g_start_mono);
     g_main_last_pong_ms.store(mono_now_ms(), std::memory_order_release);
 
-    // 1) تهيئة المسارات فوراً بـ POSIX الخالص
     init_paths_posix_early();
-
-    // 2) Layer 3: تجميع تقرير المحاولة الأولى قبل الكتابة فوق ملف الجلسة الجديد
     stage_previous_session_l3();
 
-    // 3) Layer 2: AltStack + كاش صور Mach-O + معالجات احتياطية بدون مزاحمة sbxk
     CrashDiag_EnsureThreadAltStack();
     refresh_image_cache();
     CrashDiag_InstallFallbackHandlers(false);
 
-    // 4) Layer 1: كتابة بداية الجلسة الجديدة (BOOTING)
     g_session_state.store(kStateBooting, std::memory_order_release);
     flush_l1_session_file(true);
 
@@ -1187,7 +1225,6 @@ void CrashDiag_SetPhase(const char* phase) {
 
 void CrashDiag_RecordBreadcrumb(uint64_t seq, const char* level_tag, const char* thread_tag, const char* body) {
     if (!body) return;
-    // لا نسجّل تقرير الاستعادة نفسه كـ Breadcrumb
     if (std::strncmp(body, "[CRASH-DIAG", 11) == 0) return;
 
     {
@@ -1232,7 +1269,6 @@ void CrashDiag_InstallFallbackHandlers(bool chain_existing) {
             ((cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction != nullptr) ||
             (!(cur.sa_flags & SA_SIGINFO) && cur.sa_handler != SIG_DFL && cur.sa_handler != SIG_IGN);
 
-        // في الوضع الآمن الافتراضي لا نستبدل _sbxk_on_signal إذا كان مثبتاً بالفعل
         if (has_existing && !chain_existing) continue;
 
         struct sigaction sa = {};
@@ -1266,7 +1302,6 @@ void CrashDiag_InspectRuntimeHandlers(const char* stage) {
     const char* st = stage ? stage : "inspect";
     refresh_image_cache();
 
-    // 1) فحص منافذ Mach Exception على مستوى Task و Thread (مع تحرير كل Ports)
     exception_mask_t qmask =
         EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION |
         EXC_MASK_ARITHMETIC | EXC_MASK_SOFTWARE |
@@ -1321,7 +1356,6 @@ void CrashDiag_InspectRuntimeHandlers(const char* stage) {
     inspect_ports("THREAD", kr, cnt, masks, ports, behs, flavs);
     mach_port_deallocate(mach_task_self(), cur_th);
 
-    // 2) فحص من يملك كل Signal حالياً (sbxk / CrashSight / L2 / SIG_DFL)
     std::string sig_summary = std::string("[DIAG:") + st + "][Signals] ";
     for (size_t i = 0; i < kCrashSignalCount; ++i) {
         struct sigaction cur = {};
@@ -1355,7 +1389,6 @@ void CrashDiag_InspectRuntimeHandlers(const char* stage) {
     }
     HUDLog(HUD_LEVEL_INF, "%s", sig_summary.c_str());
 
-    // 3) فحص ObjC Exception Handler + CrashSight IsLastSessionCrash
     NSUncaughtExceptionHandler* nsh = NSGetUncaughtExceptionHandler();
     if (nsh) {
         uint64_t clean = (uint64_t)(uintptr_t)nsh;
@@ -1417,6 +1450,161 @@ void CrashDiag_OnReportLogInfo(const char* msg) {
     HUDLog(HUD_LEVEL_DBG, "[CS:LOG] %.240s", msg);
 }
 
+// ============================================================================
+//  [v24] SDK analysis
+// ============================================================================
+
+void CrashDiag_MarkBootStep(const char* step) {
+    if (!step || !step[0]) return;
+
+    {
+        std::lock_guard<std::mutex> lk(g_boot_step_mtx);
+        std::snprintf(g_boot_step_name, sizeof(g_boot_step_name), "%.63s", step);
+    }
+
+    uint32_t n = g_boot_step_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    CrashDiag_SetPhase(step);
+    CrashDiag_RecordBreadcrumb(n, "HOK", "BOOT", step);
+
+    if (std::strcmp(step, "BOOT_COMPLETE") == 0 ||
+        std::strcmp(step, "HUD_READY") == 0) {
+        g_boot_complete_ms.store(mono_now_ms(), std::memory_order_release);
+    }
+}
+
+void CrashDiag_RecordSDKCall(uint32_t sdk_id, uint64_t ret_val) {
+    if (sdk_id >= kSDKMaxIds) return;
+
+    uint64_t now = mono_now_ms();
+    uint64_t n = g_sdk_total.fetch_add(1, std::memory_order_relaxed) + 1;
+
+    g_sdk_per_id[sdk_id].fetch_add(1, std::memory_order_relaxed);
+    g_sdk_last_ms[sdk_id].store(now, std::memory_order_release);
+    uint64_t expected = 0;
+    g_sdk_first_ms[sdk_id].compare_exchange_strong(expected, now, std::memory_order_release);
+    g_last_sdk_id.store(sdk_id, std::memory_order_release);
+    g_last_sdk_call_ms.store(now, std::memory_order_release);
+
+    uint64_t ring_idx = g_sdk_call_ring_idx.fetch_add(1, std::memory_order_acq_rel);
+    SDKCallRecord& rec = g_sdk_calls[ring_idx % kSDKCallRing];
+    rec.sdk_id = sdk_id;
+    rec.state = (uint32_t)g_session_state.load(std::memory_order_relaxed);
+    rec.ret_val = ret_val;
+    rec.timestamp_ms = now;
+    read_phase_lockfree(rec.phase, sizeof(rec.phase));
+
+    // Breadcrumb — first N calls to survive crashes (24-slot ring)
+    if (n <= 64) {
+        char buf[80];
+        std::snprintf(buf, sizeof(buf), "SDK[%u] ret=0x%llx",
+                      sdk_id, (unsigned long long)ret_val);
+        CrashDiag_RecordBreadcrumb(n, "HOK", "SDK", buf);
+        flush_l1_session_file(true);
+    }
+}
+
+void CrashDiag_DumpSDKAnalysis(void) {
+    uint64_t total = g_sdk_total.load(std::memory_order_acquire);
+    char step_snap[64];
+    read_boot_step_snapshot(step_snap, sizeof(step_snap));
+
+    HUDLog(HUD_LEVEL_INF,
+           "[SDK-ANALYSIS] boot_step=%s total_calls=%llu boot_complete_ms=%llu last_id=%u last_ms=%llu",
+           step_snap,
+           (unsigned long long)total,
+           (unsigned long long)g_boot_complete_ms.load(std::memory_order_acquire),
+           (unsigned)g_last_sdk_id.load(std::memory_order_acquire),
+           (unsigned long long)g_last_sdk_call_ms.load(std::memory_order_acquire));
+
+    for (uint32_t i = 0; i < kSDKMaxIds; ++i) {
+        uint64_t c = g_sdk_per_id[i].load(std::memory_order_acquire);
+        if (c == 0) continue;
+        HUDLog(HUD_LEVEL_INF,
+               "[SDK-ANALYSIS] id=%u calls=%llu first=%llu last=%llu",
+               i, (unsigned long long)c,
+               (unsigned long long)g_sdk_first_ms[i].load(std::memory_order_acquire),
+               (unsigned long long)g_sdk_last_ms[i].load(std::memory_order_acquire));
+    }
+
+    uint64_t ring_total = g_sdk_call_ring_idx.load(std::memory_order_acquire);
+    uint64_t start = ring_total > kSDKCallRing ? (ring_total - kSDKCallRing) : 0;
+    for (uint64_t i = start; i < ring_total; ++i) {
+        SDKCallRecord& r = g_sdk_calls[i % kSDKCallRing];
+        HUDLog(HUD_LEVEL_INF,
+               "[SDK-ANALYSIS]   #%llu id=%u ret=0x%llx phase=%s",
+               (unsigned long long)i, r.sdk_id,
+               (unsigned long long)r.ret_val, r.phase);
+    }
+}
+
+void CrashDiag_AnalyzeBootCrash(void) {
+    // Current session
+    uint64_t total = g_sdk_total.load(std::memory_order_acquire);
+    char step_snap[64];
+    read_boot_step_snapshot(step_snap, sizeof(step_snap));
+
+    uint64_t boot_done = g_boot_complete_ms.load(std::memory_order_acquire);
+    uint64_t last_call = g_last_sdk_call_ms.load(std::memory_order_acquire);
+    uint64_t now = mono_now_ms();
+    uint64_t since_last = (last_call > 0 && now > last_call) ? (now - last_call) : 0;
+
+    HUDLog(HUD_LEVEL_WRN,
+           "[SDK-ANALYSIS] current: %llu calls | step=%s | boot_complete=%s | since_last=%llums | last_id=%u",
+           (unsigned long long)total, step_snap,
+           boot_done > 0 ? "YES" : "NO",
+           (unsigned long long)since_last,
+           (unsigned)g_last_sdk_id.load(std::memory_order_acquire));
+
+    if (boot_done == 0 && last_call > 0) {
+        HUDLog(HUD_LEVEL_ERR,
+               "[SDK-ANALYSIS] CORRELATION: SDK called BEFORE BOOT_COMPLETE — "
+               "game proceeded with fake return values. Suspect one function's "
+               "return (0 or -1) is incompatible with what the game expects.");
+    }
+
+    // Previous session (via L3 report — has L1 breadcrumbs)
+    std::string l3_report;
+    {
+        std::lock_guard<std::mutex> lk(g_l3_mtx);
+        l3_report = g_l3_report;
+    }
+    if (l3_report.empty()) {
+        HUDLog(HUD_LEVEL_INF, "[SDK-ANALYSIS][PREV] no previous session report");
+        return;
+    }
+
+    // Parse previous session's SDK breadcrumbs from L1 section
+    int prev_calls = 0;
+    int prev_last_id = -1;
+    uint64_t prev_last_ret = 0;
+    size_t pos = 0;
+    while ((pos = l3_report.find("[HOK][SDK] ", pos)) != std::string::npos) {
+        prev_calls++;
+        size_t body_start = pos + 11;
+        size_t body_end = l3_report.find('\n', body_start);
+        if (body_end == std::string::npos) body_end = l3_report.length();
+        std::string body = l3_report.substr(body_start, body_end - body_start);
+
+        int id = -1;
+        unsigned long long ret = 0;
+        if (sscanf(body.c_str(), "SDK[%d] ret=0x%llx", &id, &ret) == 2) {
+            prev_last_id = id;
+            prev_last_ret = ret;
+        }
+        pos = body_start;
+    }
+
+    if (prev_calls > 0) {
+        HUDLog(HUD_LEVEL_WRN,
+               "[SDK-ANALYSIS][PREV] %d SDK calls in previous session, last_id=%d ret=0x%llx — "
+               "if crash followed these, likely cause is in the return path",
+               prev_calls, prev_last_id, prev_last_ret);
+    } else {
+        HUDLog(HUD_LEVEL_INF, "[SDK-ANALYSIS][PREV] no SDK calls recorded before previous crash "
+               "(crash happened before our GOT fakes were installed, OR no SDK call preceded crash)");
+    }
+}
+
 void CrashDiag_OnHUDReady(void) {
     g_hud_ready.store(true, std::memory_order_release);
     CrashDiag_Bootstrap();
@@ -1443,7 +1631,11 @@ void CrashDiag_OnHUDReady(void) {
         }
     }
 
-    // فحص فوري للـ Mach Ports و CrashSight بمجرد ظهور الـ HUD
+    // [v24] SDK analysis — always run at HUD ready
+    CrashDiag_DumpSDKAnalysis();
+    CrashDiag_AnalyzeBootCrash();
+    CrashDiag_MarkBootStep("HUD_READY");
+
     CrashDiag_InspectRuntimeHandlers("hud_ready");
 }
 
