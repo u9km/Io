@@ -59,8 +59,11 @@ ANALYZE_FLAGS ?= --mem-spike 20 --low-avail 150 --stall-ms 250 --context 6
 STRICT_FLAGS  ?= --mem-spike 10 --low-avail 180 --stall-ms 100 --context 10
 
 # ── Host Toolchain Auto-Detection (Linux + macOS) ───────────────
-HOST_OS      := $(shell uname -s)
-CC           ?= clang
+HOST_OS := $(shell uname -s)
+# تجاوز قيمة CC الافتراضية في GNU Make (cc/GCC) مع السماح بالتخصيص عبر CLI أو البيئة
+ifeq ($(filter-out default undefined,$(origin CC)),)
+  CC := clang
+endif
 STRIP_BIN    := $(or $(shell command -v llvm-strip 2>/dev/null),$(if $(filter Darwin,$(HOST_OS)),$(shell command -v strip 2>/dev/null)))
 LDID_BIN     := $(shell command -v ldid 2>/dev/null)
 CODESIGN_BIN := $(if $(filter Darwin,$(HOST_OS)),$(shell command -v codesign 2>/dev/null))
@@ -176,7 +179,7 @@ FORCE:
 
 $(FLAGS_STAMP): FORCE
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(FLAGS_SIG)' | cmp -s - $@ || printf '%s\n' '$(FLAGS_SIG)' > $@
+	@printf '%s\n' '$(FLAGS_SIG)' | cmp -s - $@ 2>/dev/null || printf '%s\n' '$(FLAGS_SIG)' > $@
 
 regen:
 	$(call log_step,REGEN,$(C_YEL),src/enc_offsets.h src/enc_st_offsets.h)
@@ -315,12 +318,7 @@ symbolicate:
 
 compdb:
 	$(call log_step,GEN,$(C_MAG),compile_commands.json)
-	$(Q)$(PYTHON) -c 'import json, os, shlex; \
-		cwd = os.getcwd(); \
-		srcs = shlex.split("""$(SRCS)"""); \
-		base = ["$(CC)"] + shlex.split("""$(CFLAGS)"""); \
-		db = [{"directory": cwd, "file": os.path.join(cwd, s), "arguments": base + (["-fobjc-arc"] if s.endswith("log_overlay.mm") else []) + ["-c", s, "-o", os.path.join("$(OBJ_DIR)", os.path.basename(s)[:-3] + ".o")]} for s in srcs]; \
-		open("compile_commands.json", "w", encoding="utf-8").write(json.dumps(db, indent=2) + "\n")'
+	$(Q)$(PYTHON) -c 'import json, os, shlex; cwd = os.getcwd(); srcs = shlex.split("""$(SRCS)"""); base = ["$(CC)"] + shlex.split("""$(CFLAGS)"""); db = [{"directory": cwd, "file": os.path.join(cwd, s), "arguments": base + (["-fobjc-arc"] if s.endswith("log_overlay.mm") else []) + ["-c", s, "-o", os.path.join("$(OBJ_DIR)", os.path.basename(s)[:-3] + ".o")]} for s in srcs]; f = open("compile_commands.json", "w", encoding="utf-8"); json.dump(db, f, indent=2); f.write("\n"); f.close()'
 
 # ── Cleanup & Help ──────────────────────────────────────────────
 clean:
