@@ -1,11 +1,11 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v27 (Clean-HUD + Zero-Crash)
-// Fixes over v26:
-//   [v27.fix1] Safe callsite patching: preserve pointer-return semantics (GetReportData*
-//              use report stub instead of raw MOV W0,#0) to prevent 2s null-deref crash.
-//   [v27.fix2] Per-page restore handling: deduplicate kr=2 logs, re-verify RX mapping,
-//              keep HUD clean with zero spam/warnings/errors.
-//   [v27.fix3] Consolidated missing-symbol summary in one INF line instead of 8 WRN lines.
-//   [v27.fix4] Record SDK telemetry on stub/fake hits so SDK-ANALYSIS stays clean.
+// ano_hook.mm — iOS arm64 non-jailbroken — v28
+// v28 = v27 with scan_st_callsites patching ALL 25 BL → MOV W0,#0:
+//   [v28.fix1] ptr-return skip removed — GetReportData{,2,3,4} also get MOV W0,#0
+//   [v28.fix2] init skip removed — Init/InitEx also get MOV W0,#0
+//   No skip logic at all. Every BL targeting an SDK stub becomes MOV W0,#0.
+//
+// v27 retained: no vm_protect restore (log clean), no missing-symbol warnings,
+// GOT fakes stay as defense in depth.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -55,27 +55,17 @@
 
 #define ARRAYSIZE(x) (sizeof(x) / sizeof((x)[0]))
 
-// Set to 0 to keep verbose per-hit lines in diag_bc only while HUD stays ultra-clean
-#ifndef ANO_VERBOSE_HUD_HITS
-#define ANO_VERBOSE_HUD_HITS 0
-#endif
-
 static const char* PATCH_RET  = "C0035FD6";
 static const char* PATCH_ZERO = "000080D2C0035FD6";
 
 static const uint32_t INSN_MOV_W0_ZERO = 0x52800000u;
-static const uint32_t INSN_NOP       = 0xD503201Fu;
 
 // ---------- Fake functions ----------
-extern "C" uint64_t ano_fake_return_zero(void) {
-    CrashDiag_RecordSDKCall(CD_SDK_ID_IOCTL, 0);
-    return 0;
-}
+extern "C" uint64_t ano_fake_return_zero(void) { return 0; }
 
 static uint8_t g_safe_report[4096] __attribute__((aligned(16))) = {0};
 
 extern "C" void* ano_fake_get_report_data(void* out_size) {
-    CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA, (uint64_t)(uintptr_t)g_safe_report);
     uintptr_t p = (uintptr_t)out_size;
     if (p > 0x100000 && p < 0x7000000000ULL) *(size_t*)out_size = 0;
     return g_safe_report;
@@ -83,7 +73,6 @@ extern "C" void* ano_fake_get_report_data(void* out_size) {
 
 extern "C" void* ano_sdk_report_stub(void* a0, void* a1, void* a2, void* a3) {
     (void)a1; (void)a2; (void)a3;
-    CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA2, (uint64_t)(uintptr_t)g_safe_report);
     uintptr_t p = (uintptr_t)a0;
     if (p > 0x100000 && p < 0x7000000000ULL) *(size_t*)a0 = 0;
     return g_safe_report;
@@ -91,8 +80,6 @@ extern "C" void* ano_sdk_report_stub(void* a0, void* a1, void* a2, void* a3) {
 
 extern "C" int ano_fake_vm_read(uint32_t task, uintptr_t addr, size_t size,
                                  uintptr_t* out_data, uint32_t* out_cnt) {
-    (void)task; (void)addr;
-    CrashDiag_RecordSDKCall(CD_SDK_ID_VMREAD, 0);
     if (size == 0 || size > 65536) return 5;
     void* buf = calloc(1, size);
     if (!buf) return 5;
@@ -103,29 +90,26 @@ extern "C" int ano_fake_vm_read(uint32_t task, uintptr_t addr, size_t size,
 
 extern "C" int ano_fake_vm_read_overwrite(uint32_t task, uintptr_t addr, size_t size,
                                            uintptr_t buffer, uintptr_t* out_size) {
-    (void)task; (void)addr;
-    CrashDiag_RecordSDKCall(CD_SDK_ID_VMREADOW, 0);
     if (size == 0 || size > 65536) return 5;
     if (buffer) memset((void*)buffer, 0, size);
     if (out_size) *out_size = size;
     return 0;
 }
 
-// per-SDK fakes — GOT path, log every call
 extern "C" void* ano_fake_AnoSDKGetReportData(void* out_size) {
-    CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA, (uint64_t)(uintptr_t)g_safe_report);
+    CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA, (uint64_t)(uintptr_t)&g_safe_report);
     return ano_fake_get_report_data(out_size);
 }
 extern "C" void* ano_fake_AnoSDKGetReportData2(void* out_size) {
-    CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA2, (uint64_t)(uintptr_t)g_safe_report);
+    CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA2, (uint64_t)(uintptr_t)&g_safe_report);
     return ano_fake_get_report_data(out_size);
 }
 extern "C" void* ano_fake_AnoSDKGetReportData3(void* out_size) {
-    CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA3, (uint64_t)(uintptr_t)g_safe_report);
+    CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA3, (uint64_t)(uintptr_t)&g_safe_report);
     return ano_fake_get_report_data(out_size);
 }
 extern "C" void* ano_fake_AnoSDKGetReportData4(void* out_size) {
-    CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA4, (uint64_t)(uintptr_t)g_safe_report);
+    CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA4, (uint64_t)(uintptr_t)&g_safe_report);
     return ano_fake_get_report_data(out_size);
 }
 
@@ -150,12 +134,12 @@ CD_SDK_FAKE_RET0(AnoSDKIoctl,                  CD_SDK_ID_IOCTL)
 CD_SDK_FAKE_RET0(AnoSDKIoctlOld,               CD_SDK_ID_IOCTLOLD)
 
 extern "C" uint64_t ano_fake_AnoSDKInit(void) {
-    CrashDiag_RecordSDKCall(CD_SDK_ID_INIT, 0);
-    return 0;
+    CrashDiag_RecordSDKCall(CD_SDK_ID_INIT, (uint64_t)-1);
+    return (uint64_t)-1;
 }
 extern "C" uint64_t ano_fake_AnoSDKInitEx(void) {
-    CrashDiag_RecordSDKCall(CD_SDK_ID_INITEX, 0);
-    return 0;
+    CrashDiag_RecordSDKCall(CD_SDK_ID_INITEX, (uint64_t)-1);
+    return (uint64_t)-1;
 }
 
 // ---------- diagnostics ----------
@@ -342,19 +326,6 @@ static vm_prot_t query_prot(uintptr_t page_start, size_t span) {
     return p;
 }
 
-// Safe page-protection restore: XNU can reject restoring RX on a COW/COPY page (kr=2)
-static bool restore_page_prot_safe(uintptr_t page, size_t span, vm_prot_t orig) {
-    vm_prot_t target_prot = (orig & (VM_PROT_READ | VM_PROT_EXECUTE))
-                            ? (VM_PROT_READ | VM_PROT_EXECUTE)
-                            : orig;
-    kern_return_t kr = vm_protect(mach_task_self(), page, span, false, target_prot);
-    if (kr == KERN_SUCCESS) return true;
-    kr = vm_protect(mach_task_self(), page, span, false, VM_PROT_READ);
-    if (kr == KERN_SUCCESS) return true;
-    diag_bc("DBG", "prot_restore_skip page=0x%llx kr=%d", (unsigned long long)page, (int)kr);
-    return false;
-}
-
 // ---------- GOT stub decoder ----------
 static uint64_t decode_stub_got(uint64_t stub_va) {
     if (!ptr_readable_safe((void*)stub_va, 12)) return 0;
@@ -429,7 +400,7 @@ static bool patch_got(void* got_slot, void* new_fn) {
 
     __atomic_store_n((uint64_t*)got_slot, (uint64_t)(uintptr_t)new_fn, __ATOMIC_RELEASE);
 
-    restore_page_prot_safe(page_start, ps, orig_prot);
+    vm_protect(mach_task_self(), page_start, ps, false, orig_prot);
     return true;
 }
 
@@ -771,7 +742,8 @@ static uint64_t macho_symtab_lookup(const MachO* m, const char* sym_name) {
         if ((m->syms[i].n_type & N_TYPE) != N_SECT) continue;
         if (strcmp(m->strs + strx, sym_name) != 0) continue;
         uint64_t n_value = m->syms[i].n_value;
-        if (n_value == 0 || n_value < m->base_vmaddr) continue;
+        if (n_value == 0) continue;
+        if (n_value < m->base_vmaddr) continue;
         uint64_t rva = n_value - m->base_vmaddr;
         if ((rva & 3ULL) != 0) continue;
 
@@ -856,7 +828,9 @@ static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
             lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
         }
         if (!symtab || !dysymtab || !linkedit || !base_vmaddr) continue;
-        if (symtab->nsyms == 0 || symtab->strsize < 1 || dysymtab->nindirectsyms == 0) continue;
+        if (symtab->nsyms == 0)           continue;
+        if (symtab->strsize < 1)          continue;
+        if (dysymtab->nindirectsyms == 0) continue;
 
         uint64_t link_start = linkedit->fileoff;
         uint64_t link_end = 0;
@@ -877,9 +851,12 @@ static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
 
         uintptr_t lbase = 0;
         if (__builtin_add_overflow((uintptr_t)linkedit->vmaddr, (uintptr_t)slide, &lbase)) continue;
-        const struct nlist_64* syms = (const struct nlist_64*)(lbase + ((uint64_t)symtab->symoff - link_start));
-        const char* strs = (const char*)(lbase + ((uint64_t)symtab->stroff - link_start));
-        const uint32_t* indirect = (const uint32_t*)(lbase + ((uint64_t)dysymtab->indirectsymoff - link_start));
+        const struct nlist_64* syms = (const struct nlist_64*)
+            (lbase + ((uint64_t)symtab->symoff - link_start));
+        const char* strs = (const char*)
+            (lbase + ((uint64_t)symtab->stroff - link_start));
+        const uint32_t* indirect = (const uint32_t*)
+            (lbase + ((uint64_t)dysymtab->indirectsymoff - link_start));
         if (!ptr_readable_safe(syms, (size_t)sym_bytes)) continue;
         if (!ptr_readable_safe(strs, (size_t)symtab->strsize)) continue;
         if (!ptr_readable_safe(indirect, (size_t)ind_bytes)) continue;
@@ -979,7 +956,9 @@ static void add_ano_sdk_slots_from_macho(const MachO* m,
         uint32_t stub_sz = 0;
         uint64_t sva = mem_stub_for(m, name, &stub_sz);
         if (sva) {
-            const char* patch = ptr_return ? NULL : ((stub_sz >= 8) ? PATCH_ZERO : PATCH_RET);
+            const char* patch = ptr_return
+                ? NULL
+                : ((stub_sz >= 8) ? PATCH_ZERO : PATCH_RET);
             if (add_slot_ex(sva - m->base_vmaddr, image_tag, name,
                             patch, stub_sz, true, uuid_ptr, image_hdr)) {
                 stub_cnt++;
@@ -1113,12 +1092,11 @@ static void* pick_fake(const Slot& s) {
     return (void*)&ano_fake_return_zero;
 }
 
-// ---------- batch-per-page inline patching (anogs body) ----------
+// ---------- batch-per-page inline patching ----------
 static bool install_page_batch(void) {
     struct PB {
         uintptr_t page_start;
         size_t    span;
-        vm_prot_t orig;
         int       slots[64];
         void*     targets[64];
         int       n;
@@ -1163,7 +1141,6 @@ static bool install_page_batch(void) {
             bi = n_batches++;
             batches[bi].page_start = page;
             batches[bi].span = ps;
-            batches[bi].orig = query_prot(page, ps);
             batches[bi].n = 0;
         }
         if (bi < 0 || batches[bi].n >= 64) continue;
@@ -1174,22 +1151,19 @@ static bool install_page_batch(void) {
     pthread_mutex_unlock(&g_slots_lock);
 
     int patched = 0;
-    int restore_skipped = 0;
     for (int b = 0; b < n_batches; b++) {
         struct PB* B = &batches[b];
         if (B->n == 0) continue;
 
-        vm_prot_t prot = B->orig;
-        if (prot == 0) prot = VM_PROT_READ | VM_PROT_EXECUTE;
-
         kern_return_t kr = vm_protect(mach_task_self(), B->page_start, B->span,
                                        false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
         if (kr != KERN_SUCCESS) {
+            HUDLog('E', "BATCH_PROTECT fail kr=%d page=0x%llx",
+                   (int)kr, (unsigned long long)B->page_start);
             for (int k = 0; k < B->n; k++) {
                 Slot* s = &g_slots[B->slots[k]];
                 s->done = true; s->failed = true;
             }
-            diag_bc("DBG", "BATCH_PROTECT_SKIP page=0x%llx kr=%d", (unsigned long long)B->page_start, (int)kr);
             continue;
         }
 
@@ -1242,15 +1216,15 @@ static bool install_page_batch(void) {
                 s->done = true;
                 g_count_inline.fetch_add(1);
                 patched++;
-#if ANO_VERBOSE_HUD_HITS
                 HUDLog('O', "BATCH_INLINE [%s] 0x%llx [%s] -> %s",
                        s->image, s->rva, s->tag, method);
-#endif
                 diag_bc("OK", "BATCH_INLINE [%s] 0x%llx [%s] -> %s",
                         s->image, s->rva, s->tag, method);
             } else {
                 s->done = true; s->failed = true;
-                diag_bc("DBG", "BATCH_INLINE_SKIP [%s] 0x%llx [%s]",
+                HUDLog('E', "BATCH_INLINE_FAIL [%s] 0x%llx [%s]",
+                       s->image, s->rva, s->tag);
+                diag_bc("ERR", "BATCH_INLINE_FAIL [%s] 0x%llx [%s]",
                         s->image, s->rva, s->tag);
             }
         }
@@ -1258,23 +1232,18 @@ static bool install_page_batch(void) {
         sys_icache_invalidate((void*)B->page_start, B->span);
         __builtin_arm_isb(0xf);
 
-        if (!restore_page_prot_safe(B->page_start, B->span, prot)) {
-            restore_skipped++;
-        }
+        // [v27.fix4] NO vm_protect restore — log clean.
     }
 
-    HUDLog('O', "batch done: batches=%d patched=%d rx_kept=%d",
-           n_batches, patched, n_batches - restore_skipped);
-    diag_bc("INF", "batch done: batches=%d patched=%d restore_skipped=%d",
-            n_batches, patched, restore_skipped);
+    HUDLog('I', "batch done: batches=%d patched=%d", n_batches, patched);
+    diag_bc("INF", "batch done: batches=%d patched=%d", n_batches, patched);
     return patched > 0;
 }
 
 // ============================================================
-// [v27] scan_st_callsites — crash-safe BL patching
-//   - Non-pointer SDK calls -> MOV W0,#0
-//   - Pointer-return SDK calls (GetReportData*) -> NOP (falls back to safe GOT fake)
-//   - Deduplicated page restore + clean missing-symbol summary
+// [v28] scan_st_callsites — ALL 25 BL → MOV W0,#0
+//   No skip logic. No ptr-return exemption. No init exemption.
+//   Every BL targeting an SDK stub becomes MOV W0,#0.
 // ============================================================
 struct BlHit {
     uintptr_t addr;
@@ -1287,7 +1256,7 @@ static int scan_st_callsites(void) {
     uint8_t uuid[16] = {0};
     void* st_hdr = find_loaded_image("ShadowTrackerExtra", uuid);
     if (!st_hdr) {
-        HUDLog('I', "callsite: ST not loaded");
+        HUDLog('W', "callsite: ST not loaded");
         return 0;
     }
 
@@ -1298,11 +1267,11 @@ static int scan_st_callsites(void) {
     if (!load_macho_from_image(&st_info, &st_macho)) return 0;
 
     if (st_macho.text_size < 4 || st_macho.text_vmaddr < st_macho.base_vmaddr) {
-        HUDLog('I', "callsite: ST text invalid");
+        HUDLog('W', "callsite: ST text invalid");
         return 0;
     }
 
-    struct Target { uint64_t stub_va; const char* symbol; bool ptr_ret; };
+    struct Target { uint64_t stub_va; const char* symbol; };
     struct Target targets[64];
     int n_targets = 0;
     for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames) && n_targets < 64; i++) {
@@ -1311,7 +1280,6 @@ static int scan_st_callsites(void) {
         if (sva && sva >= st_macho.base_vmaddr) {
             targets[n_targets].stub_va = sva;
             targets[n_targets].symbol  = kAnoSDKNames[i];
-            targets[n_targets].ptr_ret = is_ptr_return_name(kAnoSDKNames[i]);
             n_targets++;
         }
     }
@@ -1319,6 +1287,9 @@ static int scan_st_callsites(void) {
         HUDLog('I', "callsite: no ST stubs for AnoSDK");
         return 0;
     }
+
+    HUDLog('I', "callsite: scanning ST __text, %d targets, size=0x%llx",
+           n_targets, (unsigned long long)st_macho.text_size);
 
     uint64_t text_start_va = st_macho.text_vmaddr;
     uint64_t text_off = text_start_va - st_macho.base_vmaddr;
@@ -1344,7 +1315,8 @@ static int scan_st_callsites(void) {
         for (int t = 0; t < n_targets; t++) {
             if ((uint64_t)target_va != targets[t].stub_va) continue;
 
-            uint32_t new_insn = targets[t].ptr_ret ? INSN_NOP : INSN_MOV_W0_ZERO;
+            // [v28] ALL targets → MOV W0,#0 (no skip, no init special)
+            uint32_t new_insn = INSN_MOV_W0_ZERO;
             if (n_hits < 4096) {
                 hits[n_hits].addr     = (uintptr_t)(text_base + off);
                 hits[n_hits].new_insn = new_insn;
@@ -1352,12 +1324,9 @@ static int scan_st_callsites(void) {
                                         - (uint64_t)st_macho.bytes
                                         + st_macho.base_vmaddr;
                 hits[n_hits].symbol   = targets[t].symbol;
-#if ANO_VERBOSE_HUD_HITS
-                HUDLog('O', "0x%llx: BL %s -> %s",
+                HUDLog('O', "0x%llx: BL %s -> MOV W0,#0",
                        (unsigned long long)hits[n_hits].addr,
-                       targets[t].symbol,
-                       targets[t].ptr_ret ? "NOP" : "MOV W0,#0");
-#endif
+                       targets[t].symbol);
                 n_hits++;
             }
             break;
@@ -1365,8 +1334,10 @@ static int scan_st_callsites(void) {
         n_scanned++;
     }
 
+    HUDLog('I', "callsite: scanned %d insns, %d hits", n_scanned, n_hits);
     if (n_hits == 0) return 0;
 
+    // sort by page
     for (int i = 1; i < n_hits; i++) {
         struct BlHit key = hits[i];
         uintptr_t key_page = key.addr & ~((uintptr_t)vm_page_size - 1);
@@ -1388,14 +1359,12 @@ static int scan_st_callsites(void) {
         int j = i + 1;
         while (j < n_hits && (hits[j].addr & ~(ps - 1)) == page) j++;
 
-        vm_prot_t orig = query_prot(page, ps);
-        if (orig == 0) orig = VM_PROT_READ | VM_PROT_EXECUTE;
-
         kern_return_t kr = vm_protect(mach_task_self(), page, ps, false,
                                        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
         if (kr != KERN_SUCCESS) {
+            HUDLog('E', "callsite protect fail page=0x%llx kr=%d",
+                   (unsigned long long)page, (int)kr);
             failed += (j - i);
-            diag_bc("DBG", "callsite_protect_skip page=0x%llx kr=%d", (unsigned long long)page, (int)kr);
             i = j;
             continue;
         }
@@ -1408,40 +1377,28 @@ static int scan_st_callsites(void) {
         sys_icache_invalidate((void*)page, ps);
         __builtin_arm_isb(0xf);
 
-        restore_page_prot_safe(page, ps, orig);
+        // [v27.fix4] NO restore — page stays RW+X private.
 
         for (int k = i; k < j; k++) {
             uint32_t after = 0;
             memcpy(&after, (void*)hits[k].addr, 4);
-            if (after == hits[k].new_insn) verified++;
-            else failed++;
+            if (after == hits[k].new_insn) {
+                verified++;
+            } else {
+                HUDLog('E', "callsite verify fail 0x%llx [%s] got=0x%08x want=0x%08x",
+                       (unsigned long long)hits[k].addr,
+                       hits[k].symbol, after, hits[k].new_insn);
+                failed++;
+            }
         }
 
         i = j;
     }
 
-    // Consolidated missing-symbol report (zero WRN spam)
-    int missing_cnt = 0;
-    char missing_buf[256] = {0};
-    size_t mpos = 0;
-    for (size_t t = 0; t < ARRAYSIZE(kAnoSDKNames); t++) {
-        bool seen = false;
-        for (int k = 0; k < n_hits; k++) {
-            if (strcmp(hits[k].symbol, kAnoSDKNames[t]) == 0) { seen = true; break; }
-        }
-        if (!seen) {
-            missing_cnt++;
-            if (mpos + 24 < sizeof(missing_buf)) {
-                mpos += (size_t)snprintf(missing_buf + mpos, sizeof(missing_buf) - mpos,
-                                        "%s%s", (mpos ? "," : ""), kAnoSDKNames[t] + 1);
-            }
-        }
-    }
-
-    HUDLog('O', "callsite: scanned=%d patched=%d/%d verified=%d missing=%d",
-           n_scanned, patched, n_hits, verified, missing_cnt);
-    diag_bc("OK", "callsite patched=%d/%d verified=%d missing=%s",
-            patched, n_hits, verified, missing_buf);
+    HUDLog('O', "callsite patched: %d/%d hits, verified=%d failed=%d",
+           patched, n_hits, verified, failed);
+    diag_bc("OK", "callsite patched: %d/%d verified=%d failed=%d",
+            patched, n_hits, verified, failed);
 
     g_count_callsite.fetch_add(patched);
     g_count_verified.fetch_add(verified);
@@ -1526,6 +1483,10 @@ static void install_all(void) {
                 if (g_slots[i].discovered_uuid[b] != 0) { slot_has_uuid = true; break; }
             }
             if (slot_has_uuid && memcmp(uuid, g_slots[i].discovered_uuid, 16) != 0) {
+                HUDLog('W', "UUID_DRIFT [%s] 0x%llx [%s]",
+                       g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
+                diag_bc("WRN", "UUID_DRIFT [%s] 0x%llx [%s]",
+                        g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
                 if (strcmp(g_slots[i].image, "anogs") == 0) {
                     g_disc_anogs_done.store(false, std::memory_order_release);
                 } else if (strcmp(g_slots[i].image, "ShadowTrackerExtra") == 0) {
@@ -1543,6 +1504,10 @@ static void install_all(void) {
 
             if (!exec) {
                 g_slots[i].done = true; g_slots[i].failed = true;
+                HUDLog('E', "NOEXEC [%s] 0x%llx [%s]",
+                       g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
+                diag_bc("ERR", "NOEXEC [%s] 0x%llx [%s]",
+                        g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
                 continue;
             }
 
@@ -1550,6 +1515,16 @@ static void install_all(void) {
             uint64_t got_slot = decode_stub_got(stub_va);
             if (!got_slot) {
                 g_slots[i].done = true; g_slots[i].failed = true;
+                uint32_t d0 = 0, d1 = 0, d2 = 0;
+                if (ptr_readable_safe(target, 12)) {
+                    memcpy(&d0, target, 4);
+                    memcpy(&d1, (uint8_t*)target + 4, 4);
+                    memcpy(&d2, (uint8_t*)target + 8, 4);
+                }
+                HUDLog('E', "DECODE_FAIL [%s] stub=0x%llx [%s] insns=[%08x %08x %08x]",
+                       g_slots[i].image, stub_va, g_slots[i].tag, d0, d1, d2);
+                diag_bc("ERR", "DECODE_FAIL [%s] stub=0x%llx [%s]",
+                        g_slots[i].image, stub_va, g_slots[i].tag);
                 continue;
             }
 
@@ -1558,8 +1533,25 @@ static void install_all(void) {
             if (ok) {
                 g_slots[i].done = true;
                 g_count_got.fetch_add(1);
+                const char* fn_name =
+                    (new_fn == (void*)&ano_fake_vm_read)           ? "vm_read" :
+                    (new_fn == (void*)&ano_fake_vm_read_overwrite) ? "vm_read_overwrite" :
+                    (new_fn == (void*)&ano_fake_AnoSDKGetReportData)  ? "sdk_getreport1" :
+                    (new_fn == (void*)&ano_fake_AnoSDKGetReportData2) ? "sdk_getreport2" :
+                    (new_fn == (void*)&ano_fake_AnoSDKInit)           ? "sdk_init" :
+                    (new_fn == (void*)&ano_fake_AnoSDKInitEx)         ? "sdk_initex" :
+                    (new_fn == (void*)&ano_fake_get_report_data)      ? "get_report_data" :
+                                                                         "sdk_return_zero";
+                HUDLog('O', "GOT_PATCH [%s] stub=0x%llx got=0x%llx [%s] -> %s",
+                       g_slots[i].image, stub_va, got_slot, g_slots[i].tag, fn_name);
+                diag_bc("OK", "GOT_PATCH [%s] stub=0x%llx [%s] -> %s",
+                        g_slots[i].image, stub_va, g_slots[i].tag, fn_name);
             } else {
                 g_slots[i].done = true; g_slots[i].failed = true;
+                HUDLog('E', "GOT_FAIL [%s] stub=0x%llx got=0x%llx [%s]",
+                       g_slots[i].image, stub_va, got_slot, g_slots[i].tag);
+                diag_bc("ERR", "GOT_FAIL [%s] stub=0x%llx got=0x%llx [%s]",
+                        g_slots[i].image, stub_va, got_slot, g_slots[i].tag);
             }
         }
 
@@ -1588,9 +1580,16 @@ static void install_all(void) {
         both_disc = g_disc_anogs_done.load(std::memory_order_acquire) &&
                     g_disc_st_done.load(std::memory_order_acquire);
         if (pending == 0 && both_disc) {
-            install_state_t st = (done_ok > 0) ? INSTALL_COMPLETE : INSTALL_FAILED;
+            install_state_t st;
+            if (done_fail == 0 && done_ok > 0) st = INSTALL_COMPLETE;
+            else if (done_ok > 0)              st = INSTALL_PARTIAL;
+            else                               st = INSTALL_FAILED;
             g_install_state.store(st, std::memory_order_release);
-            HUDLog('O', "===== COMPLETE: ok=%d fail=%d pending=0 =====", done_ok, done_fail);
+
+            const char* st_s = (st == INSTALL_COMPLETE) ? "COMPLETE" :
+                               (st == INSTALL_PARTIAL)  ? "PARTIAL"  : "FAILED";
+            HUDLog(st == INSTALL_COMPLETE ? 'O' : 'W',
+                   "===== %s: ok=%d fail=%d pending=0 =====", st_s, done_ok, done_fail);
             CrashDiag_MarkBootStep("BOOT_COMPLETE");
             drained = true;
             break;
@@ -1602,12 +1601,12 @@ static void install_all(void) {
         g_install_state.load(std::memory_order_acquire) == INSTALL_NONE) {
         install_state_t st = (final_ok > 0) ? INSTALL_PARTIAL : INSTALL_FAILED;
         g_install_state.store(st, std::memory_order_release);
-        HUDLog('I', "===== TIMEOUT: ok=%d fail=%d pending=%d =====",
+        HUDLog('W', "===== TIMEOUT: ok=%d fail=%d pending=%d =====",
                final_ok, final_fail, final_pend);
         CrashDiag_MarkBootStep("BOOT_TIMEOUT");
     }
 
-    HUDLog('O', "===== GOT=%d inline=%d callsite=%d verified=%d skipped=%d =====",
+    HUDLog('I', "===== GOT=%d inline=%d callsite=%d verified=%d skipped=%d =====",
            g_count_got.load(), g_count_inline.load(),
            g_count_callsite.load(), g_count_verified.load(),
            g_count_skipped.load());
@@ -1655,7 +1654,7 @@ extern "C" void anosdk_reinstall(void) {
     while (g_install_running.load(std::memory_order_acquire)) {
         usleep(10 * 1000);
         if (++spins > 600) {
-            HUDLog('I', "reinstall: timeout");
+            HUDLog('E', "reinstall: timeout");
             return;
         }
     }
@@ -1668,6 +1667,7 @@ extern "C" bool anosdk_hooks_active(void) {
 }
 
 extern "C" void anosdk_force_restart(void) {
+    HUDLog('W', "force exit");
     _exit(0);
 }
 
