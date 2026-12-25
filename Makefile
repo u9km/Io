@@ -96,7 +96,6 @@ endef
 SRCS := src/PatchNonJB.mm \
         src/ano_hook.mm \
         src/log_overlay.mm \
-        src/self_hide.mm \
         src/crash_diagnostics.mm \
         src/main.mm
 
