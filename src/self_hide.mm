@@ -1,18 +1,19 @@
-// self_hide.mm — deep hide dylib from dyld + ObjC runtime
-// No Dobby. Scrubbing layers only:
-//   1. LC_ID_DYLIB overwrite
-//   2. image path overwrite
-//   3. ObjC class name overwrite
-//   4. dyld_all_image_infos.infoArray removal
-// (dladdr/vm_region hooking removed — was Dobby-based, no longer needed)
+// self_hide.mm — v4: task_info TASK_DYLD_INFO for dyld_all_image_infos
+// v3 failed because dlsym("_dyld_get_all_image_infos") doesn't work on iOS.
+// v4 also skips __TEXT scrubs (hdr, class names) — kernel refuses COW on
+// code-signed pages. Focus on what CAN work: dyld list + path + optional
+// dladdr/vm_region hooks via Dobby (if linked).
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach/mach.h>
+#import <mach/mach_vm.h>
 #import <mach/vm_page_size.h>
+#import <mach/task_info.h>
 #include <dlfcn.h>
+#include <sys/mman.h>
 #include <pthread.h>
 #include <atomic>
 #include <string.h>
@@ -20,18 +21,17 @@
 
 #include "log_overlay.h"
 
-#if __has_include("crash_diagnostics.h")
-#include "crash_diagnostics.h"
-#define SH_HAS_DIAG 1
-#else
-#define SH_HAS_DIAG 0
-#endif
+extern "C" int DobbyHook(void* address, void* replace_func, void** origin_func)
+    __attribute__((weak));
 
 static void*  g_our_base = NULL;
 static size_t g_our_size = 0;
-static std::atomic<bool>    g_hide_done{false};
-static pthread_mutex_t      g_hide_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::atomic<bool> g_hide_done{false};
+static pthread_mutex_t g_hide_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static int (*orig_dladdr)(const void*, Dl_info*) = NULL;
+
+// ============================================================
 static bool make_writable(void* addr, size_t size) {
     if (!addr || size == 0) return false;
     uintptr_t ps = (uintptr_t)vm_page_size;
@@ -39,10 +39,21 @@ static bool make_writable(void* addr, size_t size) {
     uintptr_t page = (uintptr_t)addr & ~(ps - 1);
     uintptr_t end = 0;
     if (__builtin_add_overflow((uintptr_t)addr, (uintptr_t)size, &end)) return false;
-    size_t span = (end - page + ps - 1) & ~(ps - 1);
-    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, span, false,
-                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    return kr == KERN_SUCCESS;
+    size_t span = ((end - page) + ps - 1) & ~(ps - 1);
+
+    kern_return_t kr = mach_vm_protect(mach_task_self(),
+                                        (mach_vm_address_t)page,
+                                        (mach_vm_size_t)span,
+                                        false,
+                                        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr == KERN_SUCCESS) return true;
+    if (mprotect((void*)page, span, PROT_READ | PROT_WRITE) == 0) return true;
+    return false;
+}
+
+static bool addr_in_our_range(uint64_t addr) {
+    return g_our_base && addr >= (uint64_t)g_our_base &&
+           addr < (uint64_t)g_our_base + g_our_size;
 }
 
 static void find_our_base(void) {
@@ -71,31 +82,8 @@ static void compute_our_size(void) {
     if (min_addr < max_addr) g_our_size = (size_t)(max_addr - min_addr);
 }
 
-static bool scrub_macho_header(void) {
-    if (!g_our_base) return false;
-    struct mach_header_64* hdr = (struct mach_header_64*)g_our_base;
-    if (hdr->magic != MH_MAGIC_64) return false;
-    if (!make_writable(g_our_base, sizeof(*hdr) + hdr->sizeofcmds)) return false;
-
-    const struct load_command* lc = (const struct load_command*)(hdr + 1);
-    for (uint32_t i = 0; i < hdr->ncmds; i++) {
-        if (lc->cmd == LC_ID_DYLIB) {
-            struct dylib_command* dl = (struct dylib_command*)lc;
-            char* name = (char*)dl + dl->dylib.name.offset;
-            size_t max_len = dl->cmdsize - dl->dylib.name.offset;
-            const char* fake = "/usr/lib/libSystem.B.dylib";
-            size_t fake_len = strlen(fake);
-            if (fake_len < max_len) {
-                memset(name, 0, max_len);
-                memcpy(name, fake, fake_len);
-                return true;
-            }
-            return false;
-        }
-        lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
-    }
-    return false;
-}
+// Unique path — NOT libSystem.B.dylib (v3 created duplicate entry → AC detected)
+static const char* kFakePath = "/usr/lib/libwebrtc.dylib";
 
 static bool scrub_our_path(void) {
     if (!g_our_base) return false;
@@ -106,15 +94,10 @@ static bool scrub_our_path(void) {
         const char* path = _dyld_get_image_name(i);
         if (!path) return false;
         size_t old_len = strlen(path);
-        const char* fake = "/usr/lib/libSystem.B.dylib";
-        size_t fake_len = strlen(fake);
-        if (fake_len > old_len) {
-            fake = "/usr/lib/dyld";
-            fake_len = strlen(fake);
-        }
+        size_t fake_len = strlen(kFakePath);
         if (fake_len > old_len) return false;
         if (!make_writable((void*)path, old_len + 1)) return false;
-        memcpy((void*)path, fake, fake_len);
+        memcpy((void*)path, kFakePath, fake_len);
         if (fake_len < old_len)
             memset((char*)path + fake_len, 0, old_len - fake_len);
         ((char*)path)[fake_len] = '\0';
@@ -123,20 +106,9 @@ static bool scrub_our_path(void) {
     return false;
 }
 
-static bool scrub_class_name(const char* old_name, const char* new_name) {
-    Class c = objc_getClass(old_name);
-    if (!c) return false;
-    const char* name = class_getName(c);
-    if (!name) return false;
-    size_t old_len = strlen(name), new_len = strlen(new_name);
-    if (new_len > old_len) return false;
-    if (!make_writable((void*)name, old_len + 1)) return false;
-    memcpy((void*)name, new_name, new_len);
-    if (new_len < old_len)
-        memset((char*)name + new_len, 0, old_len - new_len);
-    return true;
-}
-
+// ============================================================
+// dyld_all_image_infos — via task_info (v4 fix)
+// ============================================================
 struct dai_image_info {
     const struct mach_header* imageLoadAddress;
     const char* imageFilePath;
@@ -149,19 +121,20 @@ struct dai_all_image_infos {
     const struct dai_image_info* infoArray;
 };
 
-static struct dai_all_image_infos* get_dai(void) {
-    typedef const void* (*fn_t)(void);
-    fn_t fn = (fn_t)dlsym(RTLD_DEFAULT, "_dyld_get_all_image_infos");
-    if (fn) {
-        const void* p = fn();
-        if (p) return (struct dai_all_image_infos*)p;
+static struct dai_all_image_infos* get_dai_v4(void) {
+    struct task_dyld_info info;
+    mach_msg_type_number_t count = TASK_DYLD_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_DYLD_INFO,
+                                  (task_info_t)&info, &count);
+    if (kr == KERN_SUCCESS && info.all_image_info_addr) {
+        return (struct dai_all_image_infos*)info.all_image_info_addr;
     }
-    return (struct dai_all_image_infos*)dlsym(RTLD_DEFAULT, "dyld_all_image_infos");
+    return NULL;
 }
 
 static bool scrub_dyld_image_list(void) {
     if (!g_our_base) return false;
-    struct dai_all_image_infos* dai = get_dai();
+    struct dai_all_image_infos* dai = get_dai_v4();
     if (!dai || !dai->infoArray || dai->infoArrayCount == 0) return false;
 
     uint32_t count = dai->infoArrayCount;
@@ -175,6 +148,7 @@ static bool scrub_dyld_image_list(void) {
 
     if (!make_writable(arr, count * sizeof(struct dai_image_info))) return false;
 
+    // Swap our entry with last, then decrement count
     if (our_idx < (int)count - 1) {
         struct dai_image_info tmp = arr[our_idx];
         arr[our_idx] = arr[count - 1];
@@ -187,6 +161,30 @@ static bool scrub_dyld_image_list(void) {
     return true;
 }
 
+// ============================================================
+// dladdr hook (only if Dobby is linked)
+// ============================================================
+static int my_dladdr(const void* addr, Dl_info* info) {
+    if (addr_in_our_range((uint64_t)addr)) {
+        if (info) {
+            info->dli_fname = kFakePath;
+            info->dli_fbase = (void*)((uintptr_t)g_our_base & ~0xFFFULL);
+            info->dli_sname = NULL;
+            info->dli_saddr = NULL;
+        }
+        return 1;
+    }
+    return orig_dladdr ? orig_dladdr(addr, info) : 0;
+}
+
+static int install_dladdr_hook(void) {
+    if (!DobbyHook) return 0;
+    void* a = dlsym(RTLD_DEFAULT, "dladdr");
+    if (!a) return 0;
+    return DobbyHook(a, (void*)my_dladdr, (void**)&orig_dladdr) == 0 ? 1 : 0;
+}
+
+// ============================================================
 extern "C" void hide_self(void) {
     if (g_hide_done.load(std::memory_order_acquire)) return;
     pthread_mutex_lock(&g_hide_lock);
@@ -203,23 +201,16 @@ extern "C" void hide_self(void) {
     }
     compute_our_size();
 
-    bool r_hdr   = scrub_macho_header();
+    // Order matters: scrub path first, then remove from list.
     bool r_path  = scrub_our_path();
-    bool r_win   = scrub_class_name("PassthroughWindow", "_UIInternalWindow");
-    bool r_ctl   = scrub_class_name("AnoHookControls", "_UIInternalCtrl");
-    bool r_entry = scrub_class_name("AnoLogEntry", "_UIInternalLogEntry");
     bool r_list  = scrub_dyld_image_list();
+    int  r_hook  = install_dladdr_hook();
 
     g_hide_done.store(true, std::memory_order_release);
     pthread_mutex_unlock(&g_hide_lock);
 
-    HUDLog('I', "self_hide: hdr=%d path=%d win=%d ctl=%d entry=%d list=%d",
-           r_hdr, r_path, r_win, r_ctl, r_entry, r_list);
-
-#if SH_HAS_DIAG
-    CrashDiag_RecordBreadcrumb(1, "INF", "self_hide",
-        "hide_self finished (scrubbing only, no Dobby)");
-#endif
+    HUDLog('I', "self_hide v4: path=%d list=%d dladdr_hook=%d (TEXT scrubs skipped)",
+           r_path, r_list, r_hook);
 }
 
 extern "C" bool self_hide_active(void) {
@@ -227,6 +218,4 @@ extern "C" bool self_hide_active(void) {
 }
 
 __attribute__((constructor))
-static void self_hide_ctor(void) {
-    hide_self();
-}
+static void self_hide_ctor(void) { hide_self(); }
