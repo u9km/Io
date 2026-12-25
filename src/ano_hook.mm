@@ -1,10 +1,10 @@
-// ano_hook.mm — v29 — crash fixes:
-//   [1] 6 output-param imports now return KERN_INVALID_ADDRESS (1) or KERN_FAILURE (5)
-//       instead of 0 (success) with uninitialized outputs — SDK reads garbage otherwise.
-//   [2] ano_fake_AnoSDKInit/InitEx return 0 (consistent with callsite patch).
-//   [3] batch_ptr uses LDR x16, #8; BR x16 — actually jumps to stub (was LDR x0, #8; RET
-//       which returned target address as buffer pointer).
-//   [4] scan_st_callsites skips ptr-return targets — GOT fake handles them properly.
+// ano_hook.mm — v30:
+// [FIX 1] SecItem fakes return proper errSec* codes instead of 0+uninitialized result.
+// [FIX 2] CC_* fakes fill output buffer with zeros instead of leaving garbage.
+// [FIX 3] Only _ptrace in kImportNames — _dladdr/_task_info/_vm_region_* left
+//         unpatched (returning error there tripped anti-cheat's own environment
+//         detection, not ours).
+// [FIX 4] Removed immediate __attribute__((constructor)) — main.mm delays 5s.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -61,6 +61,7 @@ static const uint32_t INSN_MOV_W0_ZERO = 0x52800000u;
 
 // ---------- Fake functions ----------
 extern "C" uint64_t ano_fake_return_zero(void) { return 0; }
+extern "C" uint64_t ano_fake_return_minus1(void) { return (uint64_t)-1; }
 
 static uint8_t g_safe_report[4096] __attribute__((aligned(16))) = {0};
 
@@ -76,6 +77,48 @@ extern "C" void* ano_sdk_report_stub(void* a0, void* a1, void* a2, void* a3) {
     if (p > 0x100000 && p < 0x7000000000ULL) *(size_t*)a0 = 0;
     return g_safe_report;
 }
+
+// [FIX 1] SecItem fakes — proper Keychain error codes (prevent garbage CFTypeRef)
+extern "C" int ano_fake_SecItemCopyMatching(void* query, void* result) {
+    (void)query; (void)result;
+    return -25300;  // errSecItemNotFound
+}
+extern "C" int ano_fake_SecItemAdd(void* attrs, void* result) {
+    (void)attrs; (void)result;
+    return 0;  // errSecSuccess (fake — nothing stored)
+}
+extern "C" int ano_fake_SecItemDelete(void* query) {
+    (void)query;
+    return 0;
+}
+extern "C" int ano_fake_SecItemUpdate(void* query, void* attrs) {
+    (void)query; (void)attrs;
+    return 0;
+}
+
+// [FIX 2] CC_* fakes — fill output with zeros (avoid garbage hash read)
+extern "C" unsigned char* ano_fake_CC_MD5(const void* data, unsigned int len, unsigned char* md) {
+    (void)data; (void)len;
+    if (md) memset(md, 0, 16);
+    return md;
+}
+extern "C" unsigned char* ano_fake_CC_SHA1(const void* data, unsigned int len, unsigned char* md) {
+    (void)data; (void)len;
+    if (md) memset(md, 0, 20);
+    return md;
+}
+extern "C" unsigned char* ano_fake_CC_SHA256(const void* data, unsigned int len, unsigned char* md) {
+    (void)data; (void)len;
+    if (md) memset(md, 0, 32);
+    return md;
+}
+extern "C" unsigned char* ano_fake_CC_SHA512(const void* data, unsigned int len, unsigned char* md) {
+    (void)data; (void)len;
+    if (md) memset(md, 0, 64);
+    return md;
+}
+extern "C" int ano_fake_CCCrypt(void) { return 0; }       // kCCSuccess
+extern "C" int ano_fake_CCCryptorCreate(void) { return 0; }
 
 extern "C" int ano_fake_vm_read(uint32_t task, uintptr_t addr, size_t size,
                                  uintptr_t* out_data, uint32_t* out_cnt) {
@@ -94,15 +137,6 @@ extern "C" int ano_fake_vm_read_overwrite(uint32_t task, uintptr_t addr, size_t 
     if (out_size) *out_size = size;
     return 0;
 }
-
-// [FIX 1] Output-param fakes — return error codes, no garbage outputs.
-// Without these, SDK reads uninitialized `*addr`/`*size`/`*info` and crashes.
-extern "C" int ano_fake_vm_region_64(void) { return 1; }       // KERN_INVALID_ADDRESS
-extern "C" int ano_fake_vm_region_recurse_64(void) { return 1; }
-extern "C" int ano_fake_mach_vm_region_recurse(void) { return 1; }
-extern "C" int ano_fake_task_info(void) { return 5; }          // KERN_FAILURE
-extern "C" int ano_fake_pid_for_task(void) { return 5; }
-extern "C" int ano_fake_task_get_special_port(void) { return 5; }
 
 extern "C" void* ano_fake_AnoSDKGetReportData(void* out_size) {
     CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA, (uint64_t)(uintptr_t)&g_safe_report);
@@ -141,7 +175,6 @@ CD_SDK_FAKE_RET0(AnoSDKOnRecvData,             CD_SDK_ID_ONRECVDATA)
 CD_SDK_FAKE_RET0(AnoSDKIoctl,                  CD_SDK_ID_IOCTL)
 CD_SDK_FAKE_RET0(AnoSDKIoctlOld,               CD_SDK_ID_IOCTLOLD)
 
-// [FIX 2] Init/InitEx now return 0 (success) — matches callsite MOV W0,#0
 extern "C" uint64_t ano_fake_AnoSDKInit(void) {
     CrashDiag_RecordSDKCall(CD_SDK_ID_INIT, 0);
     return 0;
@@ -221,14 +254,9 @@ static bool hex2bytes_sized(const char* hex, uint8_t* out, size_t out_size) {
     return true;
 }
 
-// ---------- ARM64 encoder [FIX 3] ----------
-// Was: LDR x0, #8 ; RET — returns target address as x0 (WRONG)
-// Now: LDR x16, #8 ; BR x16 — jumps to target (correct)
 static bool encode_ldr_lit_ret(uint8_t out[16], uint64_t target) {
-    // LDR x16, #8: imm19=2 (offset 8/4), Rt=16 → 0x58000050
-    // BR x16: Rn=16 at bits 9-5 → 0xD61F0200
-    uint32_t ldr = 0x58000050u;
-    uint32_t br  = 0xD61F0200u;
+    uint32_t ldr = 0x58000050u;   // LDR x16, #8
+    uint32_t br  = 0xD61F0200u;   // BR x16
     memcpy(out + 0, &ldr, 4);
     memcpy(out + 4, &br, 4);
     memcpy(out + 8, &target, 8);
@@ -283,8 +311,7 @@ static void decrypt_known(void) {
     memcpy(known, kEncOffsets, bytes);
     chacha20_xor((uint8_t*)known, bytes, kOffsetsKey, kOffsetsNonce);
     for (uint32_t i = 0; i < kOffsetsCount; i++) {
-        add_slot_ex(known[i], "anogs", "known14", PATCH_ZERO, 8, false,
-                    nullptr, nullptr);
+        add_slot_ex(known[i], "anogs", "known14", PATCH_ZERO, 8, false, nullptr, nullptr);
     }
     memset(known, 0, bytes);
     free(known);
@@ -350,7 +377,6 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
         if (ldr_rt != 16u && ldr_rt != 17u) return 0;
         if ((i2 & 0xFFFFFC1Fu) != 0xD61F0000u) return 0;
         if (((i2 >> 5) & 0x1Fu) != ldr_rt) return 0;
-
         int64_t imm19 = (int64_t)((i1 >> 5) & 0x7FFFFu);
         if (imm19 & (1LL << 18)) imm19 |= ~((1LL << 19) - 1);
         uint64_t ldr_pc = stub_va + 4;
@@ -368,13 +394,11 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
     if ((i0 & 0x9F000000u) != 0x90000000u) return 0;
     uint32_t adrp_rd = i0 & 0x1Fu;
     if (adrp_rd != 16u && adrp_rd != 17u) return 0;
-
     int64_t immlo = (i0 >> 29) & 3u;
     int64_t immhi = (i0 >> 5) & 0x7FFFFu;
     int64_t imm21 = (immhi << 2) | immlo;
     if (imm21 & (1LL << 20)) imm21 |= ~((1LL << 21) - 1);
     int64_t imm = imm21 << 12;
-
     uint64_t pc_page = stub_va & ~0xFFFULL;
     uint64_t page;
     if (imm >= 0) page = pc_page + (uint64_t)imm;
@@ -383,15 +407,12 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
         if (pc_page < mag) return 0;
         page = pc_page - mag;
     }
-
     if ((i1 & 0xFFC00000u) != 0xF9400000u) return 0;
     if ((i1 & 0x1Fu) != adrp_rd) return 0;
     if (((i1 >> 5) & 0x1Fu) != adrp_rd) return 0;
     uint64_t off = ((i1 >> 10) & 0xFFFu) << 3;
-
     if ((i2 & 0xFFFFFC1Fu) != 0xD61F0000u) return 0;
     if (((i2 >> 5) & 0x1Fu) != adrp_rd) return 0;
-
     return page + off;
 }
 
@@ -432,12 +453,10 @@ static bool walk_load_commands(const struct mach_header_64* hdr,
     if (!hdr || hdr->magic != MH_MAGIC_64 || hdr->cputype != CPU_TYPE_ARM64) return false;
     if ((hdr->sizeofcmds % 8u) != 0) return false;
     if (hdr->ncmds == 0 || hdr->ncmds > 4096) return false;
-
     uint64_t cmds_end = 0;
     if (__builtin_add_overflow(sizeof(struct mach_header_64),
                                (uint64_t)hdr->sizeofcmds, &cmds_end)) return false;
     if (!ptr_readable_safe(hdr, (size_t)cmds_end)) return false;
-
     uint64_t off = sizeof(struct mach_header_64);
     uint32_t remaining = hdr->ncmds;
     while (remaining > 0 && off + sizeof(struct load_command) <= cmds_end) {
@@ -498,11 +517,9 @@ static bool get_image_info(void* header, ImageInfo* out) {
     if (!ptr_readable_safe(header, sizeof(struct mach_header_64))) return false;
     const struct mach_header_64* hdr = (const struct mach_header_64*)header;
     if (hdr->magic != MH_MAGIC_64) return false;
-
     struct img_scan_ctx ctx = {};
     if (!walk_load_commands(hdr, img_scan_cb, &ctx)) return false;
     if (!ctx.found_base) return false;
-
     intptr_t slide = 0;
     bool found_slide = false;
     uint32_t img_count = _dyld_image_count();
@@ -514,7 +531,6 @@ static bool get_image_info(void* header, ImageInfo* out) {
         }
     }
     if (!found_slide) return false;
-
     out->hdr = hdr;
     out->base_vmaddr = ctx.base_vmaddr;
     out->text_vmaddr = ctx.found_text ? ctx.text_vmaddr : ctx.base_vmaddr;
@@ -570,7 +586,6 @@ static void* rva_to_live(const ImageInfo* info, uint64_t rva,
     if (out_exec)  *out_exec = false;
     if (out_in_any) *out_in_any = false;
     if (!info || !info->valid || rva == 0) return NULL;
-
     uint64_t va = 0;
     if (__builtin_add_overflow(info->base_vmaddr, rva, &va)) return NULL;
     const struct mach_header_64* hdr = info->hdr;
@@ -676,11 +691,9 @@ static bool load_macho_from_image(const ImageInfo* info, MachO* m) {
     m->bytes = (const uint8_t*)info->hdr;
     m->base_vmaddr = info->base_vmaddr;
     m->slide = info->slide;
-
     struct macho_scan_ctx ctx = {};
     ctx.m = m;
     if (!walk_load_commands(info->hdr, macho_scan_cb, &ctx)) return false;
-
     m->text_vmaddr = ctx.text_vmaddr;
     m->text_size   = ctx.text_size;
 
@@ -742,7 +755,6 @@ static bool load_macho_from_image(const ImageInfo* info, MachO* m) {
 static uint64_t macho_symtab_lookup(const MachO* m, const char* sym_name) {
     if (!m || !m->syms || !m->strs || !sym_name) return 0;
     if (m->nsyms == 0 || m->strsize == 0) return 0;
-
     const struct mach_header_64* hdr = (const struct mach_header_64*)m->bytes;
     if (!hdr) return 0;
 
@@ -818,7 +830,6 @@ static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
         if (image_filter && !strstr(path, image_filter)) continue;
         const struct mach_header_64* hdr = (const struct mach_header_64*)_dyld_get_image_header(i);
         if (!hdr || hdr->magic != MH_MAGIC_64) continue;
-
         intptr_t slide = _dyld_get_image_vmaddr_slide(i);
         uint64_t base_vmaddr = 0;
         const struct symtab_command*   symtab = nullptr;
@@ -838,9 +849,7 @@ static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
             lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
         }
         if (!symtab || !dysymtab || !linkedit || !base_vmaddr) continue;
-        if (symtab->nsyms == 0)           continue;
-        if (symtab->strsize < 1)          continue;
-        if (dysymtab->nindirectsyms == 0) continue;
+        if (symtab->nsyms == 0 || symtab->strsize < 1 || dysymtab->nindirectsyms == 0) continue;
 
         uint64_t link_start = linkedit->fileoff;
         uint64_t link_end = 0;
@@ -863,8 +872,7 @@ static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
         if (__builtin_add_overflow((uintptr_t)linkedit->vmaddr, (uintptr_t)slide, &lbase)) continue;
         const struct nlist_64* syms = (const struct nlist_64*)
             (lbase + ((uint64_t)symtab->symoff - link_start));
-        const char* strs = (const char*)
-            (lbase + ((uint64_t)symtab->stroff - link_start));
+        const char* strs = (const char*)(lbase + ((uint64_t)symtab->stroff - link_start));
         const uint32_t* indirect = (const uint32_t*)
             (lbase + ((uint64_t)dysymtab->indirectsymoff - link_start));
         if (!ptr_readable_safe(syms, (size_t)sym_bytes)) continue;
@@ -943,25 +951,21 @@ static bool is_ptr_return_name(const char* name) {
     return false;
 }
 
+// [FIX 3] Only _ptrace here — dladdr/task_info/vm_region left untouched
 static const char* kImportNames[] = {
-    "_ptrace", "_vm_read", "_vm_read_overwrite",
-    "_vm_region_64", "_vm_region_recurse_64", "_mach_vm_region_recurse",
-    "_task_info", "_pid_for_task", "_task_get_special_port",
-    "_getmntinfo", "_proc_regionfilename", "_dladdr",
+    "_ptrace",
 };
 
+// ---------- ANO SDK dual-path add helper ----------
 static void add_ano_sdk_slots_from_macho(const MachO* m,
                                          const char* image_tag,
                                          const void* image_hdr,
                                          int* out_stub, int* out_sym) {
-    int stub_cnt = 0;
-    int sym_cnt  = 0;
+    int stub_cnt = 0, sym_cnt = 0;
     const uint8_t* uuid_ptr = m->has_uuid ? m->uuid : nullptr;
-
     for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames); i++) {
         const char* name = kAnoSDKNames[i];
         bool ptr_return = is_ptr_return_name(name);
-
         uint32_t stub_sz = 0;
         uint64_t sva = mem_stub_for(m, name, &stub_sz);
         if (sva) {
@@ -969,21 +973,15 @@ static void add_ano_sdk_slots_from_macho(const MachO* m,
                 ? NULL
                 : ((stub_sz >= 8) ? PATCH_ZERO : PATCH_RET);
             if (add_slot_ex(sva - m->base_vmaddr, image_tag, name,
-                            patch, stub_sz, true, uuid_ptr, image_hdr)) {
-                stub_cnt++;
-            }
+                            patch, stub_sz, true, uuid_ptr, image_hdr)) stub_cnt++;
         }
-
         uint64_t rva = macho_symtab_lookup(m, name);
         if (rva) {
             const char* patch = ptr_return ? NULL : PATCH_ZERO;
             if (add_slot_ex(rva, image_tag, name, patch, 16, false,
-                            uuid_ptr, image_hdr)) {
-                sym_cnt++;
-            }
+                            uuid_ptr, image_hdr)) sym_cnt++;
         }
     }
-
     if (out_stub) *out_stub = stub_cnt;
     if (out_sym)  *out_sym  = sym_cnt;
 }
@@ -991,7 +989,6 @@ static void add_ano_sdk_slots_from_macho(const MachO* m,
 static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
     int stub_hits = 0, sdk_stub = 0, sdk_sym = 0;
     (void)info;
-
     for (size_t i = 0; i < ARRAYSIZE(kStubSymbols); i++) {
         uint32_t stub_sz = 0;
         uint64_t sva = mem_stub_for(m, kStubSymbols[i], &stub_sz);
@@ -1008,24 +1005,17 @@ static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
         if (sva) {
             const char* p = (stub_sz >= 8) ? PATCH_ZERO : PATCH_RET;
             add_slot_ex(sva - m->base_vmaddr, "anogs", kImportNames[i], p,
-                        stub_sz, true,
-                        m->has_uuid ? m->uuid : nullptr, m->bytes);
+                        stub_sz, true, m->has_uuid ? m->uuid : nullptr, m->bytes);
             stub_hits++;
         }
     }
-
     add_ano_sdk_slots_from_macho(m, "anogs", m->bytes, &sdk_stub, &sdk_sym);
-
     HUDLog('I', "anogs: crypto_stub=%d SDK_stub=%d SDK_sym=%d (slots=%d ovf=%d)",
            stub_hits, sdk_stub, sdk_sym, g_slot_n, g_slot_overflow);
-    diag_bc("INF", "anogs: crypto=%d sdk_stub=%d sdk_sym=%d",
-            stub_hits, sdk_stub, sdk_sym);
 }
 
 static void discover_st_live(void) {
-    int sdk_stub = 0, sdk_sym = 0;
-    int st_imports = 0;
-
+    int sdk_stub = 0, sdk_sym = 0, st_imports = 0;
     uint32_t img_count = _dyld_image_count();
     for (uint32_t j = 0; j < img_count; j++) {
         const char* p = _dyld_get_image_name(j);
@@ -1050,7 +1040,6 @@ static void discover_st_live(void) {
             }
         }
     }
-
     uint8_t uuid[16] = {0};
     void* hdr = find_loaded_image("ShadowTrackerExtra", uuid);
     if (hdr) {
@@ -1064,24 +1053,24 @@ static void discover_st_live(void) {
             }
         }
     }
-
     HUDLog('I', "ST: imports=%d SDK_stub=%d SDK_sym=%d (slots=%d ovf=%d)",
            st_imports, sdk_stub, sdk_sym, g_slot_n, g_slot_overflow);
-    diag_bc("INF", "ST: imports=%d sdk_stub=%d sdk_sym=%d",
-            st_imports, sdk_stub, sdk_sym);
 }
 
-// [FIX 1] pick_fake — route output-param imports to error-return fakes
+// ---------- pick_fake ----------
 static void* pick_fake(const Slot& s) {
     const char* tag = s.tag;
-    if (strcmp(tag, "_vm_read") == 0) return (void*)&ano_fake_vm_read;
-    if (strcmp(tag, "_vm_read_overwrite") == 0) return (void*)&ano_fake_vm_read_overwrite;
-    if (strcmp(tag, "_vm_region_64") == 0) return (void*)&ano_fake_vm_region_64;
-    if (strcmp(tag, "_vm_region_recurse_64") == 0) return (void*)&ano_fake_vm_region_recurse_64;
-    if (strcmp(tag, "_mach_vm_region_recurse") == 0) return (void*)&ano_fake_mach_vm_region_recurse;
-    if (strcmp(tag, "_task_info") == 0) return (void*)&ano_fake_task_info;
-    if (strcmp(tag, "_pid_for_task") == 0) return (void*)&ano_fake_pid_for_task;
-    if (strcmp(tag, "_task_get_special_port") == 0) return (void*)&ano_fake_task_get_special_port;
+    if (strcmp(tag, "_ptrace") == 0) return (void*)&ano_fake_return_zero;
+    if (strcmp(tag, "_SecItemCopyMatching") == 0) return (void*)&ano_fake_SecItemCopyMatching;
+    if (strcmp(tag, "_SecItemAdd") == 0) return (void*)&ano_fake_SecItemAdd;
+    if (strcmp(tag, "_SecItemDelete") == 0) return (void*)&ano_fake_SecItemDelete;
+    if (strcmp(tag, "_SecItemUpdate") == 0) return (void*)&ano_fake_SecItemUpdate;
+    if (strcmp(tag, "_CC_MD5") == 0) return (void*)&ano_fake_CC_MD5;
+    if (strcmp(tag, "_CC_SHA1") == 0) return (void*)&ano_fake_CC_SHA1;
+    if (strcmp(tag, "_CC_SHA256") == 0) return (void*)&ano_fake_CC_SHA256;
+    if (strcmp(tag, "_CC_SHA512") == 0) return (void*)&ano_fake_CC_SHA512;
+    if (strcmp(tag, "_CCCrypt") == 0) return (void*)&ano_fake_CCCrypt;
+    if (strcmp(tag, "_CCCryptorCreate") == 0) return (void*)&ano_fake_CCCryptorCreate;
     if (strcmp(tag, "_AnoSDKGetReportData") == 0) return (void*)&ano_fake_AnoSDKGetReportData;
     if (strcmp(tag, "_AnoSDKGetReportData2") == 0) return (void*)&ano_fake_AnoSDKGetReportData2;
     if (strcmp(tag, "_AnoSDKGetReportData3") == 0) return (void*)&ano_fake_AnoSDKGetReportData3;
@@ -1105,46 +1094,36 @@ static void* pick_fake(const Slot& s) {
     return (void*)&ano_fake_return_zero;
 }
 
-// ---------- batch-per-page inline patching ----------
+// ---------- batch inline ----------
 static bool install_page_batch(void) {
     struct PB {
-        uintptr_t page_start;
-        size_t    span;
-        int       slots[64];
-        void*     targets[64];
-        int       n;
+        uintptr_t page_start; size_t span;
+        int slots[64]; void* targets[64]; int n;
     };
     struct PB batches[128];
     int n_batches = 0;
-
     uintptr_t ps = (uintptr_t)vm_page_size;
 
     pthread_mutex_lock(&g_slots_lock);
     for (int i = 0; i < g_slot_n; i++) {
         Slot* s = &g_slots[i];
         if (s->done || s->is_stub) continue;
-
         uint8_t uuid[16] = {0};
         void* header = find_loaded_image(s->image, uuid);
         if (!header) continue;
-
         bool has_uuid = false;
         for (int b = 0; b < 16; b++) if (s->discovered_uuid[b]) { has_uuid = true; break; }
         if (has_uuid && memcmp(uuid, s->discovered_uuid, 16) != 0) continue;
-
         ImageInfo info;
         if (!get_image_info(header, &info)) continue;
         bool exec = false;
         void* target = rva_to_live(&info, s->rva, &exec, nullptr);
         if (!target || !exec) continue;
-
         size_t need = s->patch ? strlen(s->patch) / 2 : 16;
         if (need == 0) need = 4;
         uintptr_t t = (uintptr_t)target;
-
         if (((t & (ps - 1)) + need) > ps) continue;
         if (!ptr_readable_safe(target, need)) continue;
-
         uintptr_t page = t & ~(ps - 1);
         int bi = -1;
         for (int b = 0; b < n_batches; b++) {
@@ -1152,9 +1131,7 @@ static bool install_page_batch(void) {
         }
         if (bi < 0 && n_batches < 128) {
             bi = n_batches++;
-            batches[bi].page_start = page;
-            batches[bi].span = ps;
-            batches[bi].n = 0;
+            batches[bi].page_start = page; batches[bi].span = ps; batches[bi].n = 0;
         }
         if (bi < 0 || batches[bi].n >= 64) continue;
         int k = batches[bi].n++;
@@ -1167,36 +1144,27 @@ static bool install_page_batch(void) {
     for (int b = 0; b < n_batches; b++) {
         struct PB* B = &batches[b];
         if (B->n == 0) continue;
-
         kern_return_t kr = vm_protect(mach_task_self(), B->page_start, B->span,
                                        false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
         if (kr != KERN_SUCCESS) {
-            HUDLog('E', "BATCH_PROTECT fail kr=%d page=0x%llx",
-                   (int)kr, (unsigned long long)B->page_start);
             for (int k = 0; k < B->n; k++) {
                 Slot* s = &g_slots[B->slots[k]];
                 s->done = true; s->failed = true;
             }
             continue;
         }
-
         for (int k = 0; k < B->n; k++) {
             int idx = B->slots[k];
             Slot* s = &g_slots[idx];
             void* target = B->targets[k];
             bool ok = false;
-            const char* method = "";
-
             if (s->patch == NULL) {
-                // [FIX 3] LDR x16, #8; BR x16 — actually jumps to stub
                 uint8_t bytes[16] = {0};
                 encode_ldr_lit_ret(bytes, (uint64_t)(uintptr_t)&ano_sdk_report_stub);
                 uint32_t i0, i1; uint64_t lit;
                 memcpy(&i0, bytes, 4);
                 memcpy(&i1, bytes + 4, 4);
                 memcpy(&lit, bytes + 8, 8);
-                // Write branch first, then literal, then final branch-instruction
-                // ensures any concurrent execution sees consistent state.
                 __atomic_store_n((uint32_t*)((uint8_t*)target + 4), i1, __ATOMIC_RELEASE);
                 if ((((uintptr_t)target + 8) & 7) == 0) {
                     __atomic_store_n((uint64_t*)((uint8_t*)target + 8), lit, __ATOMIC_RELEASE);
@@ -1207,7 +1175,6 @@ static bool install_page_batch(void) {
                 }
                 __atomic_store_n((uint32_t*)target, i0, __ATOMIC_RELEASE);
                 ok = (memcmp(target, bytes, 16) == 0);
-                method = "batch_ptr";
             } else {
                 size_t nb = strlen(s->patch) / 2;
                 uint8_t bytes[8] = {0};
@@ -1225,40 +1192,21 @@ static bool install_page_batch(void) {
                     __atomic_store_n((uint32_t*)target, v, __ATOMIC_RELEASE);
                 }
                 ok = (memcmp(target, bytes, nb) == 0);
-                method = "batch_zero";
             }
-
             if (ok) {
-                s->done = true;
-                g_count_inline.fetch_add(1);
-                patched++;
-                HUDLog('O', "BATCH_INLINE [%s] 0x%llx [%s] -> %s",
-                       s->image, s->rva, s->tag, method);
-                diag_bc("OK", "BATCH_INLINE [%s] 0x%llx [%s] -> %s",
-                        s->image, s->rva, s->tag, method);
+                s->done = true; g_count_inline.fetch_add(1); patched++;
             } else {
                 s->done = true; s->failed = true;
-                HUDLog('E', "BATCH_INLINE_FAIL [%s] 0x%llx [%s]",
-                       s->image, s->rva, s->tag);
-                diag_bc("ERR", "BATCH_INLINE_FAIL [%s] 0x%llx [%s]",
-                        s->image, s->rva, s->tag);
             }
         }
-
         sys_icache_invalidate((void*)B->page_start, B->span);
         __builtin_arm_isb(0xf);
     }
-
     HUDLog('I', "batch done: batches=%d patched=%d", n_batches, patched);
-    diag_bc("INF", "batch done: batches=%d patched=%d", n_batches, patched);
     return patched > 0;
 }
 
-// ============================================================
-// [FIX 4] scan_st_callsites — skip ptr-return targets
-//   Ptr-return functions (GetReportData*) need valid buffer + size=0 from GOT.
-//   MOV W0,#0 returns NULL — SDK might treat as error/crash.
-// ============================================================
+// ---------- callsite ----------
 struct BlHit {
     uintptr_t addr;
     uint32_t  new_insn;
@@ -1269,21 +1217,12 @@ struct BlHit {
 static int scan_st_callsites(void) {
     uint8_t uuid[16] = {0};
     void* st_hdr = find_loaded_image("ShadowTrackerExtra", uuid);
-    if (!st_hdr) {
-        HUDLog('W', "callsite: ST not loaded");
-        return 0;
-    }
-
+    if (!st_hdr) return 0;
     ImageInfo st_info;
     if (!get_image_info(st_hdr, &st_info)) return 0;
-
     MachO st_macho;
     if (!load_macho_from_image(&st_info, &st_macho)) return 0;
-
-    if (st_macho.text_size < 4 || st_macho.text_vmaddr < st_macho.base_vmaddr) {
-        HUDLog('W', "callsite: ST text invalid");
-        return 0;
-    }
+    if (st_macho.text_size < 4 || st_macho.text_vmaddr < st_macho.base_vmaddr) return 0;
 
     struct Target { uint64_t stub_va; const char* symbol; };
     struct Target targets[64];
@@ -1297,13 +1236,7 @@ static int scan_st_callsites(void) {
             n_targets++;
         }
     }
-    if (n_targets == 0) {
-        HUDLog('I', "callsite: no ST stubs for AnoSDK");
-        return 0;
-    }
-
-    HUDLog('I', "callsite: scanning ST __text, %d targets, size=0x%llx",
-           n_targets, (unsigned long long)st_macho.text_size);
+    if (n_targets == 0) return 0;
 
     uint64_t text_start_va = st_macho.text_vmaddr;
     uint64_t text_off = text_start_va - st_macho.base_vmaddr;
@@ -1311,113 +1244,58 @@ static int scan_st_callsites(void) {
     uint64_t text_size = st_macho.text_size;
 
     static struct BlHit hits[4096];
-    int n_hits = 0;
-    int n_scanned = 0;
-    int n_skipped_ptr = 0;
-
+    int n_hits = 0, n_skipped_ptr = 0;
     for (uint64_t off = 0; off + 4 <= text_size; off += 4) {
         uint32_t insn;
         memcpy(&insn, text_base + off, 4);
-
         if ((insn & 0xFC000000u) != 0x94000000u) continue;
-
         int32_t imm26 = (int32_t)(insn & 0x03FFFFFFu);
         if (imm26 & 0x02000000) imm26 |= 0xFC000000;
-
         int64_t pc_va = (int64_t)text_start_va + (int64_t)off;
         int64_t target_va = pc_va + ((int64_t)imm26 << 2);
-
         for (int t = 0; t < n_targets; t++) {
             if ((uint64_t)target_va != targets[t].stub_va) continue;
-
-            // [FIX 4] Skip ptr-return targets — GOT fake handles them (valid buffer)
-            if (is_ptr_return_name(targets[t].symbol)) {
-                n_skipped_ptr++;
-                break;
-            }
-
-            uint32_t new_insn = INSN_MOV_W0_ZERO;
+            if (is_ptr_return_name(targets[t].symbol)) { n_skipped_ptr++; break; }
             if (n_hits < 4096) {
                 hits[n_hits].addr     = (uintptr_t)(text_base + off);
-                hits[n_hits].new_insn = new_insn;
+                hits[n_hits].new_insn = INSN_MOV_W0_ZERO;
                 hits[n_hits].rva      = (uint64_t)hits[n_hits].addr
-                                        - (uint64_t)st_macho.bytes
-                                        + st_macho.base_vmaddr;
+                                        - (uint64_t)st_macho.bytes + st_macho.base_vmaddr;
                 hits[n_hits].symbol   = targets[t].symbol;
-                HUDLog('O', "0x%llx: BL %s -> MOV W0,#0",
-                       (unsigned long long)hits[n_hits].addr,
-                       targets[t].symbol);
                 n_hits++;
             }
             break;
         }
-        n_scanned++;
     }
-
-    HUDLog('I', "callsite: scanned %d insns, %d hits, %d ptr-return skipped (GOT handles)",
-           n_scanned, n_hits, n_skipped_ptr);
+    HUDLog('I', "callsite: %d hits, %d ptr skipped", n_hits, n_skipped_ptr);
     if (n_hits == 0) return 0;
 
-    for (int i = 1; i < n_hits; i++) {
-        struct BlHit key = hits[i];
-        uintptr_t key_page = key.addr & ~((uintptr_t)vm_page_size - 1);
-        int j = i - 1;
-        while (j >= 0 && (hits[j].addr & ~((uintptr_t)vm_page_size - 1)) > key_page) {
-            hits[j + 1] = hits[j];
-            j--;
-        }
-        hits[j + 1] = key;
-    }
-
     uintptr_t ps = (uintptr_t)vm_page_size;
-    int patched = 0;
-    int verified = 0;
-    int failed = 0;
+    int patched = 0, verified = 0, failed = 0;
     int i = 0;
     while (i < n_hits) {
         uintptr_t page = hits[i].addr & ~(ps - 1);
         int j = i + 1;
         while (j < n_hits && (hits[j].addr & ~(ps - 1)) == page) j++;
-
         kern_return_t kr = vm_protect(mach_task_self(), page, ps, false,
                                        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-        if (kr != KERN_SUCCESS) {
-            HUDLog('E', "callsite protect fail page=0x%llx kr=%d",
-                   (unsigned long long)page, (int)kr);
-            failed += (j - i);
-            i = j;
-            continue;
-        }
-
+        if (kr != KERN_SUCCESS) { failed += (j - i); i = j; continue; }
         for (int k = i; k < j; k++) {
             __atomic_store_n((uint32_t*)hits[k].addr, hits[k].new_insn, __ATOMIC_RELEASE);
             patched++;
         }
-
         sys_icache_invalidate((void*)page, ps);
         __builtin_arm_isb(0xf);
-
         for (int k = i; k < j; k++) {
             uint32_t after = 0;
             memcpy(&after, (void*)hits[k].addr, 4);
-            if (after == hits[k].new_insn) {
-                verified++;
-            } else {
-                HUDLog('E', "callsite verify fail 0x%llx [%s] got=0x%08x want=0x%08x",
-                       (unsigned long long)hits[k].addr,
-                       hits[k].symbol, after, hits[k].new_insn);
-                failed++;
-            }
+            if (after == hits[k].new_insn) verified++;
+            else failed++;
         }
-
         i = j;
     }
-
-    HUDLog('O', "callsite patched: %d/%d hits, verified=%d failed=%d",
+    HUDLog('O', "callsite patched: %d/%d verified=%d failed=%d",
            patched, n_hits, verified, failed);
-    diag_bc("OK", "callsite patched: %d/%d verified=%d failed=%d",
-            patched, n_hits, verified, failed);
-
     g_count_callsite.fetch_add(patched);
     g_count_verified.fetch_add(verified);
     g_count_skipped.fetch_add(failed);
@@ -1432,7 +1310,6 @@ static void install_all(void) {
 
     decrypt_known();
     HUDLog('I', "runtime patch: %d known slots, polling...", g_slot_n);
-    diag_bc("INF", "install_all start: %d slots", g_slot_n);
 
     int last_ok = -1, last_fail = -1, last_pend = -1;
     int final_ok = 0, final_fail = 0, final_pend = 0;
@@ -1440,7 +1317,6 @@ static void install_all(void) {
 
     for (int round = 0; round < 600; round++) {
         if (!g_disc_anogs_done.load(std::memory_order_acquire)) {
-            CrashDiag_SetPhase("discover_anogs");
             uint8_t uuid[16] = {0};
             void* hdr = find_loaded_image("anogs", uuid);
             if (hdr) {
@@ -1456,7 +1332,6 @@ static void install_all(void) {
             }
         }
         if (!g_disc_st_done.load(std::memory_order_acquire)) {
-            CrashDiag_SetPhase("discover_st");
             uint8_t uuid[16] = {0};
             void* hdr = find_loaded_image("ShadowTrackerExtra", uuid);
             if (hdr) {
@@ -1472,110 +1347,43 @@ static void install_all(void) {
                          g_disc_st_done.load(std::memory_order_acquire);
 
         if (both_disc && !g_batch_done.load(std::memory_order_acquire)) {
-            CrashDiag_MarkBootStep("BATCH_START");
-            CrashDiag_SetPhase("batch_patching");
             install_page_batch();
             g_batch_done.store(true, std::memory_order_release);
-            CrashDiag_MarkBootStep("BATCH_DONE");
         }
-
         if (both_disc && !g_callsite_done.load(std::memory_order_acquire)) {
-            CrashDiag_SetPhase("callsite_patching");
             scan_st_callsites();
             g_callsite_done.store(true, std::memory_order_release);
         }
 
-        CrashDiag_SetPhase("patching");
-
         pthread_mutex_lock(&g_slots_lock);
         for (int i = 0; i < g_slot_n; i++) {
-            if (g_slots[i].done) continue;
-            if (!g_slots[i].is_stub) continue;
+            if (g_slots[i].done || !g_slots[i].is_stub) continue;
 
             uint8_t uuid[16] = {0};
             void* header = find_loaded_image(g_slots[i].image, uuid);
             if (!header) continue;
 
-            bool slot_has_uuid = false;
-            for (int b = 0; b < 16; b++) {
-                if (g_slots[i].discovered_uuid[b] != 0) { slot_has_uuid = true; break; }
-            }
-            if (slot_has_uuid && memcmp(uuid, g_slots[i].discovered_uuid, 16) != 0) {
-                HUDLog('W', "UUID_DRIFT [%s] 0x%llx [%s]",
-                       g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
-                diag_bc("WRN", "UUID_DRIFT [%s] 0x%llx [%s]",
-                        g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
-                if (strcmp(g_slots[i].image, "anogs") == 0) {
-                    g_disc_anogs_done.store(false, std::memory_order_release);
-                } else if (strcmp(g_slots[i].image, "ShadowTrackerExtra") == 0) {
-                    g_disc_st_done.store(false, std::memory_order_release);
-                }
-                continue;
-            }
-
             ImageInfo info;
             if (!get_image_info(header, &info)) continue;
-
-            bool exec = false, in_any = false;
-            void* target = rva_to_live(&info, g_slots[i].rva, &exec, &in_any);
-            if (!target) continue;
-
-            if (!exec) {
+            bool exec = false;
+            void* target = rva_to_live(&info, g_slots[i].rva, &exec, nullptr);
+            if (!target || !exec) {
                 g_slots[i].done = true; g_slots[i].failed = true;
-                HUDLog('E', "NOEXEC [%s] 0x%llx [%s]",
-                       g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
-                diag_bc("ERR", "NOEXEC [%s] 0x%llx [%s]",
-                        g_slots[i].image, g_slots[i].rva, g_slots[i].tag);
                 continue;
             }
 
-            uint64_t stub_va = (uint64_t)(uintptr_t)target;
-            uint64_t got_slot = decode_stub_got(stub_va);
+            uint64_t got_slot = decode_stub_got((uint64_t)(uintptr_t)target);
             if (!got_slot) {
                 g_slots[i].done = true; g_slots[i].failed = true;
-                uint32_t d0 = 0, d1 = 0, d2 = 0;
-                if (ptr_readable_safe(target, 12)) {
-                    memcpy(&d0, target, 4);
-                    memcpy(&d1, (uint8_t*)target + 4, 4);
-                    memcpy(&d2, (uint8_t*)target + 8, 4);
-                }
-                HUDLog('E', "DECODE_FAIL [%s] stub=0x%llx [%s] insns=[%08x %08x %08x]",
-                       g_slots[i].image, stub_va, g_slots[i].tag, d0, d1, d2);
-                diag_bc("ERR", "DECODE_FAIL [%s] stub=0x%llx [%s]",
-                        g_slots[i].image, stub_va, g_slots[i].tag);
                 continue;
             }
 
             void* new_fn = pick_fake(g_slots[i]);
-            bool ok = patch_got((void*)got_slot, new_fn);
-            if (ok) {
+            if (patch_got((void*)got_slot, new_fn)) {
                 g_slots[i].done = true;
                 g_count_got.fetch_add(1);
-                const char* fn_name =
-                    (new_fn == (void*)&ano_fake_vm_read)           ? "vm_read" :
-                    (new_fn == (void*)&ano_fake_vm_read_overwrite) ? "vm_read_overwrite" :
-                    (new_fn == (void*)&ano_fake_vm_region_64)     ? "vm_region_64" :
-                    (new_fn == (void*)&ano_fake_vm_region_recurse_64) ? "vm_region_recurse_64" :
-                    (new_fn == (void*)&ano_fake_mach_vm_region_recurse) ? "mach_vm_region_recurse" :
-                    (new_fn == (void*)&ano_fake_task_info)         ? "task_info" :
-                    (new_fn == (void*)&ano_fake_pid_for_task)      ? "pid_for_task" :
-                    (new_fn == (void*)&ano_fake_task_get_special_port) ? "task_get_special_port" :
-                    (new_fn == (void*)&ano_fake_AnoSDKGetReportData)  ? "sdk_getreport1" :
-                    (new_fn == (void*)&ano_fake_AnoSDKGetReportData2) ? "sdk_getreport2" :
-                    (new_fn == (void*)&ano_fake_AnoSDKInit)           ? "sdk_init" :
-                    (new_fn == (void*)&ano_fake_AnoSDKInitEx)         ? "sdk_initex" :
-                    (new_fn == (void*)&ano_fake_get_report_data)      ? "get_report_data" :
-                                                                         "sdk_return_zero";
-                HUDLog('O', "GOT_PATCH [%s] stub=0x%llx got=0x%llx [%s] -> %s",
-                       g_slots[i].image, stub_va, got_slot, g_slots[i].tag, fn_name);
-                diag_bc("OK", "GOT_PATCH [%s] stub=0x%llx [%s] -> %s",
-                        g_slots[i].image, stub_va, g_slots[i].tag, fn_name);
             } else {
                 g_slots[i].done = true; g_slots[i].failed = true;
-                HUDLog('E', "GOT_FAIL [%s] stub=0x%llx got=0x%llx [%s]",
-                       g_slots[i].image, stub_va, got_slot, g_slots[i].tag);
-                diag_bc("ERR", "GOT_FAIL [%s] stub=0x%llx got=0x%llx [%s]",
-                        g_slots[i].image, stub_va, got_slot, g_slots[i].tag);
             }
         }
 
@@ -1588,56 +1396,41 @@ static void install_all(void) {
         pthread_mutex_unlock(&g_slots_lock);
 
         final_ok = done_ok; final_fail = done_fail; final_pend = pending;
-
         if (done_ok != last_ok || done_fail != last_fail || pending != last_pend) {
             if (round < 5 || round % 20 == 0) {
-                HUDLog('I', "round %d: ok=%d fail=%d pending=%d anogs=%d st=%d batch=%d cs=%d",
-                       round, done_ok, done_fail, pending,
-                       g_disc_anogs_done.load() ? 1 : 0,
-                       g_disc_st_done.load() ? 1 : 0,
-                       g_batch_done.load() ? 1 : 0,
-                       g_callsite_done.load() ? 1 : 0);
+                HUDLog('I', "round %d: ok=%d fail=%d pending=%d",
+                       round, done_ok, done_fail, pending);
             }
             last_ok = done_ok; last_fail = done_fail; last_pend = pending;
         }
 
-        both_disc = g_disc_anogs_done.load(std::memory_order_acquire) &&
-                    g_disc_st_done.load(std::memory_order_acquire);
         if (pending == 0 && both_disc) {
             install_state_t st;
             if (done_fail == 0 && done_ok > 0) st = INSTALL_COMPLETE;
             else if (done_ok > 0)              st = INSTALL_PARTIAL;
             else                               st = INSTALL_FAILED;
             g_install_state.store(st, std::memory_order_release);
-
             const char* st_s = (st == INSTALL_COMPLETE) ? "COMPLETE" :
                                (st == INSTALL_PARTIAL)  ? "PARTIAL"  : "FAILED";
             HUDLog(st == INSTALL_COMPLETE ? 'O' : 'W',
                    "===== %s: ok=%d fail=%d pending=0 =====", st_s, done_ok, done_fail);
-            CrashDiag_MarkBootStep("BOOT_COMPLETE");
             drained = true;
             break;
         }
         usleep(500 * 1000);
     }
 
-    if (!drained &&
-        g_install_state.load(std::memory_order_acquire) == INSTALL_NONE) {
+    if (!drained && g_install_state.load(std::memory_order_acquire) == INSTALL_NONE) {
         install_state_t st = (final_ok > 0) ? INSTALL_PARTIAL : INSTALL_FAILED;
         g_install_state.store(st, std::memory_order_release);
         HUDLog('W', "===== TIMEOUT: ok=%d fail=%d pending=%d =====",
                final_ok, final_fail, final_pend);
-        CrashDiag_MarkBootStep("BOOT_TIMEOUT");
     }
 
     HUDLog('I', "===== GOT=%d inline=%d callsite=%d verified=%d skipped=%d =====",
            g_count_got.load(), g_count_inline.load(),
            g_count_callsite.load(), g_count_verified.load(),
            g_count_skipped.load());
-    diag_bc("INF", "install_all done: GOT=%d inline=%d callsite=%d verified=%d skipped=%d",
-            g_count_got.load(), g_count_inline.load(),
-            g_count_callsite.load(), g_count_verified.load(),
-            g_count_skipped.load());
 
     CrashDiag_SetPhase("done");
 }
@@ -1677,10 +1470,7 @@ extern "C" void anosdk_reinstall(void) {
     int spins = 0;
     while (g_install_running.load(std::memory_order_acquire)) {
         usleep(10 * 1000);
-        if (++spins > 600) {
-            HUDLog('E', "reinstall: timeout");
-            return;
-        }
+        if (++spins > 600) { HUDLog('E', "reinstall: timeout"); return; }
     }
     reset_install_state();
     install_anosdk_hooks();
@@ -1695,5 +1485,5 @@ extern "C" void anosdk_force_restart(void) {
     _exit(0);
 }
 
-__attribute__((constructor))
-static void ano_ctor(void) { install_anosdk_hooks(); }
+// NOTE: no __attribute__((constructor)) here — main.mm invokes install_anosdk_hooks
+// after a 5-second delay.
