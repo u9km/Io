@@ -1,10 +1,10 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v28 (full)
-// All 25 ST BL to _AnoSDK* → MOV W0, #0. No skip logic.
-//   - Init      → MOV W0, #0  (returns 0 = "success", no abort)
-//   - Ptr-return → MOV W0, #0 (returns NULL; game must null-check)
-//   - Non-ptr   → MOV W0, #0  (silent success)
-// Batch inline + GOT fakes stay as defense in depth.
-// Clean log: no vm_protect restore, no missing-symbol warnings.
+// ano_hook.mm — v29 — crash fixes:
+//   [1] 6 output-param imports now return KERN_INVALID_ADDRESS (1) or KERN_FAILURE (5)
+//       instead of 0 (success) with uninitialized outputs — SDK reads garbage otherwise.
+//   [2] ano_fake_AnoSDKInit/InitEx return 0 (consistent with callsite patch).
+//   [3] batch_ptr uses LDR x16, #8; BR x16 — actually jumps to stub (was LDR x0, #8; RET
+//       which returned target address as buffer pointer).
+//   [4] scan_st_callsites skips ptr-return targets — GOT fake handles them properly.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -95,6 +95,15 @@ extern "C" int ano_fake_vm_read_overwrite(uint32_t task, uintptr_t addr, size_t 
     return 0;
 }
 
+// [FIX 1] Output-param fakes — return error codes, no garbage outputs.
+// Without these, SDK reads uninitialized `*addr`/`*size`/`*info` and crashes.
+extern "C" int ano_fake_vm_region_64(void) { return 1; }       // KERN_INVALID_ADDRESS
+extern "C" int ano_fake_vm_region_recurse_64(void) { return 1; }
+extern "C" int ano_fake_mach_vm_region_recurse(void) { return 1; }
+extern "C" int ano_fake_task_info(void) { return 5; }          // KERN_FAILURE
+extern "C" int ano_fake_pid_for_task(void) { return 5; }
+extern "C" int ano_fake_task_get_special_port(void) { return 5; }
+
 extern "C" void* ano_fake_AnoSDKGetReportData(void* out_size) {
     CrashDiag_RecordSDKCall(CD_SDK_ID_GETREPORTDATA, (uint64_t)(uintptr_t)&g_safe_report);
     return ano_fake_get_report_data(out_size);
@@ -132,13 +141,14 @@ CD_SDK_FAKE_RET0(AnoSDKOnRecvData,             CD_SDK_ID_ONRECVDATA)
 CD_SDK_FAKE_RET0(AnoSDKIoctl,                  CD_SDK_ID_IOCTL)
 CD_SDK_FAKE_RET0(AnoSDKIoctlOld,               CD_SDK_ID_IOCTLOLD)
 
+// [FIX 2] Init/InitEx now return 0 (success) — matches callsite MOV W0,#0
 extern "C" uint64_t ano_fake_AnoSDKInit(void) {
-    CrashDiag_RecordSDKCall(CD_SDK_ID_INIT, (uint64_t)-1);
-    return (uint64_t)-1;
+    CrashDiag_RecordSDKCall(CD_SDK_ID_INIT, 0);
+    return 0;
 }
 extern "C" uint64_t ano_fake_AnoSDKInitEx(void) {
-    CrashDiag_RecordSDKCall(CD_SDK_ID_INITEX, (uint64_t)-1);
-    return (uint64_t)-1;
+    CrashDiag_RecordSDKCall(CD_SDK_ID_INITEX, 0);
+    return 0;
 }
 
 // ---------- diagnostics ----------
@@ -211,12 +221,16 @@ static bool hex2bytes_sized(const char* hex, uint8_t* out, size_t out_size) {
     return true;
 }
 
-// ---------- ARM64 encoder ----------
+// ---------- ARM64 encoder [FIX 3] ----------
+// Was: LDR x0, #8 ; RET — returns target address as x0 (WRONG)
+// Now: LDR x16, #8 ; BR x16 — jumps to target (correct)
 static bool encode_ldr_lit_ret(uint8_t out[16], uint64_t target) {
-    uint32_t ldr = 0x58000000u | (2u << 5) | 0u;
-    uint32_t ret = 0xD65F03C0u;
+    // LDR x16, #8: imm19=2 (offset 8/4), Rt=16 → 0x58000050
+    // BR x16: Rn=16 at bits 9-5 → 0xD61F0200
+    uint32_t ldr = 0x58000050u;
+    uint32_t br  = 0xD61F0200u;
     memcpy(out + 0, &ldr, 4);
-    memcpy(out + 4, &ret, 4);
+    memcpy(out + 4, &br, 4);
     memcpy(out + 8, &target, 8);
     return true;
 }
@@ -936,7 +950,6 @@ static const char* kImportNames[] = {
     "_getmntinfo", "_proc_regionfilename", "_dladdr",
 };
 
-// ---------- ANO SDK dual-path add helper ----------
 static void add_ano_sdk_slots_from_macho(const MachO* m,
                                          const char* image_tag,
                                          const void* image_hdr,
@@ -975,7 +988,6 @@ static void add_ano_sdk_slots_from_macho(const MachO* m,
     if (out_sym)  *out_sym  = sym_cnt;
 }
 
-// ---------- discovery: anogs ----------
 static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
     int stub_hits = 0, sdk_stub = 0, sdk_sym = 0;
     (void)info;
@@ -1010,7 +1022,6 @@ static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
             stub_hits, sdk_stub, sdk_sym);
 }
 
-// ---------- discovery: ShadowTrackerExtra ----------
 static void discover_st_live(void) {
     int sdk_stub = 0, sdk_sym = 0;
     int st_imports = 0;
@@ -1060,11 +1071,17 @@ static void discover_st_live(void) {
             st_imports, sdk_stub, sdk_sym);
 }
 
-// ---------- pick_fake (GOT path) ----------
+// [FIX 1] pick_fake — route output-param imports to error-return fakes
 static void* pick_fake(const Slot& s) {
     const char* tag = s.tag;
     if (strcmp(tag, "_vm_read") == 0) return (void*)&ano_fake_vm_read;
     if (strcmp(tag, "_vm_read_overwrite") == 0) return (void*)&ano_fake_vm_read_overwrite;
+    if (strcmp(tag, "_vm_region_64") == 0) return (void*)&ano_fake_vm_region_64;
+    if (strcmp(tag, "_vm_region_recurse_64") == 0) return (void*)&ano_fake_vm_region_recurse_64;
+    if (strcmp(tag, "_mach_vm_region_recurse") == 0) return (void*)&ano_fake_mach_vm_region_recurse;
+    if (strcmp(tag, "_task_info") == 0) return (void*)&ano_fake_task_info;
+    if (strcmp(tag, "_pid_for_task") == 0) return (void*)&ano_fake_pid_for_task;
+    if (strcmp(tag, "_task_get_special_port") == 0) return (void*)&ano_fake_task_get_special_port;
     if (strcmp(tag, "_AnoSDKGetReportData") == 0) return (void*)&ano_fake_AnoSDKGetReportData;
     if (strcmp(tag, "_AnoSDKGetReportData2") == 0) return (void*)&ano_fake_AnoSDKGetReportData2;
     if (strcmp(tag, "_AnoSDKGetReportData3") == 0) return (void*)&ano_fake_AnoSDKGetReportData3;
@@ -1171,13 +1188,16 @@ static bool install_page_batch(void) {
             const char* method = "";
 
             if (s->patch == NULL) {
+                // [FIX 3] LDR x16, #8; BR x16 — actually jumps to stub
                 uint8_t bytes[16] = {0};
                 encode_ldr_lit_ret(bytes, (uint64_t)(uintptr_t)&ano_sdk_report_stub);
-                uint32_t ldr, ret; uint64_t lit;
-                memcpy(&ldr, bytes, 4);
-                memcpy(&ret, bytes + 4, 4);
+                uint32_t i0, i1; uint64_t lit;
+                memcpy(&i0, bytes, 4);
+                memcpy(&i1, bytes + 4, 4);
                 memcpy(&lit, bytes + 8, 8);
-                __atomic_store_n((uint32_t*)((uint8_t*)target + 4), ret, __ATOMIC_RELEASE);
+                // Write branch first, then literal, then final branch-instruction
+                // ensures any concurrent execution sees consistent state.
+                __atomic_store_n((uint32_t*)((uint8_t*)target + 4), i1, __ATOMIC_RELEASE);
                 if ((((uintptr_t)target + 8) & 7) == 0) {
                     __atomic_store_n((uint64_t*)((uint8_t*)target + 8), lit, __ATOMIC_RELEASE);
                 } else {
@@ -1185,7 +1205,7 @@ static bool install_page_batch(void) {
                     __atomic_store_n((uint32_t*)((uint8_t*)target + 8),  lo, __ATOMIC_RELEASE);
                     __atomic_store_n((uint32_t*)((uint8_t*)target + 12), hi, __ATOMIC_RELEASE);
                 }
-                __atomic_store_n((uint32_t*)target, ldr, __ATOMIC_RELEASE);
+                __atomic_store_n((uint32_t*)target, i0, __ATOMIC_RELEASE);
                 ok = (memcmp(target, bytes, 16) == 0);
                 method = "batch_ptr";
             } else {
@@ -1235,8 +1255,9 @@ static bool install_page_batch(void) {
 }
 
 // ============================================================
-// [v28] scan_st_callsites — ALL 25 BL → MOV W0,#0
-//   No skip logic. No ptr-return exemption. No init exemption.
+// [FIX 4] scan_st_callsites — skip ptr-return targets
+//   Ptr-return functions (GetReportData*) need valid buffer + size=0 from GOT.
+//   MOV W0,#0 returns NULL — SDK might treat as error/crash.
 // ============================================================
 struct BlHit {
     uintptr_t addr;
@@ -1292,6 +1313,7 @@ static int scan_st_callsites(void) {
     static struct BlHit hits[4096];
     int n_hits = 0;
     int n_scanned = 0;
+    int n_skipped_ptr = 0;
 
     for (uint64_t off = 0; off + 4 <= text_size; off += 4) {
         uint32_t insn;
@@ -1307,6 +1329,12 @@ static int scan_st_callsites(void) {
 
         for (int t = 0; t < n_targets; t++) {
             if ((uint64_t)target_va != targets[t].stub_va) continue;
+
+            // [FIX 4] Skip ptr-return targets — GOT fake handles them (valid buffer)
+            if (is_ptr_return_name(targets[t].symbol)) {
+                n_skipped_ptr++;
+                break;
+            }
 
             uint32_t new_insn = INSN_MOV_W0_ZERO;
             if (n_hits < 4096) {
@@ -1326,7 +1354,8 @@ static int scan_st_callsites(void) {
         n_scanned++;
     }
 
-    HUDLog('I', "callsite: scanned %d insns, %d hits", n_scanned, n_hits);
+    HUDLog('I', "callsite: scanned %d insns, %d hits, %d ptr-return skipped (GOT handles)",
+           n_scanned, n_hits, n_skipped_ptr);
     if (n_hits == 0) return 0;
 
     for (int i = 1; i < n_hits; i++) {
@@ -1525,6 +1554,12 @@ static void install_all(void) {
                 const char* fn_name =
                     (new_fn == (void*)&ano_fake_vm_read)           ? "vm_read" :
                     (new_fn == (void*)&ano_fake_vm_read_overwrite) ? "vm_read_overwrite" :
+                    (new_fn == (void*)&ano_fake_vm_region_64)     ? "vm_region_64" :
+                    (new_fn == (void*)&ano_fake_vm_region_recurse_64) ? "vm_region_recurse_64" :
+                    (new_fn == (void*)&ano_fake_mach_vm_region_recurse) ? "mach_vm_region_recurse" :
+                    (new_fn == (void*)&ano_fake_task_info)         ? "task_info" :
+                    (new_fn == (void*)&ano_fake_pid_for_task)      ? "pid_for_task" :
+                    (new_fn == (void*)&ano_fake_task_get_special_port) ? "task_get_special_port" :
                     (new_fn == (void*)&ano_fake_AnoSDKGetReportData)  ? "sdk_getreport1" :
                     (new_fn == (void*)&ano_fake_AnoSDKGetReportData2) ? "sdk_getreport2" :
                     (new_fn == (void*)&ano_fake_AnoSDKInit)           ? "sdk_init" :
