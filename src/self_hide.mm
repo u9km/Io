@@ -1,15 +1,10 @@
-// self_hide.mm — v4: task_info TASK_DYLD_INFO for dyld_all_image_infos
-// v3 failed because dlsym("_dyld_get_all_image_infos") doesn't work on iOS.
-// v4 also skips __TEXT scrubs (hdr, class names) — kernel refuses COW on
-// code-signed pages. Focus on what CAN work: dyld list + path + optional
-// dladdr/vm_region hooks via Dobby (if linked).
+// self_hide.mm — v4: task_info TASK_DYLD_INFO + vm_protect (no mach_vm.h)
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
 #import <mach/vm_page_size.h>
 #import <mach/task_info.h>
 #include <dlfcn.h>
@@ -41,11 +36,11 @@ static bool make_writable(void* addr, size_t size) {
     if (__builtin_add_overflow((uintptr_t)addr, (uintptr_t)size, &end)) return false;
     size_t span = ((end - page) + ps - 1) & ~(ps - 1);
 
-    kern_return_t kr = mach_vm_protect(mach_task_self(),
-                                        (mach_vm_address_t)page,
-                                        (mach_vm_size_t)span,
-                                        false,
-                                        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    kern_return_t kr = vm_protect(mach_task_self(),
+                                   (vm_address_t)page,
+                                   (vm_size_t)span,
+                                   false,
+                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr == KERN_SUCCESS) return true;
     if (mprotect((void*)page, span, PROT_READ | PROT_WRITE) == 0) return true;
     return false;
@@ -82,7 +77,6 @@ static void compute_our_size(void) {
     if (min_addr < max_addr) g_our_size = (size_t)(max_addr - min_addr);
 }
 
-// Unique path — NOT libSystem.B.dylib (v3 created duplicate entry → AC detected)
 static const char* kFakePath = "/usr/lib/libwebrtc.dylib";
 
 static bool scrub_our_path(void) {
@@ -106,8 +100,6 @@ static bool scrub_our_path(void) {
     return false;
 }
 
-// ============================================================
-// dyld_all_image_infos — via task_info (v4 fix)
 // ============================================================
 struct dai_image_info {
     const struct mach_header* imageLoadAddress;
@@ -148,7 +140,6 @@ static bool scrub_dyld_image_list(void) {
 
     if (!make_writable(arr, count * sizeof(struct dai_image_info))) return false;
 
-    // Swap our entry with last, then decrement count
     if (our_idx < (int)count - 1) {
         struct dai_image_info tmp = arr[our_idx];
         arr[our_idx] = arr[count - 1];
@@ -161,8 +152,6 @@ static bool scrub_dyld_image_list(void) {
     return true;
 }
 
-// ============================================================
-// dladdr hook (only if Dobby is linked)
 // ============================================================
 static int my_dladdr(const void* addr, Dl_info* info) {
     if (addr_in_our_range((uint64_t)addr)) {
@@ -201,7 +190,6 @@ extern "C" void hide_self(void) {
     }
     compute_our_size();
 
-    // Order matters: scrub path first, then remove from list.
     bool r_path  = scrub_our_path();
     bool r_list  = scrub_dyld_image_list();
     int  r_hook  = install_dladdr_hook();
