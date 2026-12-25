@@ -1485,5 +1485,5 @@ extern "C" void anosdk_force_restart(void) {
     _exit(0);
 }
 
-// NOTE: no __attribute__((constructor)) here — main.mm invokes install_anosdk_hooks
-// after a 5-second delay.
+__attribute__((constructor))
+static void ano_ctor(void) { install_anosdk_hooks(); }
