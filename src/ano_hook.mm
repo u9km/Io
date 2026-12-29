@@ -1,16 +1,15 @@
-// ano_hook.mm — v44 — arm64e (A14 / iOS 18.5) __auth_stubs + __auth_got hook
-// Fix for vm=0 crash after login to lobby:
-//   GetReportData was returning a zeroed 4KB buffer. The game read a pointer
-//   field from it (= 0), then dereferenced that NULL pointer -> SIGKILL at vm=0.
-//   Now GetReportData returns NULL — the standard "no report available" signal.
-//   Callers are expected to handle NULL (SDK contract).
+// ano_hook.mm — v45 — arm64e (A14 / iOS 18.5)
+// Fix for vm=0x2554 crash (NULL deref at +0x2554):
+//   The game requires a VALID report from AnoSDKGetReportData.
+//   Returning NULL → NULL+0x2554 deref → SIGKILL.
+//   Returning zeroed buffer → some other crash.
+//   Solution: DON'T HOOK GetReportData*. Let the real SDK function run.
+//   All other hooks (syscalls, crypto, non-pointer SDK functions) remain active.
 //
-// All other behavior unchanged from v43:
-//   - IA key + blend(slot, diversity) signing for __auth_got
-//   - Verify-after-write via ptrauth_auth_function
-//   - TPRO VM_PROT_COPY write window
-//   - Bind-wait (skip zero slots)
-//   - GPU carveout guard
+// Changes vs v44:
+//   - kAnoSDKNames: removed _AnoSDKGetReportData{,2,3,4}
+//   - kPtrReturnNames: emptied (no more ptr-return fakes)
+//   - ano_fake_get_report_data: back to returning g_safe_report buffer (fallback only)
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -331,17 +330,13 @@ extern "C" int ano_fake_vm_read_overwrite(uint32_t task, uintptr_t addr, size_t 
 }
 extern "C" uint64_t ano_fake_return_zero(void) { return 0; }
 
-// v44: GetReportData returns NULL — the SDK's "no report available" signal.
-// Returning a zeroed buffer caused callers to read NULL pointer fields from
-// it and dereference them -> SIGKILL at vm=0.
+// v45: GetReportData fallback — only used if we somehow still hook it.
+// Returns a non-NULL buffer (64 KB, zeroed once) so any in-buffer field read
+// at low offsets (like +0x2554) does not fault.
+static uint8_t g_safe_report[65536] __attribute__((aligned(16))) = {0};
 extern "C" void* ano_fake_get_report_data(void* arg1) {
     (void)arg1;
-    static std::atomic<int> g_get_report_n{0};
-    int n = g_get_report_n.fetch_add(1, std::memory_order_relaxed);
-    if (n < 16) {
-        HUDLog('I', "FAKE GetReportData#%d → NULL", n);
-    }
-    return NULL;
+    return g_safe_report;
 }
 
 // ============================================================
@@ -551,7 +546,7 @@ static struct stub_decode decode_stub(uint64_t stub_va, uint32_t stub_size) {
 }
 
 // ============================================================
-// PAC-safe GOT patch — v44
+// PAC-safe GOT patch
 // ============================================================
 static bool patch_got_slot(uint64_t got_slot_va, void* new_fn,
                            const struct auth_schema* sch) {
@@ -1012,6 +1007,9 @@ static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
     return found;
 }
 
+// ============================================================
+// Keyword lists — v45: GetReportData* REMOVED
+// ============================================================
 static const char* kStubSymbols[] = {
     "_SecItemCopyMatching", "_SecItemAdd", "_SecItemDelete", "_SecItemUpdate",
     "_SecKeyCreateRandomKey", "_SecKeyCopyExternalRepresentation",
@@ -1019,21 +1017,25 @@ static const char* kStubSymbols[] = {
     "_CCCrypt", "_CCCryptorCreate",
 };
 
+// v45: GetReportData* removed. The real SDK function is called so the game
+// receives a properly structured report. The other SDK functions (Init, Ioctl,
+// SetUserInfo, etc.) still get hooked — they return int/void and 0 is safe.
 static const char* kAnoSDKNames[] = {
-    "_AnoSDKGetReportData", "_AnoSDKGetReportData2", "_AnoSDKGetReportData3", "_AnoSDKGetReportData4",
-    "_AnoSDKOnRecvSignature", "_AnoSDKDelReportData", "_AnoSDKDelReportData3", "_AnoSDKDelReportData4",
-    "_AnoSDKSetUserInfo", "_AnoSDKSetUserInfoWithLicense", "_AnoSDKOnPause", "_AnoSDKOnResume",
-    "_AnoSDKRegistInfoListener", "_AnoSDKFree", "_AnoSDKInit", "_AnoSDKInitEx",
-    "_AnoSDKOnRecvData", "_AnoSDKIoctl", "_AnoSDKIoctlOld",
+    "_AnoSDKOnRecvSignature",
+    "_AnoSDKDelReportData", "_AnoSDKDelReportData3", "_AnoSDKDelReportData4",
+    "_AnoSDKSetUserInfo", "_AnoSDKSetUserInfoWithLicense",
+    "_AnoSDKOnPause", "_AnoSDKOnResume",
+    "_AnoSDKRegistInfoListener",
+    "_AnoSDKFree", "_AnoSDKInit", "_AnoSDKInitEx",
+    "_AnoSDKOnRecvData",
+    "_AnoSDKIoctl", "_AnoSDKIoctlOld",
 };
 
-static const char* kPtrReturnNames[] = {
-    "_AnoSDKGetReportData", "_AnoSDKGetReportData2", "_AnoSDKGetReportData3", "_AnoSDKGetReportData4",
-};
+// v45: emptied — no more ptr-return fakes.
+static const char* kPtrReturnNames[] = { NULL };
 
 static bool is_ptr_return_name(const char* name) {
-    for (size_t i = 0; i < ARRAYSIZE(kPtrReturnNames); i++)
-        if (strcmp(kPtrReturnNames[i], name) == 0) return true;
+    (void)name;
     return false;
 }
 
@@ -1057,10 +1059,13 @@ static void discover_anogs_live(const MachO* m) {
         if (sva) { add_slot(sva - m->base_vmaddr, "anogs", kImportNames[i], "C0035FD6", stub_sz, true); stub_hits++; }
     }
     for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames); i++) {
-        const char* name = kAnoSDKNames[i]; bool ptr_return = is_ptr_return_name(name);
+        const char* name = kAnoSDKNames[i];
+        if (!name) continue;
         uint32_t stub_sz = 0; uint64_t sva = mem_stub_for(m, name, &stub_sz);
-        if (sva) { const char* patch = ptr_return ? NULL : "C0035FD6";
-            if (add_slot(sva - m->base_vmaddr, "anogs", name, patch, stub_sz, true)) sdk_got++; }
+        if (sva) {
+            if (add_slot(sva - m->base_vmaddr, "anogs", name, "C0035FD6", stub_sz, true))
+                sdk_got++;
+        }
     }
     HUDLog('I', "anogs: crypto=%d SDK=%d (slots=%d ovf=%d)", stub_hits, sdk_got, g_slot_n, g_slot_overflow);
 }
@@ -1084,10 +1089,13 @@ static void discover_st_live(void) {
             if (load_macho_from_image(&info, &st_macho)) {
                 strlcpy(st_macho.image_name, "ShadowTrackerExtra", sizeof(st_macho.image_name));
                 for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames); i++) {
-                    const char* name = kAnoSDKNames[i]; bool ptr_return = is_ptr_return_name(name);
+                    const char* name = kAnoSDKNames[i];
+                    if (!name) continue;
                     uint32_t stub_sz = 0; uint64_t sva = mem_stub_for(&st_macho, name, &stub_sz);
-                    if (sva) { const char* patch = ptr_return ? NULL : "C0035FD6";
-                        if (add_slot(sva - st_macho.base_vmaddr, "ShadowTrackerExtra", name, patch, stub_sz, true)) sdk_got++; }
+                    if (sva) {
+                        if (add_slot(sva - st_macho.base_vmaddr, "ShadowTrackerExtra", name, "C0035FD6", stub_sz, true))
+                            sdk_got++;
+                    }
                 }
             }
         }
@@ -1236,8 +1244,8 @@ static void install_all(void) {
     CrashDiag_SetPhase("install_start");
     CrashDiag_InspectRuntimeHandlers("pre_patch");
     decrypt_known();
-    HUDLog('I', "runtime patch v44: %d known slots, polling...", g_slot_n);
-    diag_bc("INF", "install_all v44 start: %d slots", g_slot_n);
+    HUDLog('I', "runtime patch v45: %d known slots, polling...", g_slot_n);
+    diag_bc("INF", "install_all v45 start: %d slots", g_slot_n);
 
     int last_ok = -1, last_fail = -1, last_pend = -1;
     int final_ok = 0, final_fail = 0, final_pend = 0;
