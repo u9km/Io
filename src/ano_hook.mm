@@ -1199,13 +1199,9 @@ static void install_one_slot(int i, int* out_state) {
         void* orig = NULL;
         // Rebind by symbol name on the containing image — litehook handles
         // __DATA_CONST.__got and __AUTH_CONST.__auth_got (PAC on arm64e).
-        if (litehook_rebind_symbol(s.image, s.tag, new_fn, &orig)) {
-            ok = true;
-            HUDLog('O', "LITEHOOK [%s] [%s] -> %p (orig=%p)",
-                   s.image, s.tag, new_fn, orig);
-        }
-    }
-#endif
+        void litehook_rebind_symbol(const mach_header_u *targetHeader, void *replacee,
+                            void *replacement,
+                            bool (*exceptionFilter)(const mach_header_u *header));
 
     // --- Path 2: direct GOT slot patch (fallback) ---
     if (!ok) {
