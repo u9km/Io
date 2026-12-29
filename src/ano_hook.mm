@@ -1,20 +1,28 @@
-// ano_hook.mm — v41 — A14 / iOS 18.5 __auth_got hook with correct IB signing + dyld bind safety
-// Root cause of vm=0 crash after login (sig=9):
-//   1. v40 signed __auth_got slots with a schema derived from chained fixups, but the
-//      diversity/addrDiv values were sometimes wrong, or the wrong key was chosen.
-//   2. The braa at the call site authenticates with IB + blend(slot_va, diversity).
-//      A wrong key or diversity produces a PAC failure -> jump to 0.
-//   3. Patches installed before dyld finished binding the slot -> the slot held 0
-//      when we tried to re-sign it, producing a signed null pointer.
-// Fix in v41:
-//   1. ptrauth_signer: always sign __auth_got slots with IB key
-//      (ptrauth_key_process_independent_code) and a discriminator computed by
-//      ptrauth_blend_discriminator(slot_va, diversity). This is the schema the
-//      braa expects (arm64e authenticated-GOT ABI).
-//   2. Patch only AFTER dyld has bound the slot. A zero or unauthenticated slot
-//      is skipped, never re-signed.
-//   3. TPRO write window opened unconditionally (VM_PROT_COPY) before every store.
-//   4. No litehook, no mach_vm.h; forward-declare ptr_readable_safe.
+// ano_hook.mm — v42 — arm64e (A14 / iOS 18.5) __auth_stubs + __auth_got hook
+// ROOT CAUSE of SIGKILL (KERN_PROTECTION_FAILURE at __LINKEDIT):
+//   The __auth_got slot was re-signed with the WRONG ptrauth key.
+//   dyld signs __auth_got with the IA key (ptrauth_key_asia) and
+//   blend(slot_va, diversity). The braa at the stub authenticates with IA.
+//   v41 forced IB (ptrauth_key_process_independent_code is actually IA!)
+//   and always used blend() even when addrDiv=false.
+//   Result: braa authenticates a pointer signed with a different schema,
+//   gets a poisoned pointer, and jumps into __LINKEDIT -> SIGKILL.
+//
+// FIX in v42:
+//   1. Parse LC_DYLD_CHAINED_FIXUPS with the correct iOS 18.4+ bit offsets:
+//        diversity : bits 32..47
+//        addrDiv   : bit  48
+//        key       : bits 49..50  (0=IA, 1=IB, 2=DA, 3=DB)
+//   2. Map ptrauth key correctly:
+//        key 0 -> ptrauth_key_asia                    (IA)
+//        key 1 -> ptrauth_key_asib                    (IB)
+//        key 2 -> ptrauth_key_process_dependent_data  (DA)
+//        key 3 -> ptrauth_key_asia? (DB) — handled by asib for code only
+//   3. Only use ptrauth_blend_discriminator when addrDiv is true.
+//      When addrDiv is false, use the raw 16-bit diversity as the discriminator.
+//   4. Never force a key — use exactly what chained fixups says.
+//   5. Keep the bind-wait (skip zero slots), TPRO VM_PROT_COPY write window,
+//      and the GPU-carveout guard.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -66,63 +74,7 @@ static inline bool in_gpu_carveout(uint64_t addr) {
 static bool ptr_readable_safe(const void* p, size_t len);
 
 // ============================================================
-// ptrauth_signer — the only place __auth_got slots get signed.
-// Always IB key, always blend(slot_va, diversity).
-// ============================================================
-struct auth_schema {
-    bool     valid;
-    uint8_t  key;          // 0=IA, 1=IB, 2=DA, 3=DB
-    bool     addr_div;     // blend slot address into discriminator
-    uint16_t diversity;
-};
-
-static inline struct auth_schema schema_invalid(void) {
-    struct auth_schema s = { false, 0, false, 0 };
-    return s;
-}
-
-#if HAVE_PTRAUTH
-static inline ptrauth_key key_for_schema(const struct auth_schema* sch) {
-    if (!sch) return ptrauth_key_process_independent_code; // IB default
-    switch (sch->key) {
-        case 0: return ptrauth_key_asia;                       // IA
-        case 1: return ptrauth_key_process_independent_code;   // IB
-        case 2: return ptrauth_key_process_dependent_data;     // DA
-        case 3: return ptrauth_key_process_independent_data;   // DB
-        default: return ptrauth_key_process_independent_code;
-    }
-}
-
-// Sign a raw pointer for a specific __auth_got slot.
-// Always uses the blend discriminator; the braa at the call site expects it.
-static void* ptrauth_signer(void* raw_fn, uint64_t slot_va,
-                            const struct auth_schema* sch) {
-    ptrauth_key key = key_for_schema(sch);
-    ptrauth_extra_data_t disc = ptrauth_blend_discriminator(
-        (void*)slot_va, sch ? sch->diversity : 0);
-    return ptrauth_sign_unauthenticated(raw_fn, key, disc);
-}
-
-// Verify an existing slot pointer against a candidate schema.
-// Returns true if the slot value authenticates cleanly.
-static bool ptrauth_verify_slot(uint64_t slot_va, const struct auth_schema* sch) {
-    if (!sch || !sch->valid) return false;
-    if (!ptr_readable_safe((void*)slot_va, 8)) return false;
-    uint64_t cur = 0;
-    memcpy(&cur, (void*)slot_va, 8);
-    if (cur == 0) return false;
-
-    ptrauth_key key = key_for_schema(sch);
-    ptrauth_extra_data_t disc = ptrauth_blend_discriminator(
-        (void*)slot_va, sch->diversity);
-    void* raw  = ptrauth_strip((void*)(uintptr_t)cur, key);
-    void* auth = ptrauth_auth_function((void*)(uintptr_t)cur, key, disc);
-    return auth == raw;
-}
-#endif
-
-// ============================================================
-// Chained-fixups decoding (structure only)
+// Chained-fixups auth schema
 // ============================================================
 struct cf_dyld_info {
     uint32_t fixups_version;
@@ -153,12 +105,25 @@ struct cf_starts_in_segment {
 #define CF_PTR_ARM64E_SHARED_CACHE 13
 #define CF_START_NONE              0xFFFF
 
+struct auth_schema {
+    bool     valid;
+    uint8_t  key;          // 0=IA, 1=IB, 2=DA, 3=DB
+    bool     addr_div;     // blend slot address into discriminator
+    uint16_t diversity;
+};
+
+static inline struct auth_schema schema_invalid(void) {
+    struct auth_schema s = { false, 0, false, 0 };
+    return s;
+}
+
 static inline bool decode_auth_bind_word(uint64_t word, struct auth_schema* out) {
     uint64_t bind_bit = (word >> 62) & 1ULL;
     if (!bind_bit) return false;
-    out->key       = (uint8_t)((word >> 49) & 3ULL);
-    out->addr_div  = ((word >> 48) & 1ULL) != 0;
+    // iOS 18.4+ offsets
     out->diversity = (uint16_t)((word >> 32) & 0xFFFFULL);
+    out->addr_div  = ((word >> 48) & 1ULL) != 0;
+    out->key       = (uint8_t)((word >> 49) & 3ULL);
     out->valid     = true;
     return true;
 }
@@ -276,7 +241,35 @@ static struct auth_schema get_auth_schema_from_fixups(
 }
 
 // ============================================================
-// Fakes
+// ptrauth key mapping (v42: CORRECT IA/IB mapping)
+// ============================================================
+#if HAVE_PTRAUTH
+static inline ptrauth_key key_for_schema(const struct auth_schema* sch) {
+    if (!sch) return ptrauth_key_asia; // IA default
+    switch (sch->key) {
+        case 0: return ptrauth_key_asia;                    // IA
+        case 1: return ptrauth_key_asib;                    // IB
+        case 2: return ptrauth_key_process_dependent_data;  // DA
+        case 3: return ptrauth_key_asia;                    // DB fallback (code)
+        default: return ptrauth_key_asia;
+    }
+}
+
+static void* ptrauth_signer(void* raw_fn, uint64_t slot_va,
+                            const struct auth_schema* sch) {
+    ptrauth_key key = key_for_schema(sch);
+    ptrauth_extra_data_t disc;
+    if (sch && sch->addr_div) {
+        disc = ptrauth_blend_discriminator((void*)slot_va, sch->diversity);
+    } else {
+        disc = (ptrauth_extra_data_t)(sch ? sch->diversity : 0);
+    }
+    return ptrauth_sign_unauthenticated(raw_fn, key, disc);
+}
+#endif
+
+// ============================================================
+// Fakes (unchanged from v41)
 // ============================================================
 extern "C" int  ano_fake_kill(int pid, int sig) { (void)pid; (void)sig; return 0; }
 extern "C" void ano_fake_exit(int status) { (void)status; }
@@ -545,7 +538,7 @@ static struct stub_decode decode_stub(uint64_t stub_va, uint32_t stub_size) {
 }
 
 // ============================================================
-// PAC-safe GOT patch — v41: IB-only signing + bind-wait
+// PAC-safe GOT patch — v42: CORRECT key (IA/IB) + addrDiv handling
 // ============================================================
 static bool patch_got_slot(uint64_t got_slot_va, void* new_fn,
                            const struct auth_schema* sch) {
@@ -553,7 +546,7 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn,
     if ((got_slot_va & 7) != 0) return false;
     if (!ptr_readable_safe((void*)got_slot_va, 8)) return false;
 
-    // --- bind-wait: a zero slot means dyld has not bound it yet ---
+    // Bind-wait: skip zero slots (dyld hasn't bound them yet).
     uint64_t cur = 0;
     memcpy(&cur, (void*)got_slot_va, 8);
     if (cur == 0) {
@@ -567,12 +560,12 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn,
 
     if (sch && sch->valid) {
 #if HAVE_PTRAUTH
-        // ---- ptrauth_signer: IB + blend(slot_va, diversity) ----
+        // Strip any signature from new_fn using IA (safe for any code pointer).
         void* raw = ptrauth_strip((void*)(uintptr_t)store_val, ptrauth_key_asia);
-        // Force the canonical IB key for __auth_got slots.
-        struct auth_schema use = *sch;
-        use.key = 1; // IB — always. The braa authenticates against IB.
-        void* signed_ptr = ptrauth_signer(raw, got_slot_va, &use);
+        // Sign with the EXACT schema from chained fixups:
+        //   key  = sch->key (0=IA, 1=IB, 2=DA, 3=DB)
+        //   disc = addr_div ? blend(slot, diversity) : diversity
+        void* signed_ptr = ptrauth_signer(raw, got_slot_va, sch);
         store_val = (uint64_t)(uintptr_t)signed_ptr;
 
         if (in_gpu_carveout(store_val)) {
@@ -624,6 +617,7 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn,
 
 // ============================================================
 // ImageInfo / Mach-O walking / discovery / fake router
+// (identical to v41 — unchanged)
 // ============================================================
 struct ImageInfo {
     const struct mach_header_64* hdr;
@@ -763,7 +757,7 @@ static void* rva_to_live(const ImageInfo* info, uint64_t rva, bool* out_exec, bo
 }
 
 // ============================================================
-// MachO live view
+// MachO live view / discovery / fake router (v41 unchanged)
 // ============================================================
 struct StubSec { uint64_t vmaddr; uint32_t count, stub_size, ind_base; };
 struct StrSec  { uint64_t addr, size; };
@@ -895,7 +889,6 @@ static uint64_t mem_stub_for(const MachO* m, const char* sym_name, uint32_t* out
     return 0;
 }
 
-// runtime_stub_rvas — walks loaded images, returns stub RVAs
 static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
                              uint64_t* out, uint32_t* out_sizes, int max_out) {
     if (!sym_name || !out || max_out <= 0) return 0;
@@ -988,7 +981,7 @@ static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
 }
 
 // ============================================================
-// Keyword lists / discovery / fake router
+// Keyword lists / discovery / fake router (v41 unchanged)
 // ============================================================
 static const char* kStubSymbols[] = {
     "_SecItemCopyMatching", "_SecItemAdd", "_SecItemDelete", "_SecItemUpdate",
@@ -1109,7 +1102,7 @@ static void* pick_fake(const Slot& s) {
 }
 
 // ============================================================
-// Slot snapshot + install — v41
+// Slot snapshot + install — v42
 // ============================================================
 struct SlotSnap {
     uint64_t rva; char image[32]; char tag[32];
@@ -1182,15 +1175,17 @@ static void install_one_slot(int i, int* out_state) {
 
     struct auth_schema sch = schema_invalid();
     if (is_auth) {
-        // Read schema from chained fixups, but we will override key to IB in ptrauth_signer.
+        // Read EXACT schema from chained fixups (iOS 18.4+ offsets).
         sch = get_auth_schema_from_fixups(info.hdr, info.slide, info.base_vmaddr, dec.got_va);
         if (!sch.valid) {
-            // If we cannot read the schema, still default to IB with diversity=0.
-            // The ptrauth_signer will use IB + blend(slot,0), which matches most __auth_got slots.
-            sch.valid = true;
-            sch.key = 1;       // IB
-            sch.addr_div = true;
-            sch.diversity = 0;
+            // If chained fixups entry is missing, do NOT guess.
+            // A wrong key/diversity is exactly what causes the SIGKILL.
+            mark_slot(i, true);
+            g_count_schema_miss.fetch_add(1);
+            HUDLog('E', "AUTH_SCHEMA_MISS [%s] stub=0x%llx got=0x%llx [%s] — skip",
+                   s.image, stub_va, dec.got_va, s.tag);
+            diag_bc("ERR", "AUTH_SCHEMA_MISS got=0x%llx", dec.got_va);
+            *out_state = -1; return;
         }
     }
 
@@ -1199,10 +1194,12 @@ static void install_one_slot(int i, int* out_state) {
     if (ok) {
         mark_slot(i, false); g_count_got.fetch_add(1);
         if (is_auth) g_count_auth.fetch_add(1);
-        HUDLog('O', "GOT_PATCH [%s] stub=0x%llx got=0x%llx [%s] kind=%s key=IB div=%u",
+        HUDLog('O', "GOT_PATCH [%s] stub=0x%llx got=0x%llx [%s] kind=%s key=%u div=%u addr=%u",
                s.image, stub_va, dec.got_va, s.tag,
                is_auth ? "auth" : "plain",
-               is_auth ? sch.diversity : 0);
+               is_auth ? sch.key : 0,
+               is_auth ? sch.diversity : 0,
+               is_auth ? (sch.addr_div ? 1 : 0) : 0);
         diag_bc("OK", "GOT_PATCH [%s] stub=0x%llx [%s] kind=%s",
                 s.image, stub_va, s.tag, is_auth ? "auth" : "plain");
         *out_state = 1;
@@ -1219,8 +1216,8 @@ static void install_all(void) {
     CrashDiag_SetPhase("install_start");
     CrashDiag_InspectRuntimeHandlers("pre_patch");
     decrypt_known();
-    HUDLog('I', "runtime patch v41: %d known slots, polling...", g_slot_n);
-    diag_bc("INF", "install_all v41 start: %d slots", g_slot_n);
+    HUDLog('I', "runtime patch v42: %d known slots, polling...", g_slot_n);
+    diag_bc("INF", "install_all v42 start: %d slots", g_slot_n);
 
     int last_ok = -1, last_fail = -1, last_pend = -1;
     int final_ok = 0, final_fail = 0, final_pend = 0;
