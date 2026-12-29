@@ -1,5 +1,5 @@
 # ============================================================
-# Makefile — AnoHook.dylib for iOS arm64 [v27 Pro Build System]
+# Makefile — AnoHook.dylib for iOS arm64 [v27.1 Pro Build System]
 # Builds: PatchNonJB + ano_hook + log_overlay + crash_diagnostics + litehook + main
 # Python Pipeline:
 #   tools/gen_offsets.py            -> src/enc_offsets.h            (required)
@@ -13,7 +13,8 @@
 SHELL := /bin/bash
 
 # ── Goals that do NOT require an iOS SDK ────────────────────────
-NO_SDK_GOALS := clean distclean help analyze analyze-strict analyze-all py-check symbolicate inspect
+NO_SDK_GOALS := clean distclean help analyze analyze-strict analyze-all \
+                py-check symbolicate inspect check-litehook
 NEED_SDK     := $(if $(MAKECMDGOALS),$(if $(filter-out $(NO_SDK_GOALS),$(MAKECMDGOALS)),1,0),1)
 
 # ── SDK detection ───────────────────────────────────────────────
@@ -64,13 +65,18 @@ HOST_OS := $(shell uname -s)
 ifeq ($(filter-out default undefined,$(origin CC)),)
   CC := clang
 endif
-STRIP_BIN    := $(or $(shell command -v llvm-strip 2>/dev/null),$(if $(filter Darwin,$(HOST_OS)),$(shell command -v strip 2>/dev/null)))
-LDID_BIN     := $(shell command -v ldid 2>/dev/null)
-CODESIGN_BIN := $(if $(filter Darwin,$(HOST_OS)),$(shell command -v codesign 2>/dev/null))
-OBJDUMP_BIN  := $(or $(shell command -v llvm-objdump 2>/dev/null),$(if $(filter Darwin,$(HOST_OS)),$(shell command -v otool 2>/dev/null)))
-NM_BIN       := $(or $(shell command -v llvm-nm 2>/dev/null),$(if $(filter Darwin,$(HOST_OS)),$(shell command -v nm 2>/dev/null)))
-SYMB_BIN     := $(or $(shell command -v llvm-symbolizer 2>/dev/null),$(if $(filter Darwin,$(HOST_OS)),$(shell command -v atos 2>/dev/null)))
-GIT_REV      := $(shell git rev-parse --short HEAD 2>/dev/null || echo nogit)
+STRIP_BIN     := $(or $(shell command -v llvm-strip 2>/dev/null),$(if $(filter Darwin,$(HOST_OS)),$(shell command -v strip 2>/dev/null)))
+LDID_BIN      := $(shell command -v ldid 2>/dev/null)
+CODESIGN_BIN  := $(if $(filter Darwin,$(HOST_OS)),$(shell command -v codesign 2>/dev/null))
+OBJDUMP_BIN   := $(or $(shell command -v llvm-objdump 2>/dev/null),$(if $(filter Darwin,$(HOST_OS)),$(shell command -v otool 2>/dev/null)))
+NM_BIN        := $(or $(shell command -v llvm-nm 2>/dev/null),$(if $(filter Darwin,$(HOST_OS)),$(shell command -v nm 2>/dev/null)))
+SYMB_BIN      := $(or $(shell command -v llvm-symbolizer 2>/dev/null),$(if $(filter Darwin,$(HOST_OS)),$(shell command -v atos 2>/dev/null)))
+GIT_REV       := $(shell git rev-parse --short HEAD 2>/dev/null || echo nogit)
+
+# Auto-detect Darwin compiler-rt (provides __isPlatformVersionAtLeast when present;
+# on Linux cross-builds without it, log_overlay.mm provides a weak hidden shim)
+CLANG_RES_DIR := $(shell $(CC) -print-resource-dir 2>/dev/null)
+CLANG_RT_IOS  := $(wildcard $(CLANG_RES_DIR)/lib/darwin/libclang_rt.ios.a)
 
 # ── Output Formatting ───────────────────────────────────────────
 Q := $(if $(filter 1,$(V)),,@)
@@ -160,7 +166,8 @@ CFLAGS_C := $(COMMON_FLAGS) \
 FRAMEWORKS := -framework Foundation \
               -framework UIKit \
               -framework QuartzCore \
-              -framework CoreGraphics
+              -framework CoreGraphics \
+              -weak_framework MetricKit
 
 LD_FLAGS := -target $(TARGET) \
             -isysroot $(SDK) \
@@ -171,9 +178,10 @@ LD_FLAGS := -target $(TARGET) \
             -fuse-ld=lld \
             $(LTO_FLAGS) \
             -lc++ \
+            $(CLANG_RT_IOS) \
             $(if $(filter 0,$(DEBUG)),-Wl,-dead_strip,)
 
-FLAGS_SIG := $(TARGET)|$(SDK)|$(DEBUG)|$(ARC)|$(LTO)|$(STRIP)|$(SIGN)|$(CC)|$(GIT_REV)
+FLAGS_SIG := $(TARGET)|$(SDK)|$(DEBUG)|$(ARC)|$(LTO)|$(STRIP)|$(SIGN)|$(CC)|$(GIT_REV)|$(FRAMEWORKS)|$(CLANG_RT_IOS)
 
 # ── Offset Generator Inputs ─────────────────────────────────────
 OFFSETS_DEPS    := tools/gen_offsets.py
@@ -252,7 +260,7 @@ $(OBJ_DIR)/%.o: src/%.c $(FLAGS_STAMP)
 	$(Q)$(CC) $(CFLAGS_C) -c $< -o $@
 
 # ── Link / Symbols / Strip / Sign ───────────────────────────────
-$(OUT): $(OBJS)
+$(OUT): $(OBJS) $(FLAGS_STAMP)
 	@mkdir -p $(dir $@) $(SYM_DIR)
 	$(call log_step,LD,$(C_CYAN),$@)
 	$(Q)$(CC) $(LD_FLAGS) $(OBJS) $(FRAMEWORKS) -o $@
@@ -362,7 +370,8 @@ symbolicate:
 
 compdb:
 	$(call log_step,GEN,$(C_MAG),compile_commands.json)
-	$(Q)$(PYTHON) -c 'import json, os, shlex; cwd = os.getcwd(); srcs = shlex.split("""$(SRCS)"""); base_mm = ["$(CC)"] + shlex.split("""$(CFLAGS)"""); base_c = ["$(CC)"] + shlex.split("""$(CFLAGS_C)"""); db = [{"directory": cwd, "file": os.path.join(cwd, s), "arguments": (base_c if s.endswith(".c") else base_mm + (["-fobjc-arc"] if s.endswith("log_overlay.mm") else [])) + ["-c", s, "-o", os.path.join("$(OBJ_DIR)", os.path.splitext(os.path.basename(s))[0] + ".o")]} for s in srcs]; f = open("compile_commands.json", "w", encoding="utf-8"); json.dump(db, f, indent=2); f.write("\n"); f.close()'
+	$(Q)$(PYTHON) -c 'import json, os, shlex; cwd = os.getcwd(); srcs = shlex.split("""$(SRCS)"""); base_mm = ["$(CC)"] + shlex.split("""$(CFLAGS)"""); base_c = ["$(CC)"] + shlex.split("""$(CFLAGS_C)"""); db = [{"directory": cwd, "file": os.path.join(cwd, s), "arguments": (base_c if s.endswith(".c") else base_mm + (["-fobjc-arc"] if s.endswith("log_overlay.mm") else [])) + ["-c", s, "-o", os.path.join("$(OBJ_DIR)", os.path.splitext(os.path.basename(s))[0] + ".o")]} for s in srcs]; \
+with open("compile_commands.json", "w", encoding="utf-8") as f: json.dump(db, f, indent=2); f.write("\n")'
 
 # ── Cleanup & Help ──────────────────────────────────────────────
 clean:
@@ -374,7 +383,7 @@ distclean: clean
 	$(Q)rm -f src/enc_offsets.h src/enc_st_offsets.h $(ANOGS_OPT_HEADER) compile_commands.json
 
 help:
-	@printf "$(C_CYAN)AnoHook.dylib Build & Forensics Makefile [v27]$(C_RESET)\n"
+	@printf "$(C_CYAN)AnoHook.dylib Build & Forensics Makefile [v27.1]$(C_RESET)\n"
 	@printf "  make [all]             Build dylib (DEBUG=%s ARC=%s LTO=%s STRIP=%s SIGN=%s)\n" "$(DEBUG)" "$(ARC)" "$(LTO)" "$(STRIP)" "$(SIGN)"
 	@printf "  make release           Optimized ThinLTO + stripped + signed build (saves symbols)\n"
 	@printf "  make debug             Unoptimized -O0 -g build with DEBUG=1\n"
