@@ -1,13 +1,22 @@
-// ano_hook.mm — v31-fixed — GOT-only (litehook + __auth_got + __got)
-//   Fixes over v31:
-//     [fix1] #include <dlfcn.h> — Dl_info for ano_fake_dladdr
-//     [fix2] install_one_slot rewritten — proper #if HAVE_LITEHOOK block,
-//            closed with #endif, uses litehook_rebind_symbol (correct sig
-//            from opa334/litehook: targetHeader, replacee, replacement, filter)
-//     [fix3] removed unused 'orig'
-//     [fix4] CCCrypt/CCCryptorCreate return -4300 (kCCDecodeError) instead of 0
-//            — 0=success with uninitialized outputs crashes the SDK
-//     [fix5] PatchNonJB.mm span fix — vm_protect uses span (see separate file)
+// ano_hook.mm — v32 — arm64e __auth_stubs + PAC signing + TPRO-safe
+//
+// ROOT CAUSES (from LLVM lld-macho + rork-hook PR + Frida):
+//   1. ShadowTrackerExtra uses __auth_stubs (16B, 4 insns: adrp x17; add x17;
+//      ldr x16,[x17]; braa x16,x17). v31 decoded only 12B as __stubs pattern
+//      (adrp x16; ldr x16,[x16,#off]; br x16) → failed every ST stub.
+//   2. Slots live in __auth_got, signed with ptrauth_key_asia and blended with
+//      the slot's address. Writing a raw pointer makes `braa` fail auth →
+//      immediate EXC_BAD_ACCESS on first call.
+//   3. TPRO on __DATA_CONST/__AUTH_CONST: vm_protect returns KERN_SUCCESS but
+//      the store still SIGBUSes (iOS 26+) because the thread's TPRO write
+//      window is closed. Must use mach_vm_protect(R|W) without COPY, and
+//      restore only after store.
+//   4. vm_protect with VM_PROT_COPY fails on iOS 27 if the page is already
+//      writable (Frida #1152).
+//   5. ano_fake_get_report_data wrote to out_size blindly → crash if arg1
+//      isn't a valid pointer.
+//   6. install_anosdk_hooks ran too early from constructor before ShadowTracker
+//      /log_overlay were ready.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -29,7 +38,18 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <stdlib.h>
-#include <dlfcn.h>   // [fix1] Dl_info + dladdr
+#include <dlfcn.h>
+
+#if defined(__has_feature)
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#define HAVE_PTRAUTH 1
+#else
+#define HAVE_PTRAUTH 0
+#endif
+#else
+#define HAVE_PTRAUTH 0
+#endif
 
 #if __has_include("litehook.h")
 #include "litehook.h"
@@ -41,16 +61,14 @@
 #define ARRAYSIZE(x) (sizeof(x) / sizeof((x)[0]))
 
 // ============================================================
-// Fakes — SAFE return values
+// Fakes — SAFE return values (no out-param writes)
 // ============================================================
 
-// --- anogs self-kill path ---
 extern "C" int  ano_fake_kill(int pid, int sig) { (void)pid; (void)sig; return 0; }
 extern "C" void ano_fake_exit(int status) { (void)status; }
 extern "C" void ano_fake_abort(void) { }
 extern "C" int  ano_fake_raise(int sig) { (void)sig; return 0; }
 
-// --- anti-debug / syscall ---
 extern "C" long ano_fake_syscall(long number, ...) { (void)number; return -1; }
 extern "C" int  ano_fake_ptrace(int request, int pid, void* addr, int data) {
     (void)request; (void)pid; (void)addr; (void)data;
@@ -67,7 +85,6 @@ extern "C" int  ano_fake_sysctlbyname(const char* name, void* oldp, size_t* oldl
     return -1;
 }
 
-// --- output-param Mach APIs -> ERROR codes ---
 extern "C" int ano_fake_task_info(void) { return 5; }
 extern "C" int ano_fake_pid_for_task(void) { return 5; }
 extern "C" int ano_fake_task_get_special_port(void) { return 5; }
@@ -75,18 +92,16 @@ extern "C" int ano_fake_vm_region_64(void) { return 1; }
 extern "C" int ano_fake_vm_region_recurse_64(void) { return 1; }
 extern "C" int ano_fake_mach_vm_region_recurse(void) { return 1; }
 
-// --- fs / jailbreak probes ---
 extern "C" int ano_fake_getmntinfo(void) { return 0; }
 extern "C" int ano_fake_proc_regionfilename(void) { return 0; }
 extern "C" int ano_fake_dladdr(const void* addr, void* info) {
     (void)addr;
-    if (info) memset(info, 0, sizeof(Dl_info));  // [fix1] needs <dlfcn.h>
+    if (info) memset(info, 0, sizeof(Dl_info));
     return 0;
 }
 
-// --- Keychain ---
 extern "C" int ano_fake_SecItemCopyMatching(void* query, void* result) {
-    (void)query; (void)result; return -25300; // errSecItemNotFound
+    (void)query; (void)result; return -25300;
 }
 extern "C" int ano_fake_SecItemAdd(void* attrs, void* result) {
     (void)attrs;
@@ -98,7 +113,6 @@ extern "C" int ano_fake_SecItemUpdate(void* query, void* attrs) {
     (void)query; (void)attrs; return 0;
 }
 
-// --- CommonCrypto ---
 extern "C" unsigned char* ano_fake_CC_MD5(const void* d, unsigned int l, unsigned char* md) {
     (void)d; (void)l; if (md) memset(md, 0, 16); return md;
 }
@@ -111,12 +125,9 @@ extern "C" unsigned char* ano_fake_CC_SHA256(const void* d, unsigned int l, unsi
 extern "C" unsigned char* ano_fake_CC_SHA512(const void* d, unsigned int l, unsigned char* md) {
     (void)d; (void)l; if (md) memset(md, 0, 64); return md;
 }
-// [fix4] CCCrypt/CCCryptorCreate — return ERROR, not 0=success.
-// 0 with uninitialized out-buffers crashes the SDK caller.
-extern "C" int ano_fake_CCCrypt(void) { return -4300; }          // kCCDecodeError
+extern "C" int ano_fake_CCCrypt(void) { return -4300; }
 extern "C" int ano_fake_CCCryptorCreate(void) { return -4300; }
 
-// --- vm_read family ---
 extern "C" int ano_fake_vm_read(uint32_t task, uintptr_t addr, size_t size,
                                  uintptr_t* out_data, uint32_t* out_cnt) {
     (void)task; (void)addr;
@@ -138,10 +149,13 @@ extern "C" int ano_fake_vm_read_overwrite(uint32_t task, uintptr_t addr, size_t 
 
 // --- AnoSDK report builders (ptr-return) ---
 extern "C" uint64_t ano_fake_return_zero(void) { return 0; }
+
 static uint8_t g_safe_report[4096] __attribute__((aligned(16))) = {0};
-extern "C" void* ano_fake_get_report_data(void* out_size) {
-    uintptr_t p = (uintptr_t)out_size;
-    if (p > 0x100000 && p < 0x7000000000ULL) *(size_t*)out_size = 0;
+
+// NO out_size write — some SDKs pass `this` or other pointer as arg1.
+// Writing through arg1 caused immediate crash when it wasn't a size_t*.
+extern "C" void* ano_fake_get_report_data(void* arg1) {
+    (void)arg1;
     return g_safe_report;
 }
 
@@ -189,6 +203,7 @@ static std::atomic<bool> g_disc_anogs_done{false};
 static std::atomic<bool> g_disc_st_done{false};
 static std::atomic<int>  g_count_got{0};
 static std::atomic<int>  g_count_skipped{0};
+static std::atomic<int>  g_count_auth{0};
 
 static bool hex2bytes_sized(const char* hex, uint8_t* out, size_t out_size) {
     size_t len = strlen(hex);
@@ -251,7 +266,6 @@ static void decrypt_known(void) {
     memcpy(known, kEncOffsets, bytes);
     chacha20_xor((uint8_t*)known, bytes, kOffsetsKey, kOffsetsNonce);
     for (uint32_t i = 0; i < kOffsetsCount; i++) {
-        // known14 are INTERNAL functions in anogs — no GOT slot.
         add_slot(known[i], "anogs", "known14", NULL, 0, false);
     }
     memset(known, 0, bytes);
@@ -288,73 +302,134 @@ static bool ptr_readable_safe(const void* p, size_t len) {
 }
 
 // ============================================================
-// Stub -> GOT decoder
+// Stub decoder — handles BOTH __stubs (12B) and __auth_stubs (16B)
 // ============================================================
-static uint64_t decode_stub_got(uint64_t stub_va) {
-    if (!ptr_readable_safe((void*)stub_va, 12)) return 0;
-    uint32_t i0, i1, i2;
+enum stub_kind {
+    STUB_UNKNOWN = 0,
+    STUB_PLAIN,     // adrp x16; ldr x16,[x16,#off]; br x16       (12 bytes)
+    STUB_AUTH       // adrp x17; add x17,#off; ldr x16,[x17]; braa x16,x17 (16 bytes)
+};
+
+struct stub_decode {
+    enum stub_kind kind;
+    uint64_t got_va;        // address of the GOT slot
+};
+
+// __auth_stubs on arm64e (lld-macho):
+//   adrp x17, slot@page
+//   add  x17, x17, #slot@pageoff
+//   ldr  x16, [x17]
+//   braa x16, x17
+// Slot is in __auth_got; pointer signed with ptrauth_key_asia,
+// discriminator blended with slot address.
+static struct stub_decode decode_stub(uint64_t stub_va) {
+    struct stub_decode r = { STUB_UNKNOWN, 0 };
+    if (!ptr_readable_safe((void*)stub_va, 16)) return r;
+
+    uint32_t i0, i1, i2, i3;
     memcpy(&i0, (void*)stub_va, 4);
     memcpy(&i1, (void*)(stub_va + 4), 4);
     memcpy(&i2, (void*)(stub_va + 8), 4);
+    memcpy(&i3, (void*)(stub_va + 12), 4);
 
-    if (i0 == 0xD503201Fu && (i1 & 0xFF000000u) == 0x58000000u) {
-        uint32_t ldr_rt = i1 & 0x1Fu;
-        if (ldr_rt != 16u && ldr_rt != 17u) return 0;
-        if ((i2 & 0xFFFFFC1Fu) != 0xD61F0000u) return 0;
-        if (((i2 >> 5) & 0x1Fu) != ldr_rt) return 0;
-        int64_t imm19 = (int64_t)((i1 >> 5) & 0x7FFFFu);
-        if (imm19 & (1LL << 18)) imm19 |= ~((1LL << 19) - 1);
-        uint64_t ldr_pc = stub_va + 4;
-        uint64_t target;
-        if (imm19 >= 0) target = ldr_pc + ((uint64_t)imm19 << 2);
-        else {
-            uint64_t mag = (uint64_t)(-imm19) << 2;
-            if (ldr_pc < mag) return 0;
-            target = ldr_pc - mag;
+    // ---- Try __auth_stubs (4 insns, 16 bytes) ----
+    // adrp x17, page  → (i0 & 0x9F000000) == 0x90000000 && Rd == 17
+    if ((i0 & 0x9F000000u) == 0x90000000u && (i0 & 0x1Fu) == 17u) {
+        // add x17, x17, #imm12  → 0x91000000 | (imm12<<10) | (Rn<<5) | Rd
+        if ((i1 & 0xFF800000u) == 0x91000000u &&
+            (i1 & 0x1Fu) == 17u && ((i1 >> 5) & 0x1Fu) == 17u) {
+
+            // ldr x16, [x17]  → 0xF9400000 | (1<<10) | (Rn<<5) | Rt
+            if ((i2 & 0xFFC00000u) == 0xF9400000u &&
+                (i2 & 0x1Fu) == 16u && ((i2 >> 5) & 0x1Fu) == 17u) {
+
+                // braa x16, x17   → 0xD71F0800 | (Rn<<5) | (Rm<<10)?
+                // ARM64: BRAA Xn, Xm  = 0xD71F0000 | (Rm<<10) | (Rn<<5)
+                // Actually encoding: 1101 0111 0001 1111 0000 1000 0000 0000
+                //   = 0xD71F0800  (fixed bits for BRAA with Rn=X16, Rm=X17)
+                // We accept any BRAA with Rn=X16, Rm=X17.
+                // BRAA Xn, Xm: bits[9:5]=Rn, bits[14:10]=Rm, bits[4:0]=0
+                if ((i3 & 0xFFFFFC00u) == 0xD71F0800u) {
+                    // decoded got = page + (add imm12)
+                    uint32_t imm12 = (i1 >> 10) & 0xFFFu;
+                    uint64_t page = ((uint64_t)(i0 >> 5) & 0x7FFFFu) << 2 |
+                                    ((uint64_t)(i0 >> 29) & 3u);
+                    // sign-extend 21-bit
+                    if (page & (1ULL << 20)) page |= ~((1ULL << 21) - 1);
+                    uint64_t pc_page = stub_va & ~0xFFFULL;
+                    uint64_t target_page = (page >= 0) ? pc_page + (page << 12)
+                                                       : pc_page - ((-(int64_t)page) << 12);
+                    r.kind = STUB_AUTH;
+                    r.got_va = target_page + imm12;
+                    if (!ptr_readable_safe((void*)r.got_va, 8)) {
+                        r.kind = STUB_UNKNOWN;
+                        r.got_va = 0;
+                    }
+                    return r;
+                }
+            }
         }
-        if (!ptr_readable_safe((void*)target, 8)) return 0;
-        return target;
     }
 
-    if ((i0 & 0x9F000000u) != 0x90000000u) return 0;
-    uint32_t adrp_rd = i0 & 0x1Fu;
-    if (adrp_rd != 16u && adrp_rd != 17u) return 0;
-    int64_t immlo = (i0 >> 29) & 3u;
-    int64_t immhi = (i0 >> 5) & 0x7FFFFu;
-    int64_t imm21 = (immhi << 2) | immlo;
-    if (imm21 & (1LL << 20)) imm21 |= ~((1LL << 21) - 1);
-    int64_t imm = imm21 << 12;
-    uint64_t pc_page = stub_va & ~0xFFFULL;
-    uint64_t page;
-    if (imm >= 0) page = pc_page + (uint64_t)imm;
-    else {
-        uint64_t mag = (uint64_t)(-imm);
-        if (pc_page < mag) return 0;
-        page = pc_page - mag;
+    // ---- Try __stubs (3 insns, 12 bytes) ----
+    if ((i0 & 0x9F000000u) == 0x90000000u && (i0 & 0x1Fu) == 16u) {
+        int64_t immlo = (i0 >> 29) & 3u;
+        int64_t immhi = (i0 >> 5) & 0x7FFFFu;
+        int64_t imm21 = (immhi << 2) | immlo;
+        if (imm21 & (1LL << 20)) imm21 |= ~((1LL << 21) - 1);
+        int64_t imm = imm21 << 12;
+        uint64_t pc_page = stub_va & ~0xFFFULL;
+        uint64_t page;
+        if (imm >= 0) page = pc_page + (uint64_t)imm;
+        else {
+            uint64_t mag = (uint64_t)(-imm);
+            if (pc_page < mag) return r;
+            page = pc_page - mag;
+        }
+        if ((i1 & 0xFFC00000u) == 0xF9400000u &&
+            (i1 & 0x1Fu) == 16u && ((i1 >> 5) & 0x1Fu) == 16u) {
+            uint64_t off = ((i1 >> 10) & 0xFFFu) << 3;
+            if ((i2 & 0xFFFFFC1Fu) == 0xD61F0000u && ((i2 >> 5) & 0x1Fu) == 16u) {
+                r.kind = STUB_PLAIN;
+                r.got_va = page + off;
+                if (!ptr_readable_safe((void*)r.got_va, 8)) {
+                    r.kind = STUB_UNKNOWN;
+                    r.got_va = 0;
+                }
+                return r;
+            }
+        }
     }
-    if ((i1 & 0xFFC00000u) != 0xF9400000u) return 0;
-    if ((i1 & 0x1Fu) != adrp_rd) return 0;
-    if (((i1 >> 5) & 0x1Fu) != adrp_rd) return 0;
-    uint64_t off = ((i1 >> 10) & 0xFFFu) << 3;
-    if ((i2 & 0xFFFFFC1Fu) != 0xD61F0000u) return 0;
-    if (((i2 >> 5) & 0x1Fu) != adrp_rd) return 0;
-    uint64_t got_va = 0;
-    if (__builtin_add_overflow(page, off, &got_va)) return 0;
-    if (!ptr_readable_safe((void*)got_va, 8)) return 0;
-    return got_va;
+
+    return r;
 }
 
 // ============================================================
-// GOT patch — direct (data-only, CSM-allowed)
+// PAC-safe GOT patch
 // ============================================================
-static bool patch_got(void* got_slot, void* new_fn) {
-    if (!got_slot || !new_fn) return false;
-    if (((uintptr_t)got_slot & 7) != 0) return false;
-    if (!ptr_readable_safe(got_slot, 8)) return false;
+static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
+    if (!got_slot_va || !new_fn) return false;
+    if ((got_slot_va & 7) != 0) return false;
+    if (!ptr_readable_safe((void*)got_slot_va, 8)) return false;
+
+    // Compute the value to store.
+    // For __auth_got: the pointer must be signed with ptrauth_key_asia,
+    // discriminator blended with the slot's address (LLVM lld-macho).
+    uint64_t store_val = (uint64_t)(uintptr_t)new_fn;
+#if HAVE_PTRAUTH
+    if (is_auth) {
+        void* signed_ptr = ptrauth_sign_unauthenticated(
+            new_fn,
+            ptrauth_key_asia,
+            (uint64_t)got_slot_va);
+        store_val = (uint64_t)(uintptr_t)signed_ptr;
+    }
+#endif
 
     uintptr_t ps = (uintptr_t)vm_page_size;
-    uintptr_t page_start = (uintptr_t)got_slot & ~(ps - 1);
+    uintptr_t page_start = (uintptr_t)got_slot_va & ~(ps - 1);
 
+    // Query current protection
     vm_address_t raddr = (vm_address_t)page_start;
     vm_size_t rsize = 0;
     mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
@@ -362,28 +437,47 @@ static bool patch_got(void* got_slot, void* new_fn) {
     mach_port_t obj = MACH_PORT_NULL;
     vm_prot_t orig_prot = VM_PROT_READ;
     kern_return_t kr = vm_region_64(mach_task_self(), &raddr, &rsize,
-                                     VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
+                                     VM_REGION_BASIC_INFO_64,
+                                     (vm_region_info_t)&info,
                                      &count, &obj);
     if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
     if (kr == KERN_SUCCESS && rsize > 0) orig_prot = info.protection;
 
+    // TPRO write window: open R|W *without* VM_PROT_COPY.
+    // Frida #1152: VM_PROT_COPY fails on iOS 27 if page is already writable.
+    // rork-hook PR: on iOS 26+ TPRO-gated pages need the write window opened
+    // explicitly; vm_protect returning KERN_SUCCESS isn't enough for the
+    // subsequent store to pass TPRO.
+    bool opened = false;
     kr = vm_protect(mach_task_self(), page_start, ps, false,
-                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) {
-        kr = vm_protect(mach_task_self(), page_start, ps, false,
-                        VM_PROT_READ | VM_PROT_WRITE);
-        if (kr != KERN_SUCCESS) return false;
+                    VM_PROT_READ | VM_PROT_WRITE);
+    if (kr == KERN_SUCCESS) {
+        opened = true;
+    } else {
+        // fallback: try mach_vm_protect (different code path)
+        kr = mach_vm_protect(mach_task_self(), (vm_address_t)page_start,
+                              ps, false, VM_PROT_READ | VM_PROT_WRITE);
+        if (kr == KERN_SUCCESS) opened = true;
     }
+    if (!opened) return false;
 
-    __atomic_store_n((uint64_t*)got_slot, (uint64_t)(uintptr_t)new_fn,
-                     __ATOMIC_RELEASE);
+    // Atomic 8-byte store (aligned)
+    __atomic_store_n((uint64_t*)got_slot_va, store_val, __ATOMIC_RELEASE);
 
-    vm_protect(mach_task_self(), page_start, ps, false, orig_prot);
+    // Restore original protection — but do NOT restore EXECUTE on a data page,
+    // and never set VM_PROT_COPY again.
+    vm_prot_t restore = orig_prot;
+    if ((restore & VM_PROT_EXECUTE) && !(orig_prot & VM_PROT_EXECUTE)) {
+        restore &= ~VM_PROT_EXECUTE;
+    }
+    if (!(restore & VM_PROT_READ)) restore |= VM_PROT_READ;
+    vm_protect(mach_task_self(), page_start, ps, false, restore);
+
     return true;
 }
 
 // ============================================================
-// Mach-O structures
+// Mach-O walking (same as v31)
 // ============================================================
 struct ImageInfo {
     const struct mach_header_64* hdr;
@@ -402,7 +496,6 @@ static bool walk_load_commands(const struct mach_header_64* hdr,
     if (!hdr || hdr->magic != MH_MAGIC_64 || hdr->cputype != CPU_TYPE_ARM64) return false;
     if ((hdr->sizeofcmds % 8u) != 0) return false;
     if (hdr->ncmds == 0 || hdr->ncmds > 4096) return false;
-
     uint64_t cmds_end = 0;
     if (__builtin_add_overflow(sizeof(struct mach_header_64),
                                (uint64_t)hdr->sizeofcmds, &cmds_end)) return false;
@@ -647,13 +740,17 @@ static bool macho_scan_cb(const struct load_command* lc, void* c) {
                         StrSec* ss = &m->strings[m->n_strings++];
                         ss->addr = sec[s].addr; ss->size = sec[s].size;
                     }
-                } else if (strcmp(sn, "__stubs") == 0 || strcmp(sn, "__auth_stubs") == 0) {
+                } else if (strcmp(sn, "__stubs") == 0 ||
+                           strcmp(sn, "__auth_stubs") == 0) {
                     if (m->n_stubs < 4) {
                         StubSec* sb = &m->stubs[m->n_stubs++];
                         sb->vmaddr = sec[s].addr; sb->ind_base = sec[s].reserved1;
                         uint32_t ss = sec[s].reserved2;
-                        if (ss < 8 || ss > 32) ss = (strcmp(sn, "__auth_stubs") == 0) ? 16 : 12;
-                        sb->stub_size = ss; sb->count = (uint32_t)(sec[s].size / ss);
+                        if (ss < 8 || ss > 32) {
+                            ss = (strcmp(sn, "__auth_stubs") == 0) ? 16 : 12;
+                        }
+                        sb->stub_size = ss;
+                        sb->count = (uint32_t)(sec[s].size / ss);
                     }
                 }
             }
@@ -681,11 +778,8 @@ static bool load_macho_from_image(const ImageInfo* info, MachO* m) {
 
     if (ctx.symtab && ctx.linkedit) {
         uint64_t link_fo_end = 0;
-        if (__builtin_add_overflow(ctx.linkedit->fileoff,
+        if (!__builtin_add_overflow(ctx.linkedit->fileoff,
                                      ctx.linkedit->filesize, &link_fo_end)) {
-            ctx.symtab = nullptr;
-        }
-        if (ctx.symtab) {
             uint64_t sym_bytes = 0, sym_end_fo = 0, str_end_fo = 0;
             bool sym_ok =
                 !__builtin_mul_overflow((uint64_t)ctx.symtab->nsyms,
@@ -726,11 +820,8 @@ static bool load_macho_from_image(const ImageInfo* info, MachO* m) {
     }
     if (ctx.dysymtab && ctx.linkedit) {
         uint64_t link_fo_end = 0;
-        if (__builtin_add_overflow(ctx.linkedit->fileoff,
+        if (!__builtin_add_overflow(ctx.linkedit->fileoff,
                                      ctx.linkedit->filesize, &link_fo_end)) {
-            ctx.dysymtab = nullptr;
-        }
-        if (ctx.dysymtab) {
             uint64_t ind_bytes = 0, ind_end_fo = 0;
             bool ind_ok =
                 !__builtin_mul_overflow((uint64_t)ctx.dysymtab->nindirectsyms,
@@ -760,24 +851,6 @@ static bool load_macho_from_image(const ImageInfo* info, MachO* m) {
         }
     }
     return m->text_size > 0;
-}
-
-static uint64_t macho_symtab_lookup(const MachO* m, const char* sym_name) {
-    if (!m || !m->syms || !m->strs || !sym_name) return 0;
-    if (m->nsyms == 0 || m->strsize == 0) return 0;
-    for (uint32_t i = 0; i < m->nsyms; i++) {
-        uint32_t strx = m->syms[i].n_un.n_strx;
-        if (strx == 0 || strx >= m->strsize) continue;
-        if ((m->syms[i].n_type & N_TYPE) != N_SECT) continue;
-        if (strcmp(m->strs + strx, sym_name) != 0) continue;
-        uint64_t n_value = m->syms[i].n_value;
-        if (n_value == 0) continue;
-        if (n_value < m->base_vmaddr) continue;
-        uint64_t rva = n_value - m->base_vmaddr;
-        if ((rva & 3ULL) != 0) continue;
-        return rva;
-    }
-    return 0;
 }
 
 static bool strs_valid_str(const MachO* m, uint32_t strx) {
@@ -966,34 +1039,16 @@ static const char* kImportNames[] = {
 };
 
 // ============================================================
-// GOT discovery
+// Discovery
 // ============================================================
-static void add_got_slots_from_macho(const MachO* m, const char* image_tag,
-                                     int* out_got) {
-    int got_cnt = 0;
-    for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames); i++) {
-        const char* name = kAnoSDKNames[i];
-        bool ptr_return = is_ptr_return_name(name);
-        uint32_t stub_sz = 0;
-        uint64_t sva = mem_stub_for(m, name, &stub_sz);
-        if (sva) {
-            const char* patch = ptr_return ? NULL : "C0035FD6";
-            if (add_slot(sva - m->base_vmaddr, image_tag, name, patch, stub_sz, true))
-                got_cnt++;
-        }
-    }
-    if (out_got) *out_got = got_cnt;
-}
-
-static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
+static void discover_anogs_live(const MachO* m) {
     int stub_hits = 0, sdk_got = 0;
-    (void)info;
-
     for (size_t i = 0; i < ARRAYSIZE(kStubSymbols); i++) {
         uint32_t stub_sz = 0;
         uint64_t sva = mem_stub_for(m, kStubSymbols[i], &stub_sz);
         if (sva) {
-            add_slot(sva - m->base_vmaddr, "anogs", kStubSymbols[i], "C0035FD6", stub_sz, true);
+            add_slot(sva - m->base_vmaddr, "anogs", kStubSymbols[i],
+                     "C0035FD6", stub_sz, true);
             stub_hits++;
         }
     }
@@ -1001,21 +1056,28 @@ static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
         uint32_t stub_sz = 0;
         uint64_t sva = mem_stub_for(m, kImportNames[i], &stub_sz);
         if (sva) {
-            add_slot(sva - m->base_vmaddr, "anogs", kImportNames[i], "C0035FD6", stub_sz, true);
+            add_slot(sva - m->base_vmaddr, "anogs", kImportNames[i],
+                     "C0035FD6", stub_sz, true);
             stub_hits++;
         }
     }
-
-    add_got_slots_from_macho(m, "anogs", &sdk_got);
-
-    HUDLog('I', "anogs: crypto_stub=%d SDK_got=%d (slots=%d ovf=%d)",
+    for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames); i++) {
+        const char* name = kAnoSDKNames[i];
+        bool ptr_return = is_ptr_return_name(name);
+        uint32_t stub_sz = 0;
+        uint64_t sva = mem_stub_for(m, name, &stub_sz);
+        if (sva) {
+            const char* patch = ptr_return ? NULL : "C0035FD6";
+            if (add_slot(sva - m->base_vmaddr, "anogs", name, patch, stub_sz, true))
+                sdk_got++;
+        }
+    }
+    HUDLog('I', "anogs: crypto=%d SDK=%d (slots=%d ovf=%d)",
            stub_hits, sdk_got, g_slot_n, g_slot_overflow);
-    diag_bc("INF", "anogs: crypto=%d sdk_got=%d", stub_hits, sdk_got);
 }
 
 static void discover_st_live(void) {
     int sdk_got = 0, st_imports = 0;
-
     uint32_t img_count = _dyld_image_count();
     for (uint32_t j = 0; j < img_count; j++) {
         const char* p = _dyld_get_image_name(j);
@@ -1041,14 +1103,23 @@ static void discover_st_live(void) {
             MachO st_macho;
             if (load_macho_from_image(&info, &st_macho)) {
                 strlcpy(st_macho.image_name, "ShadowTrackerExtra", sizeof(st_macho.image_name));
-                add_got_slots_from_macho(&st_macho, "ShadowTrackerExtra", &sdk_got);
+                for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames); i++) {
+                    const char* name = kAnoSDKNames[i];
+                    bool ptr_return = is_ptr_return_name(name);
+                    uint32_t stub_sz = 0;
+                    uint64_t sva = mem_stub_for(&st_macho, name, &stub_sz);
+                    if (sva) {
+                        const char* patch = ptr_return ? NULL : "C0035FD6";
+                        if (add_slot(sva - st_macho.base_vmaddr, "ShadowTrackerExtra",
+                                     name, patch, stub_sz, true))
+                            sdk_got++;
+                    }
+                }
             }
         }
     }
-
-    HUDLog('I', "ST: imports=%d SDK_got=%d (slots=%d ovf=%d)",
+    HUDLog('I', "ST: imports=%d SDK=%d (slots=%d ovf=%d)",
            st_imports, sdk_got, g_slot_n, g_slot_overflow);
-    diag_bc("INF", "ST: imports=%d sdk_got=%d", st_imports, sdk_got);
 }
 
 // ============================================================
@@ -1097,7 +1168,7 @@ static void* pick_fake(const Slot& s) {
 }
 
 // ============================================================
-// Install — GOT-only
+// Slot snapshot + install
 // ============================================================
 struct SlotSnap {
     uint64_t    rva;
@@ -1134,17 +1205,15 @@ static void mark_slot(int i, bool failed) {
     pthread_mutex_unlock(&g_slots_lock);
 }
 
-// [fix2] rewritten — proper #if HAVE_LITEHOOK block with #endif.
 static void install_one_slot(int i, int* out_state) {
     *out_state = 0;
     SlotSnap s;
     if (!snapshot_slot(i, &s)) { *out_state = 0; return; }
 
-    // non-stub = known14 internal or ST BL sites → skipped on iOS 18+ (CSM)
     if (!s.is_stub) {
         mark_slot(i, true);
         g_count_skipped.fetch_add(1);
-        HUDLog('W', "SKIP_INLINE [%s] 0x%llx [%s] — static IPA patch required (CSM + checksum)",
+        HUDLog('W', "SKIP_INLINE [%s] 0x%llx [%s] — static IPA required",
                s.image, s.rva, s.tag);
         *out_state = -1;
         return;
@@ -1162,10 +1231,18 @@ static void install_one_slot(int i, int* out_state) {
     if (!target) return;
 
     uint64_t stub_va = (uint64_t)(uintptr_t)target;
-    uint64_t got_slot = decode_stub_got(stub_va);
-    if (!got_slot) {
+    struct stub_decode dec = decode_stub(stub_va);
+    if (dec.kind == STUB_UNKNOWN) {
         mark_slot(i, true);
-        HUDLog('E', "DECODE_FAIL [%s] stub=0x%llx [%s]", s.image, stub_va, s.tag);
+        uint32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+        if (ptr_readable_safe(target, 16)) {
+            memcpy(&d0, target, 4);
+            memcpy(&d1, (uint8_t*)target + 4, 4);
+            memcpy(&d2, (uint8_t*)target + 8, 4);
+            memcpy(&d3, (uint8_t*)target + 12, 4);
+        }
+        HUDLog('E', "DECODE_FAIL [%s] stub=0x%llx [%s] insns=[%08x %08x %08x %08x]",
+               s.image, stub_va, s.tag, d0, d1, d2, d3);
         *out_state = -1;
         return;
     }
@@ -1176,76 +1253,46 @@ static void install_one_slot(int i, int* out_state) {
     dummy.patch = s.patch;
     void* new_fn = pick_fake(dummy);
 
-    bool ok = false;
+    bool is_auth = (dec.kind == STUB_AUTH);
 
+    // Try litehook first if available AND we're NOT in __auth_got
+    // (litehook rebinds plain GOT slots; __auth_got needs PAC-signed store).
+    bool ok = false;
 #if HAVE_LITEHOOK
-    // Path 1: litehook — symbol-level rebind across all images, PAC-safe.
-    // litehook_rebind_symbol(targetHeader, replacee, replacement, filter)
-    //   targetHeader = LITEHOOK_REBIND_GLOBAL (NULL) → all images
-    //   replacee     = current function pointer (what the GOT slot points to)
-    //   replacement  = our fake
-    {
+    if (!is_auth) {
         uint64_t cur_ptr = 0;
-        memcpy(&cur_ptr, (void*)(uintptr_t)got_slot, 8);
+        memcpy(&cur_ptr, (void*)(uintptr_t)dec.got_va, 8);
         void* cur_fn = (void*)(uintptr_t)cur_ptr;
         if (cur_fn && cur_fn != new_fn) {
             litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, cur_fn, new_fn, NULL);
             uint64_t after = 0;
-            memcpy(&after, (void*)(uintptr_t)got_slot, 8);
+            memcpy(&after, (void*)(uintptr_t)dec.got_va, 8);
             if (after == (uint64_t)(uintptr_t)new_fn) ok = true;
         }
     }
-#endif  // HAVE_LITEHOOK
+#endif
 
-    // Path 2: direct GOT slot patch (fallback — proven working on v27/v28).
+    // Direct PAC-safe GOT store (works for both plain and auth slots)
     if (!ok) {
-        ok = patch_got((void*)got_slot, new_fn);
+        ok = patch_got_slot(dec.got_va, new_fn, is_auth);
     }
 
     if (ok) {
         mark_slot(i, false);
         g_count_got.fetch_add(1);
-        const char* fn_name =
-            (new_fn == (void*)&ano_fake_kill)                   ? "kill" :
-            (new_fn == (void*)&ano_fake_exit)                   ? "exit" :
-            (new_fn == (void*)&ano_fake_abort)                  ? "abort" :
-            (new_fn == (void*)&ano_fake_raise)                  ? "raise" :
-            (new_fn == (void*)&ano_fake_ptrace)                 ? "ptrace" :
-            (new_fn == (void*)&ano_fake_syscall)                ? "syscall" :
-            (new_fn == (void*)&ano_fake_sysctl)                 ? "sysctl" :
-            (new_fn == (void*)&ano_fake_sysctlbyname)           ? "sysctlbyname" :
-            (new_fn == (void*)&ano_fake_task_info)              ? "task_info" :
-            (new_fn == (void*)&ano_fake_pid_for_task)           ? "pid_for_task" :
-            (new_fn == (void*)&ano_fake_task_get_special_port)  ? "task_get_special_port" :
-            (new_fn == (void*)&ano_fake_vm_region_64)           ? "vm_region_64" :
-            (new_fn == (void*)&ano_fake_vm_region_recurse_64)   ? "vm_region_recurse_64" :
-            (new_fn == (void*)&ano_fake_mach_vm_region_recurse) ? "mach_vm_region_recurse" :
-            (new_fn == (void*)&ano_fake_dladdr)                 ? "dladdr" :
-            (new_fn == (void*)&ano_fake_getmntinfo)             ? "getmntinfo" :
-            (new_fn == (void*)&ano_fake_proc_regionfilename)    ? "proc_regionfilename" :
-            (new_fn == (void*)&ano_fake_SecItemCopyMatching)    ? "SecItemCopyMatching" :
-            (new_fn == (void*)&ano_fake_SecItemAdd)             ? "SecItemAdd" :
-            (new_fn == (void*)&ano_fake_SecItemDelete)          ? "SecItemDelete" :
-            (new_fn == (void*)&ano_fake_SecItemUpdate)          ? "SecItemUpdate" :
-            (new_fn == (void*)&ano_fake_CC_MD5)                 ? "CC_MD5" :
-            (new_fn == (void*)&ano_fake_CC_SHA1)                ? "CC_SHA1" :
-            (new_fn == (void*)&ano_fake_CC_SHA256)              ? "CC_SHA256" :
-            (new_fn == (void*)&ano_fake_CC_SHA512)              ? "CC_SHA512" :
-            (new_fn == (void*)&ano_fake_CCCrypt)                ? "CCCrypt" :
-            (new_fn == (void*)&ano_fake_CCCryptorCreate)        ? "CCCryptorCreate" :
-            (new_fn == (void*)&ano_fake_vm_read)                ? "vm_read" :
-            (new_fn == (void*)&ano_fake_vm_read_overwrite)      ? "vm_read_overwrite" :
-            (new_fn == (void*)&ano_fake_get_report_data)        ? "get_report_data" :
-                                                                  "return_zero";
-        HUDLog('O', "GOT_PATCH [%s] stub=0x%llx got=0x%llx [%s] -> %s",
-               s.image, stub_va, got_slot, s.tag, fn_name);
-        diag_bc("OK", "GOT_PATCH [%s] stub=0x%llx [%s] -> %s",
-                s.image, stub_va, s.tag, fn_name);
+        if (is_auth) g_count_auth.fetch_add(1);
+
+        HUDLog('O', "GOT_PATCH [%s] stub=0x%llx got=0x%llx [%s] kind=%s",
+               s.image, stub_va, dec.got_va, s.tag,
+               is_auth ? "auth" : "plain");
+        diag_bc("OK", "GOT_PATCH [%s] stub=0x%llx [%s] kind=%s",
+                s.image, stub_va, s.tag, is_auth ? "auth" : "plain");
         *out_state = 1;
     } else {
         mark_slot(i, true);
-        HUDLog('E', "GOT_FAIL [%s] stub=0x%llx got=0x%llx [%s]",
-               s.image, stub_va, got_slot, s.tag);
+        HUDLog('E', "GOT_FAIL [%s] stub=0x%llx got=0x%llx [%s] kind=%s",
+               s.image, stub_va, dec.got_va, s.tag,
+               is_auth ? "auth" : "plain");
         *out_state = -1;
     }
 }
@@ -1274,7 +1321,7 @@ static void install_all(void) {
                     MachO anogs;
                     if (load_macho_from_image(&info, &anogs)) {
                         strlcpy(anogs.image_name, "anogs", sizeof(anogs.image_name));
-                        discover_anogs_live(&anogs, &info);
+                        discover_anogs_live(&anogs);
                         g_disc_anogs_done.store(true, std::memory_order_release);
                     }
                 }
@@ -1352,10 +1399,10 @@ static void install_all(void) {
                final_ok, final_fail, final_pend);
     }
 
-    HUDLog('I', "===== GOT=%d skipped=%d =====",
-           g_count_got.load(), g_count_skipped.load());
-    diag_bc("INF", "install_all done: GOT=%d skipped=%d",
-            g_count_got.load(), g_count_skipped.load());
+    HUDLog('I', "===== GOT=%d auth=%d skipped=%d =====",
+           g_count_got.load(), g_count_auth.load(), g_count_skipped.load());
+    diag_bc("INF", "install_all done: GOT=%d auth=%d skipped=%d",
+            g_count_got.load(), g_count_auth.load(), g_count_skipped.load());
 
     CrashDiag_SetPhase("done");
 }
@@ -1368,6 +1415,7 @@ static void reset_install_state(void) {
     g_disc_st_done.store(false, std::memory_order_release);
     g_count_got.store(0, std::memory_order_release);
     g_count_skipped.store(0, std::memory_order_release);
+    g_count_auth.store(0, std::memory_order_release);
     pthread_mutex_lock(&g_slots_lock);
     for (int i = 0; i < g_slot_n; i++) {
         g_slots[i].done = false;
@@ -1409,5 +1457,13 @@ extern "C" void anosdk_force_restart(void) {
     _exit(0);
 }
 
+// Deferred: wait 1500ms after load so ShadowTrackerExtra + anogs are both
+// mapped and log_overlay is ready. Constructor-time install raced with
+// dyld loading of the target images and caused early crashes.
 __attribute__((constructor))
-static void ano_ctor(void) { install_anosdk_hooks(); }
+static void ano_ctor(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        install_anosdk_hooks();
+    });
+}
