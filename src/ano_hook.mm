@@ -1,7 +1,6 @@
-// ano_hook.mm — v32-fixed — arm64e __auth_stubs + PAC signing
-// [fix] mach_vm_protect removed (undeclared in public SDK 16.5);
-//       vm_protect(R|W) suffices on iOS 16.5/18.
-//       Optional fallback wrapped in #if HAVE_MACH_VM_H for newer SDKs.
+// ano_hook.mm — v32-final — arm64e __auth_stubs + PAC signing
+// [fix] mach_vm.h / mach_vm_protect removed completely (unsupported in public SDK).
+//       vm_protect(R|W) is sufficient to open write window on __auth_got.
 // Root causes addressed:
 //   1. ShadowTrackerExtra uses __auth_stubs (16B, 4 insns):
 //        adrp x17, page; add x17, x17, #off; ldr x16, [x17]; braa x16, x17
@@ -32,17 +31,6 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <dlfcn.h>
-
-#if defined(__has_include)
-#if __has_include(<mach/mach_vm.h>)
-#include <mach/mach_vm.h>
-#define HAVE_MACH_VM_H 1
-#else
-#define HAVE_MACH_VM_H 0
-#endif
-#else
-#define HAVE_MACH_VM_H 0
-#endif
 
 #if defined(__has_feature)
 #if __has_feature(ptrauth_calls)
@@ -387,7 +375,7 @@ static struct stub_decode decode_stub(uint64_t stub_va) {
 }
 
 // ============================================================
-// PAC-safe GOT patch — vm_protect only (no mandatory mach_vm_protect)
+// PAC-safe GOT patch — vm_protect only
 // ============================================================
 static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
     if (!got_slot_va || !new_fn) return false;
@@ -421,15 +409,9 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
     if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
     if (kr == KERN_SUCCESS && rsize > 0) orig_prot = info.protection;
 
-    // Open write window (no VM_PROT_COPY — iOS 27 rejects COPY on writable pages)
+    // Open write window — no VM_PROT_COPY (iOS 27 rejects COPY on writable pages)
     kr = vm_protect(mach_task_self(), page_start, ps, false,
                     VM_PROT_READ | VM_PROT_WRITE);
-#if HAVE_MACH_VM_H
-    if (kr != KERN_SUCCESS) {
-        kr = mach_vm_protect(mach_task_self(), (vm_address_t)page_start,
-                              ps, false, VM_PROT_READ | VM_PROT_WRITE);
-    }
-#endif
     if (kr != KERN_SUCCESS) return false;
 
     __atomic_store_n((uint64_t*)got_slot_va, store_val, __ATOMIC_RELEASE);
