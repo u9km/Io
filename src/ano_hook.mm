@@ -1,18 +1,13 @@
-// ano_hook.mm — v31 — GOT-only (litehook + __auth_got + __got), no __TEXT writes
-//
-// SECURITY MODEL (verified against anogs research + iOS 18 CSM):
-//   * iOS 18–26 Code Signing Monitor kills any runtime write to __TEXT.
-//     => No inline hooking (Dobby/MSHookFunction/Frida), no known14 → ret,
-//        no BL → MOV W0,#0. These MUST be done via static IPA patching
-//        (IPA-Patch/Kanade + Chinlan) before signing.
-//   * anogs computes MD5/JIT checksum over .text (0x47AC98/0x4A9E0C).
-//     Any .text byte change => kill(getpid(), 9) + server report.
-//   * GOT rebinding (__DATA_CONST.__got / __AUTH_CONST.__auth_got) is
-//     data-only and CSM-allowed. litehook handles chained fixups + PAC.
-//   * anogs self-kill path: PLT kill@0x5012C0, _exit@0x501720, abort@0x501950.
-//     These ARE GOT-rebindable (data-only) — we rebind them to swallow kills.
-//   * Out-param Mach APIs MUST return error codes (5/1), NOT 0 — returning
-//     0 (KERN_SUCCESS) with uninitialized outputs crashes the SDK.
+// ano_hook.mm — v31-fixed — GOT-only (litehook + __auth_got + __got)
+//   Fixes over v31:
+//     [fix1] #include <dlfcn.h> — Dl_info for ano_fake_dladdr
+//     [fix2] install_one_slot rewritten — proper #if HAVE_LITEHOOK block,
+//            closed with #endif, uses litehook_rebind_symbol (correct sig
+//            from opa334/litehook: targetHeader, replacee, replacement, filter)
+//     [fix3] removed unused 'orig'
+//     [fix4] CCCrypt/CCCryptorCreate return -4300 (kCCDecodeError) instead of 0
+//            — 0=success with uninitialized outputs crashes the SDK
+//     [fix5] PatchNonJB.mm span fix — vm_protect uses span (see separate file)
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -34,6 +29,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <dlfcn.h>   // [fix1] Dl_info + dladdr
 
 #if __has_include("litehook.h")
 #include "litehook.h"
@@ -45,10 +41,10 @@
 #define ARRAYSIZE(x) (sizeof(x) / sizeof((x)[0]))
 
 // ============================================================
-// Fakes — every one returns a SAFE value, not 0 (unless 0 is correct)
+// Fakes — SAFE return values
 // ============================================================
 
-// --- anogs self-kill path (PLT stubs 0x5012C0 / 0x501720 / 0x501950) ---
+// --- anogs self-kill path ---
 extern "C" int  ano_fake_kill(int pid, int sig) { (void)pid; (void)sig; return 0; }
 extern "C" void ano_fake_exit(int status) { (void)status; }
 extern "C" void ano_fake_abort(void) { }
@@ -58,7 +54,7 @@ extern "C" int  ano_fake_raise(int sig) { (void)sig; return 0; }
 extern "C" long ano_fake_syscall(long number, ...) { (void)number; return -1; }
 extern "C" int  ano_fake_ptrace(int request, int pid, void* addr, int data) {
     (void)request; (void)pid; (void)addr; (void)data;
-    return 0; // PT_DENY_ATTACH "success"
+    return 0;
 }
 extern "C" int  ano_fake_sysctl(int* name, unsigned int namelen, void* oldp,
                                  size_t* oldlenp, void* newp, size_t newlen) {
@@ -71,11 +67,11 @@ extern "C" int  ano_fake_sysctlbyname(const char* name, void* oldp, size_t* oldl
     return -1;
 }
 
-// --- output-param Mach APIs -> ERROR, never 0 with uninitialized outputs ---
-extern "C" int ano_fake_task_info(void) { return 5; }                 // KERN_FAILURE
+// --- output-param Mach APIs -> ERROR codes ---
+extern "C" int ano_fake_task_info(void) { return 5; }
 extern "C" int ano_fake_pid_for_task(void) { return 5; }
 extern "C" int ano_fake_task_get_special_port(void) { return 5; }
-extern "C" int ano_fake_vm_region_64(void) { return 1; }              // KERN_INVALID_ADDRESS
+extern "C" int ano_fake_vm_region_64(void) { return 1; }
 extern "C" int ano_fake_vm_region_recurse_64(void) { return 1; }
 extern "C" int ano_fake_mach_vm_region_recurse(void) { return 1; }
 
@@ -84,23 +80,25 @@ extern "C" int ano_fake_getmntinfo(void) { return 0; }
 extern "C" int ano_fake_proc_regionfilename(void) { return 0; }
 extern "C" int ano_fake_dladdr(const void* addr, void* info) {
     (void)addr;
-    if (info) memset(info, 0, sizeof(Dl_info));
+    if (info) memset(info, 0, sizeof(Dl_info));  // [fix1] needs <dlfcn.h>
     return 0;
 }
 
-// --- Keychain -> errSecItemNotFound (not 0=success with garbage CFTypeRef) ---
+// --- Keychain ---
 extern "C" int ano_fake_SecItemCopyMatching(void* query, void* result) {
     (void)query; (void)result; return -25300; // errSecItemNotFound
 }
 extern "C" int ano_fake_SecItemAdd(void* attrs, void* result) {
-    (void)attrs; (void)result; return 0;
+    (void)attrs;
+    if (result) memset(result, 0, sizeof(void*));
+    return 0;
 }
 extern "C" int ano_fake_SecItemDelete(void* query) { (void)query; return 0; }
 extern "C" int ano_fake_SecItemUpdate(void* query, void* attrs) {
     (void)query; (void)attrs; return 0;
 }
 
-// --- CommonCrypto -> fill output with zeros (avoid garbage hash) ---
+// --- CommonCrypto ---
 extern "C" unsigned char* ano_fake_CC_MD5(const void* d, unsigned int l, unsigned char* md) {
     (void)d; (void)l; if (md) memset(md, 0, 16); return md;
 }
@@ -113,10 +111,12 @@ extern "C" unsigned char* ano_fake_CC_SHA256(const void* d, unsigned int l, unsi
 extern "C" unsigned char* ano_fake_CC_SHA512(const void* d, unsigned int l, unsigned char* md) {
     (void)d; (void)l; if (md) memset(md, 0, 64); return md;
 }
-extern "C" int ano_fake_CCCrypt(void) { return 0; }
-extern "C" int ano_fake_CCCryptorCreate(void) { return 0; }
+// [fix4] CCCrypt/CCCryptorCreate — return ERROR, not 0=success.
+// 0 with uninitialized out-buffers crashes the SDK caller.
+extern "C" int ano_fake_CCCrypt(void) { return -4300; }          // kCCDecodeError
+extern "C" int ano_fake_CCCryptorCreate(void) { return -4300; }
 
-// --- vm_read family (anogs memory reads) ---
+// --- vm_read family ---
 extern "C" int ano_fake_vm_read(uint32_t task, uintptr_t addr, size_t size,
                                  uintptr_t* out_data, uint32_t* out_cnt) {
     (void)task; (void)addr;
@@ -167,9 +167,9 @@ struct Slot {
     uint64_t    rva;
     char        image[32];
     char        tag[32];
-    const char* patch;      // NULL = ptr-return, else marker
+    const char* patch;
     uint32_t    stub_size;
-    bool        is_stub;    // true = GOT slot (rebindable), false = inline (skipped)
+    bool        is_stub;
     bool        done;
     bool        failed;
 };
@@ -252,7 +252,6 @@ static void decrypt_known(void) {
     chacha20_xor((uint8_t*)known, bytes, kOffsetsKey, kOffsetsNonce);
     for (uint32_t i = 0; i < kOffsetsCount; i++) {
         // known14 are INTERNAL functions in anogs — no GOT slot.
-        // is_stub=false => install_one_slot SKIPs them.
         add_slot(known[i], "anogs", "known14", NULL, 0, false);
     }
     memset(known, 0, bytes);
@@ -289,7 +288,7 @@ static bool ptr_readable_safe(const void* p, size_t len) {
 }
 
 // ============================================================
-// Stub → GOT decoder (ARM64: NOP+LDR literal+BR, ADRP+LDR+BR)
+// Stub -> GOT decoder
 // ============================================================
 static uint64_t decode_stub_got(uint64_t stub_va) {
     if (!ptr_readable_safe((void*)stub_va, 12)) return 0;
@@ -298,7 +297,6 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
     memcpy(&i1, (void*)(stub_va + 4), 4);
     memcpy(&i2, (void*)(stub_va + 8), 4);
 
-    // Pattern A: NOP + LDR x16/17, literal + BR
     if (i0 == 0xD503201Fu && (i1 & 0xFF000000u) == 0x58000000u) {
         uint32_t ldr_rt = i1 & 0x1Fu;
         if (ldr_rt != 16u && ldr_rt != 17u) return 0;
@@ -318,7 +316,6 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
         return target;
     }
 
-    // Pattern B: ADRP + LDR + BR
     if ((i0 & 0x9F000000u) != 0x90000000u) return 0;
     uint32_t adrp_rd = i0 & 0x1Fu;
     if (adrp_rd != 16u && adrp_rd != 17u) return 0;
@@ -370,7 +367,6 @@ static bool patch_got(void* got_slot, void* new_fn) {
     if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
     if (kr == KERN_SUCCESS && rsize > 0) orig_prot = info.protection;
 
-    // VM_PROT_COPY is required for __DATA_CONST / __AUTH_CONST on iOS 14.5+
     kr = vm_protect(mach_task_self(), page_start, ps, false,
                     VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
@@ -961,16 +957,11 @@ static bool is_ptr_return_name(const char* name) {
 }
 
 static const char* kImportNames[] = {
-    // anti-debug / syscall
     "_ptrace", "_syscall", "_sysctl", "_sysctlbyname",
-    // memory
     "_vm_read", "_vm_read_overwrite",
     "_vm_region_64", "_vm_region_recurse_64", "_mach_vm_region_recurse",
-    // task
     "_task_info", "_pid_for_task", "_task_get_special_port",
-    // fs / jb
     "_getmntinfo", "_proc_regionfilename", "_dladdr",
-    // anogs self-kill path (PLT 0x5012C0/0x501720/0x501950)
     "_kill", "_exit", "_abort", "_raise",
 };
 
@@ -1066,19 +1057,16 @@ static void discover_st_live(void) {
 static void* pick_fake(const Slot& s) {
     const char* tag = s.tag;
 
-    // anogs self-kill
     if (strcmp(tag, "_kill") == 0)                    return (void*)&ano_fake_kill;
     if (strcmp(tag, "_exit") == 0)                    return (void*)&ano_fake_exit;
     if (strcmp(tag, "_abort") == 0)                   return (void*)&ano_fake_abort;
     if (strcmp(tag, "_raise") == 0)                   return (void*)&ano_fake_raise;
 
-    // anti-debug / syscall
     if (strcmp(tag, "_ptrace") == 0)                  return (void*)&ano_fake_ptrace;
     if (strcmp(tag, "_syscall") == 0)                 return (void*)&ano_fake_syscall;
     if (strcmp(tag, "_sysctl") == 0)                  return (void*)&ano_fake_sysctl;
     if (strcmp(tag, "_sysctlbyname") == 0)            return (void*)&ano_fake_sysctlbyname;
 
-    // output-param Mach APIs -> error codes
     if (strcmp(tag, "_task_info") == 0)               return (void*)&ano_fake_task_info;
     if (strcmp(tag, "_pid_for_task") == 0)            return (void*)&ano_fake_pid_for_task;
     if (strcmp(tag, "_task_get_special_port") == 0)   return (void*)&ano_fake_task_get_special_port;
@@ -1086,12 +1074,10 @@ static void* pick_fake(const Slot& s) {
     if (strcmp(tag, "_vm_region_recurse_64") == 0)    return (void*)&ano_fake_vm_region_recurse_64;
     if (strcmp(tag, "_mach_vm_region_recurse") == 0)  return (void*)&ano_fake_mach_vm_region_recurse;
 
-    // fs / jb
     if (strcmp(tag, "_dladdr") == 0)                  return (void*)&ano_fake_dladdr;
     if (strcmp(tag, "_getmntinfo") == 0)              return (void*)&ano_fake_getmntinfo;
     if (strcmp(tag, "_proc_regionfilename") == 0)     return (void*)&ano_fake_proc_regionfilename;
 
-    // keychain / crypto
     if (strcmp(tag, "_SecItemCopyMatching") == 0)     return (void*)&ano_fake_SecItemCopyMatching;
     if (strcmp(tag, "_SecItemAdd") == 0)              return (void*)&ano_fake_SecItemAdd;
     if (strcmp(tag, "_SecItemDelete") == 0)           return (void*)&ano_fake_SecItemDelete;
@@ -1103,11 +1089,9 @@ static void* pick_fake(const Slot& s) {
     if (strcmp(tag, "_CCCrypt") == 0)                 return (void*)&ano_fake_CCCrypt;
     if (strcmp(tag, "_CCCryptorCreate") == 0)         return (void*)&ano_fake_CCCryptorCreate;
 
-    // vm_read family
     if (strcmp(tag, "_vm_read") == 0)                 return (void*)&ano_fake_vm_read;
     if (strcmp(tag, "_vm_read_overwrite") == 0)       return (void*)&ano_fake_vm_read_overwrite;
 
-    // AnoSDK report builders
     if (s.patch == NULL)                              return (void*)&ano_fake_get_report_data;
     return (void*)&ano_fake_return_zero;
 }
@@ -1150,13 +1134,13 @@ static void mark_slot(int i, bool failed) {
     pthread_mutex_unlock(&g_slots_lock);
 }
 
+// [fix2] rewritten — proper #if HAVE_LITEHOOK block with #endif.
 static void install_one_slot(int i, int* out_state) {
     *out_state = 0;
     SlotSnap s;
     if (!snapshot_slot(i, &s)) { *out_state = 0; return; }
 
-    // CRITICAL: non-stub targets (known14 internal, BL sites) are SKIPPED.
-    // CSM blocks __TEXT writes + anogs checksum detects them.
+    // non-stub = known14 internal or ST BL sites → skipped on iOS 18+ (CSM)
     if (!s.is_stub) {
         mark_slot(i, true);
         g_count_skipped.fetch_add(1);
@@ -1192,18 +1176,28 @@ static void install_one_slot(int i, int* out_state) {
     dummy.patch = s.patch;
     void* new_fn = pick_fake(dummy);
 
-    // --- Path 1: litehook (chained fixups + PAC + __auth_got) ---
     bool ok = false;
-#if HAVE_LITEHOOK
-    {
-        void* orig = NULL;
-        // Rebind by symbol name on the containing image — litehook handles
-        // __DATA_CONST.__got and __AUTH_CONST.__auth_got (PAC on arm64e).
-        void litehook_rebind_symbol(const mach_header_u *targetHeader, void *replacee,
-                            void *replacement,
-                            bool (*exceptionFilter)(const mach_header_u *header));
 
-    // --- Path 2: direct GOT slot patch (fallback) ---
+#if HAVE_LITEHOOK
+    // Path 1: litehook — symbol-level rebind across all images, PAC-safe.
+    // litehook_rebind_symbol(targetHeader, replacee, replacement, filter)
+    //   targetHeader = LITEHOOK_REBIND_GLOBAL (NULL) → all images
+    //   replacee     = current function pointer (what the GOT slot points to)
+    //   replacement  = our fake
+    {
+        uint64_t cur_ptr = 0;
+        memcpy(&cur_ptr, (void*)(uintptr_t)got_slot, 8);
+        void* cur_fn = (void*)(uintptr_t)cur_ptr;
+        if (cur_fn && cur_fn != new_fn) {
+            litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, cur_fn, new_fn, NULL);
+            uint64_t after = 0;
+            memcpy(&after, (void*)(uintptr_t)got_slot, 8);
+            if (after == (uint64_t)(uintptr_t)new_fn) ok = true;
+        }
+    }
+#endif  // HAVE_LITEHOOK
+
+    // Path 2: direct GOT slot patch (fallback — proven working on v27/v28).
     if (!ok) {
         ok = patch_got((void*)got_slot, new_fn);
     }
@@ -1212,37 +1206,37 @@ static void install_one_slot(int i, int* out_state) {
         mark_slot(i, false);
         g_count_got.fetch_add(1);
         const char* fn_name =
-            (new_fn == (void*)&ano_fake_kill)              ? "kill" :
-            (new_fn == (void*)&ano_fake_exit)              ? "exit" :
-            (new_fn == (void*)&ano_fake_abort)             ? "abort" :
-            (new_fn == (void*)&ano_fake_raise)             ? "raise" :
-            (new_fn == (void*)&ano_fake_ptrace)            ? "ptrace" :
-            (new_fn == (void*)&ano_fake_syscall)           ? "syscall" :
-            (new_fn == (void*)&ano_fake_sysctl)            ? "sysctl" :
-            (new_fn == (void*)&ano_fake_sysctlbyname)      ? "sysctlbyname" :
-            (new_fn == (void*)&ano_fake_task_info)         ? "task_info" :
-            (new_fn == (void*)&ano_fake_pid_for_task)      ? "pid_for_task" :
-            (new_fn == (void*)&ano_fake_task_get_special_port) ? "task_get_special_port" :
-            (new_fn == (void*)&ano_fake_vm_region_64)      ? "vm_region_64" :
-            (new_fn == (void*)&ano_fake_vm_region_recurse_64) ? "vm_region_recurse_64" :
+            (new_fn == (void*)&ano_fake_kill)                   ? "kill" :
+            (new_fn == (void*)&ano_fake_exit)                   ? "exit" :
+            (new_fn == (void*)&ano_fake_abort)                  ? "abort" :
+            (new_fn == (void*)&ano_fake_raise)                  ? "raise" :
+            (new_fn == (void*)&ano_fake_ptrace)                 ? "ptrace" :
+            (new_fn == (void*)&ano_fake_syscall)                ? "syscall" :
+            (new_fn == (void*)&ano_fake_sysctl)                 ? "sysctl" :
+            (new_fn == (void*)&ano_fake_sysctlbyname)           ? "sysctlbyname" :
+            (new_fn == (void*)&ano_fake_task_info)              ? "task_info" :
+            (new_fn == (void*)&ano_fake_pid_for_task)           ? "pid_for_task" :
+            (new_fn == (void*)&ano_fake_task_get_special_port)  ? "task_get_special_port" :
+            (new_fn == (void*)&ano_fake_vm_region_64)           ? "vm_region_64" :
+            (new_fn == (void*)&ano_fake_vm_region_recurse_64)   ? "vm_region_recurse_64" :
             (new_fn == (void*)&ano_fake_mach_vm_region_recurse) ? "mach_vm_region_recurse" :
-            (new_fn == (void*)&ano_fake_dladdr)            ? "dladdr" :
-            (new_fn == (void*)&ano_fake_getmntinfo)        ? "getmntinfo" :
-            (new_fn == (void*)&ano_fake_proc_regionfilename) ? "proc_regionfilename" :
-            (new_fn == (void*)&ano_fake_SecItemCopyMatching) ? "SecItemCopyMatching" :
-            (new_fn == (void*)&ano_fake_SecItemAdd)        ? "SecItemAdd" :
-            (new_fn == (void*)&ano_fake_SecItemDelete)     ? "SecItemDelete" :
-            (new_fn == (void*)&ano_fake_SecItemUpdate)     ? "SecItemUpdate" :
-            (new_fn == (void*)&ano_fake_CC_MD5)            ? "CC_MD5" :
-            (new_fn == (void*)&ano_fake_CC_SHA1)           ? "CC_SHA1" :
-            (new_fn == (void*)&ano_fake_CC_SHA256)         ? "CC_SHA256" :
-            (new_fn == (void*)&ano_fake_CC_SHA512)         ? "CC_SHA512" :
-            (new_fn == (void*)&ano_fake_CCCrypt)           ? "CCCrypt" :
-            (new_fn == (void*)&ano_fake_CCCryptorCreate)   ? "CCCryptorCreate" :
-            (new_fn == (void*)&ano_fake_vm_read)           ? "vm_read" :
-            (new_fn == (void*)&ano_fake_vm_read_overwrite) ? "vm_read_overwrite" :
-            (new_fn == (void*)&ano_fake_get_report_data)   ? "get_report_data" :
-                                                             "return_zero";
+            (new_fn == (void*)&ano_fake_dladdr)                 ? "dladdr" :
+            (new_fn == (void*)&ano_fake_getmntinfo)             ? "getmntinfo" :
+            (new_fn == (void*)&ano_fake_proc_regionfilename)    ? "proc_regionfilename" :
+            (new_fn == (void*)&ano_fake_SecItemCopyMatching)    ? "SecItemCopyMatching" :
+            (new_fn == (void*)&ano_fake_SecItemAdd)             ? "SecItemAdd" :
+            (new_fn == (void*)&ano_fake_SecItemDelete)          ? "SecItemDelete" :
+            (new_fn == (void*)&ano_fake_SecItemUpdate)          ? "SecItemUpdate" :
+            (new_fn == (void*)&ano_fake_CC_MD5)                 ? "CC_MD5" :
+            (new_fn == (void*)&ano_fake_CC_SHA1)                ? "CC_SHA1" :
+            (new_fn == (void*)&ano_fake_CC_SHA256)              ? "CC_SHA256" :
+            (new_fn == (void*)&ano_fake_CC_SHA512)              ? "CC_SHA512" :
+            (new_fn == (void*)&ano_fake_CCCrypt)                ? "CCCrypt" :
+            (new_fn == (void*)&ano_fake_CCCryptorCreate)        ? "CCCryptorCreate" :
+            (new_fn == (void*)&ano_fake_vm_read)                ? "vm_read" :
+            (new_fn == (void*)&ano_fake_vm_read_overwrite)      ? "vm_read_overwrite" :
+            (new_fn == (void*)&ano_fake_get_report_data)        ? "get_report_data" :
+                                                                  "return_zero";
         HUDLog('O', "GOT_PATCH [%s] stub=0x%llx got=0x%llx [%s] -> %s",
                s.image, stub_va, got_slot, s.tag, fn_name);
         diag_bc("OK", "GOT_PATCH [%s] stub=0x%llx [%s] -> %s",
