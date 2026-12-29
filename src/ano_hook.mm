@@ -1,16 +1,10 @@
-// ano_hook.mm — v34 — arm64e __auth_got IB-key signing + TPRO write window + ldr-literal stub decode
-// Root causes fixed from v33 log:
-//   1. __auth_got slots are authenticated with IB key (ptrauth_key_process_independent_code),
-//      NOT IA. Signing with IA produces a pointer that fails auth at the braa callsite and
-//      faults into GPU Carveout (sig=11, vm=0x4c46464bb2).
-//   2. __AUTH_CONST pages on recent arm64e (iOS 18+/26) are TPRO-hardened: vm_protect R|W
-//      returns KERN_SUCCESS but the store still faults with SIGBUS unless VM_PROT_COPY is
-//      requested (or the TPRO write window is open). Always request VM_PROT_COPY on __AUTH_CONST.
-//   3. decode_stub missed the ldr-literal + br stub form emitted by anogs:
-//      [d503201f 582db730 d61f0200 d503201f] = nop ; ldr x16, #literal ; br x16 ; nop.
-//   4. Discriminator: blend(slot_va, ptrauth_string_discriminator("auth_got")) — matches
-//      dyld's authBind.addrDiv + string-diversified slots.
-//   5. Guard: any signed pointer landing in GPU Carveout is rejected before the store.
+// ano_hook.mm — v35 — arm64e __auth_stubs + __stubs + ldr-literal, IB-key auth GOT, TPRO write window
+// Fixes vs v34:
+//   1. Restore runtime_stub_rvas() — missing symbol caused link failure.
+//   2. decode_ldr_literal(): sign-extend without shifting a negative value.
+//   3. __auth_got signing: IB key + ptrauth_blend_discriminator(slot, 0) — matches dyld authBind.
+//   4. VM_PROT_COPY on __AUTH_CONST pages (TPRO write window).
+//   5. Reject signed pointers landing in GPU Carveout before the store.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -129,7 +123,7 @@ static uint8_t g_safe_report[4096] __attribute__((aligned(16))) = {0};
 extern "C" void* ano_fake_get_report_data(void* arg1) { (void)arg1; return g_safe_report; }
 
 // ============================================================
-// Diagnostics / slot table — unchanged
+// Diagnostics / slot table
 // ============================================================
 static std::atomic<uint64_t> g_diag_seq{0};
 static inline void diag_bc(const char* level, const char* fmt, ...) {
@@ -178,9 +172,8 @@ static int add_slot(uint64_t rva, const char* image, const char* tag,
     pthread_mutex_lock(&g_slots_lock);
     int added = 0;
     bool found = false;
-    for (int i = 0; i < g_slot_n; i++) {
+    for (int i = 0; i < g_slot_n; i++)
         if (g_slots[i].rva == rva && strcmp(g_slots[i].image, image) == 0) { found = true; break; }
-    }
     if (!found) {
         if (g_slot_n < SLOT_CAP) {
             g_slots[g_slot_n].rva  = rva;
@@ -212,7 +205,7 @@ static void decrypt_known(void) {
 }
 
 // ============================================================
-// Safe memory probe — unchanged
+// Safe memory probe
 // ============================================================
 static bool ptr_readable_safe(const void* p, size_t len) {
     if (!p || len == 0) return false;
@@ -239,7 +232,7 @@ static bool ptr_readable_safe(const void* p, size_t len) {
 }
 
 // ============================================================
-// Stub decoder — v34: adds ldr-literal + br form
+// Stub decoder — v35
 // ============================================================
 enum stub_kind { STUB_UNKNOWN = 0, STUB_PLAIN, STUB_AUTH };
 
@@ -261,12 +254,16 @@ static uint64_t adrp_page(uint32_t insn, uint64_t pc) {
 }
 
 // LDR (literal) 64-bit: 01 011000 imm19 Rt
+// v35: sign-extend as unsigned magnitude — avoids shifting a negative value.
 static bool decode_ldr_literal(uint32_t insn, uint64_t pc, uint64_t* out_addr) {
     if ((insn & 0xFF000000u) != 0x58000000u) return false;
     uint64_t imm19 = (insn >> 5) & 0x7FFFFu;
-    int64_t off = (int64_t)imm19 << 2;
-    if (imm19 & 0x40000u) off |= ~((1LL << 19) - 1) << 2; // sign-extend
-    *out_addr = pc + (uint64_t)off;
+    uint64_t off = imm19 << 2;
+    if (imm19 & 0x40000u) {
+        // 21-bit sign extension, all in unsigned domain
+        off |= ~((1ULL << 21) - 1ULL);
+    }
+    *out_addr = pc + off;
     return true;
 }
 
@@ -280,7 +277,7 @@ static struct stub_decode decode_stub(uint64_t stub_va, uint32_t stub_size) {
     memcpy(&i2, (void*)(stub_va + 8), 4);
     memcpy(&i3, (void*)(stub_va + 12), 4);
 
-    // --- plain 12-byte __stubs: adrp x16 ; ldr x16,[x16,#off] ; br x16 ---
+    // arm64 __stubs: adrp x16 ; ldr x16,[x16,#off] ; br x16
     auto try_plain = [&]() -> bool {
         if ((i0 & 0x9F000000u) != 0x90000000u || (i0 & 0x1Fu) != 16u) return false;
         uint64_t page = adrp_page(i0, stub_va);
@@ -293,19 +290,19 @@ static struct stub_decode decode_stub(uint64_t stub_va, uint32_t stub_size) {
         return ptr_readable_safe((void*)r.got_va, 8);
     };
 
-    // --- ldr-literal + br form (anogs): nop ; ldr x16, #lit ; br x16 ; nop ---
+    // ldr literal + br: nop ; ldr x16, #lit ; br x16 ; nop
     auto try_ldr_literal = [&]() -> bool {
-        if (i0 != 0xD503201Fu) return false; // nop
+        if (i0 != 0xD503201Fu) return false;
         uint64_t lit_addr = 0;
         if (!decode_ldr_literal(i1, stub_va + 4, &lit_addr)) return false;
         if ((i2 & 0xFFFFFC1Fu) != 0xD61F0000u || ((i2 >> 5) & 0x1Fu) != 16u) return false;
         if (!ptr_readable_safe((void*)lit_addr, 8)) return false;
         r.kind = STUB_PLAIN;
-        r.got_va = lit_addr; // the literal slot itself is the GOT-like slot
+        r.got_va = lit_addr;
         return true;
     };
 
-    // --- auth 16-byte __auth_stubs: adrp x17 ; add x17,#imm ; ldr x16,[x17] ; braa x16,x17 ---
+    // arm64e __auth_stubs: adrp x17 ; add x17,#imm ; ldr x16,[x17] ; braa x16,x17
     auto try_auth = [&]() -> bool {
         if ((i0 & 0x9F000000u) != 0x90000000u || (i0 & 0x1Fu) != 17u) return false;
         uint64_t page = adrp_page(i0, stub_va);
@@ -338,7 +335,7 @@ static struct stub_decode decode_stub(uint64_t stub_va, uint32_t stub_size) {
 }
 
 // ============================================================
-// PAC-safe GOT patch — v34: IB key + TPRO write window
+// PAC-safe GOT patch — v35
 // ============================================================
 static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
     if (!got_slot_va || !new_fn) return false;
@@ -349,21 +346,18 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
 
 #if HAVE_PTRAUTH
     if (is_auth) {
-        // Strip any existing signature on new_fn before re-signing.
         void* raw = ptrauth_strip((void*)(uintptr_t)store_val, ptrauth_key_asia);
-        // __auth_got slots are IB-authenticated, diversified by slot address
-        // and the string discriminator dyld uses for auth bind.
+        // dyld signs __auth_got with IB key and blend(slot, 0) as discriminator.
         ptrauth_extra_data_t disc =
-            ptrauth_blend_discriminator((void*)got_slot_va,
-                (uint64_t)ptrauth_string_discriminator("auth_got"));
+            ptrauth_blend_discriminator((void*)got_slot_va, 0);
         void* signed_ptr = ptrauth_sign_unauthenticated(
             raw, ptrauth_key_process_independent_code, disc);
         store_val = (uint64_t)(uintptr_t)signed_ptr;
 
         if (in_gpu_carveout(store_val)) {
-            HUDLog('E', "PAC_GUARD [got=0x%llx] signed ptr 0x%llx in GPU carveout — abort",
+            HUDLog('E', "PAC_GUARD [got=0x%llx] signed 0x%llx in GPU carveout — abort",
                    got_slot_va, store_val);
-            diag_bc("ERR", "PAC_GUARD signed=0x%llx in carveout", store_val);
+            diag_bc("ERR", "PAC_GUARD signed=0x%llx", store_val);
             return false;
         }
     }
@@ -385,13 +379,10 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
     if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
     if (kr == KERN_SUCCESS && rsize > 0) orig_prot = info.protection;
 
-    // v34: always request VM_PROT_COPY. On TPRO-hardened __AUTH_CONST pages,
-    // R|W alone returns KERN_SUCCESS but the store still faults with SIGBUS
-    // because the TPRO write window is closed. VM_PROT_COPY opens it.
+    // __AUTH_CONST is TPRO-protected: VM_PROT_COPY is required to open the write window.
     kr = vm_protect(mach_task_self(), page_start, ps, false,
                     VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
-        // fallback: try without COPY only if the kernel rejects COPY outright
         kr = vm_protect(mach_task_self(), page_start, ps, false,
                         VM_PROT_READ | VM_PROT_WRITE);
         if (kr != KERN_SUCCESS) return false;
@@ -407,7 +398,7 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
 }
 
 // ============================================================
-// ImageInfo / Mach-O walking / discovery / fake router — unchanged from v33
+// ImageInfo / Mach-O walking
 // ============================================================
 struct ImageInfo {
     const struct mach_header_64* hdr;
@@ -546,6 +537,9 @@ static void* rva_to_live(const ImageInfo* info, uint64_t rva, bool* out_exec, bo
     return NULL;
 }
 
+// ============================================================
+// MachO live view
+// ============================================================
 struct StubSec { uint64_t vmaddr; uint32_t count, stub_size, ind_base; };
 struct StrSec  { uint64_t addr, size; };
 
@@ -676,6 +670,125 @@ static uint64_t mem_stub_for(const MachO* m, const char* sym_name, uint32_t* out
     return 0;
 }
 
+// ============================================================
+// runtime_stub_rvas — restored in v35
+// Walks loaded images (optionally filtered by path substring) and returns
+// RVAs of stubs whose indirect-symbol entry matches sym_name.
+// ============================================================
+static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
+                             uint64_t* out, uint32_t* out_sizes, int max_out) {
+    if (!sym_name || !out || max_out <= 0) return 0;
+    int found = 0;
+
+    for (uint32_t i = 0; i < _dyld_image_count() && found < max_out; i++) {
+        const char* path = _dyld_get_image_name(i);
+        if (!path || strncmp(path, "/usr/lib/", 9) == 0 || strncmp(path, "/System/", 8) == 0) continue;
+        if (image_filter && !strstr(path, image_filter)) continue;
+
+        const struct mach_header_64* hdr = (const struct mach_header_64*)_dyld_get_image_header(i);
+        if (!hdr || hdr->magic != MH_MAGIC_64) continue;
+
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        uint64_t base_vmaddr = 0;
+        const struct symtab_command*   symtab = nullptr;
+        const struct dysymtab_command* dysymtab = nullptr;
+        const struct segment_command_64* linkedit = nullptr;
+
+        const struct load_command* lc = (const struct load_command*)(hdr + 1);
+        uint64_t rem = hdr->sizeofcmds;
+        for (uint32_t j = 0; j < hdr->ncmds && rem >= sizeof(*lc); j++) {
+            if (lc->cmdsize < sizeof(*lc) || lc->cmdsize > rem) break;
+            if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+                const struct segment_command_64* seg = (const struct segment_command_64*)lc;
+                if (seg->fileoff == 0 && seg->filesize > 0) base_vmaddr = seg->vmaddr;
+                if (strcmp(seg->segname, SEG_LINKEDIT) == 0) linkedit = seg;
+            } else if (lc->cmd == LC_SYMTAB) symtab = (const struct symtab_command*)lc;
+            else if (lc->cmd == LC_DYSYMTAB) dysymtab = (const struct dysymtab_command*)lc;
+            rem -= lc->cmdsize;
+            lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
+        }
+        if (!symtab || !dysymtab || !linkedit || !base_vmaddr) continue;
+        if (symtab->nsyms == 0 || symtab->strsize < 1 || dysymtab->nindirectsyms == 0) continue;
+
+        uint64_t link_start = linkedit->fileoff, link_end = 0;
+        if (__builtin_add_overflow(link_start, (uint64_t)linkedit->filesize, &link_end)) continue;
+        if (link_end <= link_start) continue;
+
+        uint64_t sym_bytes = 0, sym_end = 0;
+        if (__builtin_mul_overflow((uint64_t)symtab->nsyms, (uint64_t)sizeof(struct nlist_64), &sym_bytes)) continue;
+        if (__builtin_add_overflow((uint64_t)symtab->symoff, sym_bytes, &sym_end)) continue;
+        if (symtab->symoff < link_start || sym_end > link_end) continue;
+
+        uint64_t str_end = 0;
+        if (__builtin_add_overflow((uint64_t)symtab->stroff, (uint64_t)symtab->strsize, &str_end)) continue;
+        if (symtab->stroff < link_start || str_end > link_end) continue;
+
+        uint64_t ind_bytes = 0, ind_end = 0;
+        if (__builtin_mul_overflow((uint64_t)dysymtab->nindirectsyms, (uint64_t)sizeof(uint32_t), &ind_bytes)) continue;
+        if (__builtin_add_overflow((uint64_t)dysymtab->indirectsymoff, ind_bytes, &ind_end)) continue;
+        if (dysymtab->indirectsymoff < link_start || ind_end > link_end) continue;
+
+        if ((uint64_t)(symtab->symoff - link_start) + sym_bytes > linkedit->vmsize) continue;
+        if ((uint64_t)(symtab->stroff - link_start) + symtab->strsize > linkedit->vmsize) continue;
+        if ((uint64_t)(dysymtab->indirectsymoff - link_start) + ind_bytes > linkedit->vmsize) continue;
+
+        uintptr_t lbase = 0;
+        if (__builtin_add_overflow((uintptr_t)linkedit->vmaddr, (uintptr_t)slide, &lbase)) continue;
+
+        const struct nlist_64* syms = (const struct nlist_64*)(lbase + ((uint64_t)symtab->symoff - link_start));
+        const char* strs = (const char*)(lbase + ((uint64_t)symtab->stroff - link_start));
+        const uint32_t* indirect = (const uint32_t*)(lbase + ((uint64_t)dysymtab->indirectsymoff - link_start));
+
+        if (!ptr_readable_safe(syms, (size_t)sym_bytes)) continue;
+        if (!ptr_readable_safe(strs, (size_t)symtab->strsize)) continue;
+        if (!ptr_readable_safe(indirect, (size_t)ind_bytes)) continue;
+        if (strs[0] != '\0') continue;
+
+        rem = hdr->sizeofcmds;
+        lc = (const struct load_command*)(hdr + 1);
+        for (uint32_t j = 0; j < hdr->ncmds && found < max_out && rem >= sizeof(*lc); j++) {
+            if (lc->cmdsize < sizeof(*lc) || lc->cmdsize > rem) break;
+            if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+                const struct segment_command_64* seg = (const struct segment_command_64*)lc;
+                if (sizeof(*seg) + (uint64_t)seg->nsects * sizeof(struct section_64) > lc->cmdsize) {
+                    rem -= lc->cmdsize;
+                    lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
+                    continue;
+                }
+                const struct section_64* sec = (const struct section_64*)(seg + 1);
+                for (uint32_t s = 0; s < seg->nsects && found < max_out; s++) {
+                    const char* sn = sec[s].sectname;
+                    if (strcmp(sn, "__stubs") != 0 && strcmp(sn, "__auth_stubs") != 0) continue;
+                    uint32_t ss = sec[s].reserved2;
+                    if (ss != 12 && ss != 16) ss = (strcmp(sn, "__auth_stubs") == 0) ? 16 : 12;
+                    uint32_t cnt = (uint32_t)(sec[s].size / ss);
+                    for (uint32_t k = 0; k < cnt && found < max_out; k++) {
+                        uint32_t ii = sec[s].reserved1 + k;
+                        if (ii >= dysymtab->nindirectsyms) break;
+                        uint32_t si = indirect[ii];
+                        if ((si & 0xC0000000) || si >= symtab->nsyms) continue;
+                        uint32_t strx = syms[si].n_un.n_strx;
+                        if (strx >= symtab->strsize) continue;
+                        if (!memchr(strs + strx, '\0', symtab->strsize - strx)) continue;
+                        if (strcmp(strs + strx, sym_name) != 0) continue;
+                        uint64_t va = sec[s].addr + (uint64_t)k * ss;
+                        if (va >= base_vmaddr) {
+                            if (out_sizes) out_sizes[found] = ss;
+                            out[found++] = va - base_vmaddr;
+                        }
+                    }
+                }
+            }
+            rem -= lc->cmdsize;
+            lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
+        }
+    }
+    return found;
+}
+
+// ============================================================
+// Keyword lists
+// ============================================================
 static const char* kStubSymbols[] = {
     "_SecItemCopyMatching", "_SecItemAdd", "_SecItemDelete", "_SecItemUpdate",
     "_SecKeyCreateRandomKey", "_SecKeyCopyExternalRepresentation",
@@ -710,6 +823,9 @@ static const char* kImportNames[] = {
     "_kill", "_exit", "_abort", "_raise",
 };
 
+// ============================================================
+// Discovery
+// ============================================================
 static void discover_anogs_live(const MachO* m) {
     int stub_hits = 0, sdk_got = 0;
     for (size_t i = 0; i < ARRAYSIZE(kStubSymbols); i++) {
@@ -795,7 +911,7 @@ static void* pick_fake(const Slot& s) {
 }
 
 // ============================================================
-// Slot snapshot + install — v34
+// Slot snapshot + install
 // ============================================================
 struct SlotSnap {
     uint64_t rva; char image[32]; char tag[32];
@@ -901,8 +1017,8 @@ static void install_all(void) {
     CrashDiag_SetPhase("install_start");
     CrashDiag_InspectRuntimeHandlers("pre_patch");
     decrypt_known();
-    HUDLog('I', "runtime patch v34: %d known slots, polling...", g_slot_n);
-    diag_bc("INF", "install_all v34 start: %d slots", g_slot_n);
+    HUDLog('I', "runtime patch v35: %d known slots, polling...", g_slot_n);
+    diag_bc("INF", "install_all v35 start: %d slots", g_slot_n);
 
     int last_ok = -1, last_fail = -1, last_pend = -1;
     int final_ok = 0, final_fail = 0, final_pend = 0;
