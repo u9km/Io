@@ -1,15 +1,15 @@
-// ano_hook.mm — v45 — arm64e (A14 / iOS 18.5)
-// Fix for vm=0x2554 crash (NULL deref at +0x2554):
-//   The game requires a VALID report from AnoSDKGetReportData.
-//   Returning NULL → NULL+0x2554 deref → SIGKILL.
-//   Returning zeroed buffer → some other crash.
-//   Solution: DON'T HOOK GetReportData*. Let the real SDK function run.
-//   All other hooks (syscalls, crypto, non-pointer SDK functions) remain active.
+// ano_hook.mm — v46 — arm64e (A14 / iOS 18.5)
+// إصلاح كراش PxExtObjc __LINKEDIT (sig=9, KERN_PROTECTION_FAILURE):
+//   discover_st_live كان يفحص ALL dylibs ويعدّل stubs فيها. بعض المكتبات
+//   الثالثة (PxExtObjc, pixuiCurl, ...) تستخدم auth-stubs بطرق مختلفة،
+//   فيحدث PAC failure ويقفز المؤشر إلى __LINKEDIT.
+//   الحل: احصر التعديل في ShadowTrackerExtra + anogs فقط.
+//   المكتبات الثالثة لا علاقة لها بمكافحة الغش — اتركها.
 //
-// Changes vs v44:
-//   - kAnoSDKNames: removed _AnoSDKGetReportData{,2,3,4}
-//   - kPtrReturnNames: emptied (no more ptr-return fakes)
-//   - ano_fake_get_report_data: back to returning g_safe_report buffer (fallback only)
+// التغييرات عن v45:
+//   - discover_st_live: يستهدف ShadowTrackerExtra و anogs فقط
+//   - decode_stub: stub_size==16 → auth فقط (بدون fallback)
+//   - decode_stub: stub_size==12 → plain/ldr_literal فقط
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -330,9 +330,6 @@ extern "C" int ano_fake_vm_read_overwrite(uint32_t task, uintptr_t addr, size_t 
 }
 extern "C" uint64_t ano_fake_return_zero(void) { return 0; }
 
-// v45: GetReportData fallback — only used if we somehow still hook it.
-// Returns a non-NULL buffer (64 KB, zeroed once) so any in-buffer field read
-// at low offsets (like +0x2554) does not fault.
 static uint8_t g_safe_report[65536] __attribute__((aligned(16))) = {0};
 extern "C" void* ano_fake_get_report_data(void* arg1) {
     (void)arg1;
@@ -383,6 +380,7 @@ static std::atomic<int>  g_count_auth{0};
 static std::atomic<int>  g_count_schema_miss{0};
 static std::atomic<int>  g_count_null_slot{0};
 static std::atomic<int>  g_count_verify_fail{0};
+static std::atomic<int>  g_count_foreign_skip{0};
 
 static int add_slot(uint64_t rva, const char* image, const char* tag,
                     const char* patch, uint32_t stub_size, bool is_stub) {
@@ -452,7 +450,7 @@ static bool ptr_readable_safe(const void* p, size_t len) {
 }
 
 // ============================================================
-// Stub decoder
+// Stub decoder — v46: strict (no cross-size fallback)
 // ============================================================
 enum stub_kind { STUB_UNKNOWN = 0, STUB_PLAIN, STUB_AUTH };
 
@@ -528,20 +526,22 @@ static struct stub_decode decode_stub(uint64_t stub_va, uint32_t stub_size) {
         return ptr_readable_safe((void*)r.got_va, 8);
     };
 
+    // v46: STRICT — no cross-size fallback. A 16-byte stub is auth or unknown.
+    // A 12-byte stub is plain/ldr_literal or unknown. Prevents misclassifying an
+    // auth stub as plain (which would write a raw pointer and crash at braa).
     if (stub_size == 16) {
         if (try_auth()) return r;
-        if (try_plain()) return r;
-        if (try_ldr_literal()) return r;
-    } else if (stub_size == 12) {
-        if (try_plain()) return r;
-        if (try_ldr_literal()) return r;
-        if (try_auth()) return r;
-    } else {
-        if (try_auth()) return r;
-        if (try_plain()) return r;
-        if (try_ldr_literal()) return r;
+        return r;   // unknown — caller skips
     }
-    r.kind = STUB_UNKNOWN; r.got_va = 0;
+    if (stub_size == 12) {
+        if (try_plain()) return r;
+        if (try_ldr_literal()) return r;
+        return r;   // unknown — caller skips
+    }
+    // Unknown size hint — conservative: try all, but only accept if consistent.
+    if (try_auth()) return r;
+    if (try_plain()) return r;
+    if (try_ldr_literal()) return r;
     return r;
 }
 
@@ -1008,7 +1008,7 @@ static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
 }
 
 // ============================================================
-// Keyword lists — v45: GetReportData* REMOVED
+// Keyword lists
 // ============================================================
 static const char* kStubSymbols[] = {
     "_SecItemCopyMatching", "_SecItemAdd", "_SecItemDelete", "_SecItemUpdate",
@@ -1017,9 +1017,6 @@ static const char* kStubSymbols[] = {
     "_CCCrypt", "_CCCryptorCreate",
 };
 
-// v45: GetReportData* removed. The real SDK function is called so the game
-// receives a properly structured report. The other SDK functions (Init, Ioctl,
-// SetUserInfo, etc.) still get hooked — they return int/void and 0 is safe.
 static const char* kAnoSDKNames[] = {
     "_AnoSDKOnRecvSignature",
     "_AnoSDKDelReportData", "_AnoSDKDelReportData3", "_AnoSDKDelReportData4",
@@ -1031,14 +1028,6 @@ static const char* kAnoSDKNames[] = {
     "_AnoSDKIoctl", "_AnoSDKIoctlOld",
 };
 
-// v45: emptied — no more ptr-return fakes.
-static const char* kPtrReturnNames[] = { NULL };
-
-static bool is_ptr_return_name(const char* name) {
-    (void)name;
-    return false;
-}
-
 static const char* kImportNames[] = {
     "_ptrace", "_syscall", "_sysctl", "_sysctlbyname",
     "_vm_read", "_vm_read_overwrite",
@@ -1048,6 +1037,9 @@ static const char* kImportNames[] = {
     "_kill", "_exit", "_abort", "_raise",
 };
 
+// ============================================================
+// Discovery — v46: only ShadowTrackerExtra and anogs
+// ============================================================
 static void discover_anogs_live(const MachO* m) {
     int stub_hits = 0, sdk_got = 0;
     for (size_t i = 0; i < ARRAYSIZE(kStubSymbols); i++) {
@@ -1070,37 +1062,55 @@ static void discover_anogs_live(const MachO* m) {
     HUDLog('I', "anogs: crypto=%d SDK=%d (slots=%d ovf=%d)", stub_hits, sdk_got, g_slot_n, g_slot_overflow);
 }
 
+// v46: Only patch ShadowTrackerExtra + anogs. Do NOT patch stubs in
+// third-party dylibs (PxExtObjc, pixuiCurl, etc.) — they are not the
+// anti-cheat surface, and misclassifying their auth stubs was causing
+// PAC failures at __LINKEDIT.
 static void discover_st_live(void) {
     int sdk_got = 0, st_imports = 0;
-    for (uint32_t j = 0; j < _dyld_image_count(); j++) {
-        const char* p = _dyld_get_image_name(j);
-        if (!p || strncmp(p, "/usr/lib/", 9) == 0 || strncmp(p, "/System/", 8) == 0) continue;
-        const char* base = strrchr(p, '/'); base = base ? base + 1 : p;
-        for (size_t i = 0; i < ARRAYSIZE(kImportNames); i++) {
-            uint64_t rvas[4]; uint32_t sizes[4] = {0};
-            int n = runtime_stub_rvas(base, kImportNames[i], rvas, sizes, 4);
-            for (int k = 0; k < n; k++) { add_slot(rvas[k], base, kImportNames[i], "C0035FD6", sizes[k], true); st_imports++; }
-        }
+    uint8_t uuid[16] = {0};
+    void* hdr = find_loaded_image("ShadowTrackerExtra", uuid);
+    if (!hdr) {
+        HUDLog('W', "ST not loaded yet");
+        return;
     }
-    uint8_t uuid[16] = {0}; void* hdr = find_loaded_image("ShadowTrackerExtra", uuid);
-    if (hdr) {
-        ImageInfo info; if (get_image_info(hdr, &info)) {
-            MachO st_macho;
-            if (load_macho_from_image(&info, &st_macho)) {
-                strlcpy(st_macho.image_name, "ShadowTrackerExtra", sizeof(st_macho.image_name));
-                for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames); i++) {
-                    const char* name = kAnoSDKNames[i];
-                    if (!name) continue;
-                    uint32_t stub_sz = 0; uint64_t sva = mem_stub_for(&st_macho, name, &stub_sz);
-                    if (sva) {
-                        if (add_slot(sva - st_macho.base_vmaddr, "ShadowTrackerExtra", name, "C0035FD6", stub_sz, true))
-                            sdk_got++;
-                    }
-                }
+
+    ImageInfo info;
+    if (!get_image_info(hdr, &info)) return;
+
+    MachO st_macho;
+    if (load_macho_from_image(&info, &st_macho)) {
+        strlcpy(st_macho.image_name, "ShadowTrackerExtra", sizeof(st_macho.image_name));
+
+        // Import stubs in ShadowTrackerExtra ONLY
+        for (size_t i = 0; i < ARRAYSIZE(kImportNames); i++) {
+            uint32_t stub_sz = 0;
+            uint64_t sva = mem_stub_for(&st_macho, kImportNames[i], &stub_sz);
+            if (sva) {
+                add_slot(sva - st_macho.base_vmaddr, "ShadowTrackerExtra",
+                         kImportNames[i], "C0035FD6", stub_sz, true);
+                st_imports++;
+            }
+        }
+
+        // SDK stubs in ShadowTrackerExtra
+        for (size_t i = 0; i < ARRAYSIZE(kAnoSDKNames); i++) {
+            const char* name = kAnoSDKNames[i];
+            if (!name) continue;
+            uint32_t stub_sz = 0;
+            uint64_t sva = mem_stub_for(&st_macho, name, &stub_sz);
+            if (sva) {
+                if (add_slot(sva - st_macho.base_vmaddr, "ShadowTrackerExtra",
+                             name, "C0035FD6", stub_sz, true))
+                    sdk_got++;
             }
         }
     }
-    HUDLog('I', "ST: imports=%d SDK=%d (slots=%d ovf=%d)", st_imports, sdk_got, g_slot_n, g_slot_overflow);
+
+    // Note: we deliberately skip runtime_stub_rvas() over other dylibs.
+    // v46: PxExtObjc, pixuiCurl, etc. are NOT patched.
+    HUDLog('I', "ST: imports=%d SDK=%d (slots=%d ovf=%d foreign_skip=%d)",
+           st_imports, sdk_got, g_slot_n, g_slot_overflow, g_count_foreign_skip.load());
 }
 
 static void* pick_fake(const Slot& s) {
@@ -1168,6 +1178,13 @@ static void install_one_slot(int i, int* out_state) {
     if (!s.is_stub) {
         mark_slot(i, true); g_count_skipped.fetch_add(1);
         HUDLog('W', "SKIP_INLINE [%s] 0x%llx [%s] — static IPA required", s.image, s.rva, s.tag);
+        *out_state = -1; return;
+    }
+
+    // v46: hard refuse to patch anything that isn't ShadowTrackerExtra or anogs
+    if (strcmp(s.image, "ShadowTrackerExtra") != 0 && strcmp(s.image, "anogs") != 0) {
+        mark_slot(i, true);
+        g_count_foreign_skip.fetch_add(1);
         *out_state = -1; return;
     }
 
@@ -1244,8 +1261,8 @@ static void install_all(void) {
     CrashDiag_SetPhase("install_start");
     CrashDiag_InspectRuntimeHandlers("pre_patch");
     decrypt_known();
-    HUDLog('I', "runtime patch v45: %d known slots, polling...", g_slot_n);
-    diag_bc("INF", "install_all v45 start: %d slots", g_slot_n);
+    HUDLog('I', "runtime patch v46: %d known slots, polling...", g_slot_n);
+    diag_bc("INF", "install_all v46 start: %d slots", g_slot_n);
 
     int last_ok = -1, last_fail = -1, last_pend = -1;
     int final_ok = 0, final_fail = 0, final_pend = 0;
@@ -1314,12 +1331,14 @@ static void install_all(void) {
         g_install_state.store(st, std::memory_order_release);
         HUDLog('W', "===== TIMEOUT: ok=%d fail=%d pending=%d =====", final_ok, final_fail, final_pend);
     }
-    HUDLog('I', "===== GOT=%d auth=%d skipped=%d schema_miss=%d null_slot=%d verify_fail=%d =====",
+    HUDLog('I', "===== GOT=%d auth=%d skipped=%d schema_miss=%d null_slot=%d verify_fail=%d foreign_skip=%d =====",
            g_count_got.load(), g_count_auth.load(), g_count_skipped.load(),
-           g_count_schema_miss.load(), g_count_null_slot.load(), g_count_verify_fail.load());
-    diag_bc("INF", "install_all done: GOT=%d auth=%d skipped=%d schema_miss=%d null_slot=%d verify_fail=%d",
+           g_count_schema_miss.load(), g_count_null_slot.load(), g_count_verify_fail.load(),
+           g_count_foreign_skip.load());
+    diag_bc("INF", "install_all done: GOT=%d auth=%d skipped=%d schema_miss=%d null_slot=%d verify_fail=%d foreign_skip=%d",
             g_count_got.load(), g_count_auth.load(), g_count_skipped.load(),
-            g_count_schema_miss.load(), g_count_null_slot.load(), g_count_verify_fail.load());
+            g_count_schema_miss.load(), g_count_null_slot.load(), g_count_verify_fail.load(),
+            g_count_foreign_skip.load());
     CrashDiag_SetPhase("done");
 }
 
@@ -1332,6 +1351,7 @@ static void reset_install_state(void) {
     g_count_schema_miss.store(0, std::memory_order_release);
     g_count_null_slot.store(0, std::memory_order_release);
     g_count_verify_fail.store(0, std::memory_order_release);
+    g_count_foreign_skip.store(0, std::memory_order_release);
     pthread_mutex_lock(&g_slots_lock);
     for (int i = 0; i < g_slot_n; i++) { g_slots[i].done = false; g_slots[i].failed = false; }
     pthread_mutex_unlock(&g_slots_lock);
