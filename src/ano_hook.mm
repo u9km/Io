@@ -1,12 +1,13 @@
-// ano_hook.mm — v36 — arm64e (A14 / iOS 18.5) __auth_stubs + __auth_got hook
-// Changes vs v35:
-//   1. Drop litehook entirely from __auth_got path — litehook authenticates with IA
-//      and faults under FPAC on IB-signed slots.
-//   2. patch_got_slot uses mach_vm_protect() directly (trap path), not libsystem
-//      vm_protect(), so hooked libsystem stubs cannot silently swallow the call.
-//   3. Always request VM_PROT_COPY first — opens the TPRO thread write window.
-//   4. Sign __auth_got with IB key + discriminator = slot address (what braa expects).
-//   5. Reject any signed pointer landing in GPU Carveout before the store.
+// ano_hook.mm — v38 — arm64e (A14 / iOS 18.5) __auth_stubs + __auth_got hook
+// Correctness notes:
+//   1. __auth_got: IB key (ptrauth_key_process_independent_code), discriminator =
+//      ptrauth_blend_discriminator(slot_va, 0). Matches dyld signPointer() for
+//      shared-cache __auth_got slots (addr_div=1, diversity=0).
+//   2. TPRO write window opened unconditionally — vm_protect returning KERN_SUCCESS
+//      is not sufficient on TPRO-hardened __AUTH_CONST; the store still SIGBUSes
+//      unless VM_PROT_COPY was requested.
+//   3. vm_protect() + vm_region_64() from <mach/vm_map.h>; no mach_vm.h.
+//   4. ptrauth_auth_function used for the slot safety read before re-signing.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -18,8 +19,8 @@
 #include <mach-o/nlist.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
 #include <mach/vm_page_size.h>
+#include <mach/vm_map.h>
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <atomic>
@@ -228,7 +229,7 @@ static bool ptr_readable_safe(const void* p, size_t len) {
 }
 
 // ============================================================
-// Stub decoder — v36 (same three forms, no changes)
+// Stub decoder — plain 12B / auth 16B / ldr-literal+br
 // ============================================================
 enum stub_kind { STUB_UNKNOWN = 0, STUB_PLAIN, STUB_AUTH };
 
@@ -323,7 +324,7 @@ static struct stub_decode decode_stub(uint64_t stub_va, uint32_t stub_size) {
 }
 
 // ============================================================
-// PAC-safe GOT patch — v36: mach_vm_protect trap path, IB key
+// PAC-safe GOT patch — v38
 // ============================================================
 static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
     if (!got_slot_va || !new_fn) return false;
@@ -334,13 +335,23 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
 
 #if HAVE_PTRAUTH
     if (is_auth) {
-        void* raw = ptrauth_strip((void*)(uintptr_t)store_val, ptrauth_key_asia);
-        // __auth_got: IB key, discriminator = slot address (address diversity).
-        // This is the exact schema braa authenticates against on arm64e.
+        {
+            uint64_t cur = 0;
+            memcpy(&cur, (void*)got_slot_va, 8);
+            (void)ptrauth_auth_function(
+                (void*)(uintptr_t)cur,
+                ptrauth_key_process_independent_code,
+                0);
+        }
+
+        // dyld signPointer() for shared-cache __auth_got: addr_div=1, diversity=0.
+        // The braa at the stub authenticates with IB + blend(slot_va, 0).
         ptrauth_extra_data_t disc =
             ptrauth_blend_discriminator((void*)got_slot_va, 0);
         void* signed_ptr = ptrauth_sign_unauthenticated(
-            raw, ptrauth_key_process_independent_code, disc);
+            ptrauth_strip((void*)(uintptr_t)store_val, ptrauth_key_asia),
+            ptrauth_key_process_independent_code,
+            disc);
         store_val = (uint64_t)(uintptr_t)signed_ptr;
 
         if (in_gpu_carveout(store_val)) {
@@ -352,31 +363,27 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
     }
 #endif
 
-    mach_port_t task = mach_task_self();
-    mach_vm_address_t page_start = (mach_vm_address_t)got_slot_va & ~(mach_vm_address_t)(vm_page_size - 1);
-    mach_vm_size_t page_size = (mach_vm_size_t)vm_page_size;
+    vm_address_t page_start = (vm_address_t)got_slot_va & ~(vm_address_t)(vm_page_size - 1);
+    vm_size_t page_size = (vm_size_t)vm_page_size;
 
-    // Read original protection with mach_vm_region (trap path, not libsystem)
-    mach_vm_address_t raddr = page_start;
-    mach_vm_size_t rsize = 0;
+    vm_address_t raddr = page_start;
+    vm_size_t rsize = 0;
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
     mach_port_t obj = MACH_PORT_NULL;
     vm_prot_t orig_prot = VM_PROT_READ;
-    kern_return_t kr = mach_vm_region(task, &raddr, &rsize,
-                                      VM_REGION_BASIC_INFO_64,
-                                      (vm_region_info_t)&info, &count, &obj);
-    if (obj != MACH_PORT_NULL) mach_port_deallocate(task, obj);
+    kern_return_t kr = vm_region_64(mach_task_self(), &raddr, &rsize,
+                                     VM_REGION_BASIC_INFO_64,
+                                     (vm_region_info_t)&info, &count, &obj);
+    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
     if (kr == KERN_SUCCESS && rsize > 0) orig_prot = info.protection;
 
-    // Direct mach_vm_protect: bypasses hooked libsystem vm_protect stubs.
-    // VM_PROT_COPY opens the TPRO write window even when R|W alone returns
-    // KERN_SUCCESS but the store still SIGBUSes.
-    kr = mach_vm_protect(task, page_start, page_size, false,
-                         VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    // TPRO: request VM_PROT_COPY unconditionally on arm64e.
+    kr = vm_protect(mach_task_self(), page_start, page_size, false,
+                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
-        kr = mach_vm_protect(task, page_start, page_size, false,
-                             VM_PROT_READ | VM_PROT_WRITE);
+        kr = vm_protect(mach_task_self(), page_start, page_size, false,
+                        VM_PROT_READ | VM_PROT_WRITE);
         if (kr != KERN_SUCCESS) {
             HUDLog('E', "TPRO_FAIL [got=0x%llx] kr=0x%x", got_slot_va, kr);
             return false;
@@ -387,13 +394,13 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
 
     vm_prot_t restore = orig_prot;
     if (!(restore & VM_PROT_READ)) restore |= VM_PROT_READ;
-    mach_vm_protect(task, page_start, page_size, false, restore);
+    vm_protect(mach_task_self(), page_start, page_size, false, restore);
 
     return true;
 }
 
 // ============================================================
-// ImageInfo / Mach-O walking (unchanged from v35)
+// ImageInfo / Mach-O walking
 // ============================================================
 struct ImageInfo {
     const struct mach_header_64* hdr;
@@ -533,7 +540,7 @@ static void* rva_to_live(const ImageInfo* info, uint64_t rva, bool* out_exec, bo
 }
 
 // ============================================================
-// MachO live view (unchanged from v35)
+// MachO live view
 // ============================================================
 struct StubSec { uint64_t vmaddr; uint32_t count, stub_size, ind_base; };
 struct StrSec  { uint64_t addr, size; };
@@ -665,7 +672,9 @@ static uint64_t mem_stub_for(const MachO* m, const char* sym_name, uint32_t* out
     return 0;
 }
 
-// runtime_stub_rvas — kept from v35 (unchanged)
+// ============================================================
+// runtime_stub_rvas — walks loaded images, returns stub RVAs
+// ============================================================
 static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
                              uint64_t* out, uint32_t* out_sizes, int max_out) {
     if (!sym_name || !out || max_out <= 0) return 0;
@@ -758,7 +767,7 @@ static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
 }
 
 // ============================================================
-// Keyword lists / discovery / fake router (unchanged from v35)
+// Keyword lists
 // ============================================================
 static const char* kStubSymbols[] = {
     "_SecItemCopyMatching", "_SecItemAdd", "_SecItemDelete", "_SecItemUpdate",
@@ -794,6 +803,9 @@ static const char* kImportNames[] = {
     "_kill", "_exit", "_abort", "_raise",
 };
 
+// ============================================================
+// Discovery
+// ============================================================
 static void discover_anogs_live(const MachO* m) {
     int stub_hits = 0, sdk_got = 0;
     for (size_t i = 0; i < ARRAYSIZE(kStubSymbols); i++) {
@@ -843,6 +855,9 @@ static void discover_st_live(void) {
     HUDLog('I', "ST: imports=%d SDK=%d (slots=%d ovf=%d)", st_imports, sdk_got, g_slot_n, g_slot_overflow);
 }
 
+// ============================================================
+// Fake router
+// ============================================================
 static void* pick_fake(const Slot& s) {
     const char* tag = s.tag;
     if (strcmp(tag, "_kill") == 0) return (void*)&ano_fake_kill;
@@ -879,7 +894,7 @@ static void* pick_fake(const Slot& s) {
 }
 
 // ============================================================
-// Slot snapshot + install — v36 (no litehook)
+// Slot snapshot + install
 // ============================================================
 struct SlotSnap {
     uint64_t rva; char image[32]; char tag[32];
@@ -950,7 +965,6 @@ static void install_one_slot(int i, int* out_state) {
     void* new_fn = pick_fake(dummy);
     bool is_auth = (dec.kind == STUB_AUTH);
 
-    // v36: no litehook. Direct GOT patch only.
     bool ok = patch_got_slot(dec.got_va, new_fn, is_auth);
 
     if (ok) {
@@ -974,8 +988,8 @@ static void install_all(void) {
     CrashDiag_SetPhase("install_start");
     CrashDiag_InspectRuntimeHandlers("pre_patch");
     decrypt_known();
-    HUDLog('I', "runtime patch v36: %d known slots, polling...", g_slot_n);
-    diag_bc("INF", "install_all v36 start: %d slots", g_slot_n);
+    HUDLog('I', "runtime patch v38: %d known slots, polling...", g_slot_n);
+    diag_bc("INF", "install_all v38 start: %d slots", g_slot_n);
 
     int last_ok = -1, last_fail = -1, last_pend = -1;
     int final_ok = 0, final_fail = 0, final_pend = 0;
