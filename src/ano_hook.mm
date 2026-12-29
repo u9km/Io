@@ -1,13 +1,17 @@
-// ano_hook.mm — v38 — arm64e (A14 / iOS 18.5) __auth_stubs + __auth_got hook
-// Correctness notes:
-//   1. __auth_got: IB key (ptrauth_key_process_independent_code), discriminator =
-//      ptrauth_blend_discriminator(slot_va, 0). Matches dyld signPointer() for
-//      shared-cache __auth_got slots (addr_div=1, diversity=0).
-//   2. TPRO write window opened unconditionally — vm_protect returning KERN_SUCCESS
-//      is not sufficient on TPRO-hardened __AUTH_CONST; the store still SIGBUSes
-//      unless VM_PROT_COPY was requested.
-//   3. vm_protect() + vm_region_64() from <mach/vm_map.h>; no mach_vm.h.
-//   4. ptrauth_auth_function used for the slot safety read before re-signing.
+// ano_hook.mm — v40 — arm64e (A14 / iOS 18.5) __auth_stubs + __auth_got hook
+// Root cause of v38 crash (sig=9, vm=0x1103364fc in __LINKEDIT):
+//   The braa at the stub authenticated the __auth_got slot with a schema
+//   (key / diversity / addrDiv) different from the one used to re-sign it.
+//   A mismatch makes braa compute a different pointer and jump into __LINKEDIT.
+// Fix in v40:
+//   1. Parse LC_DYLD_CHAINED_FIXUPS with iOS 18.4+ offsets: diversity at
+//      bits 32..47, addrDiv at bit 48, key at bits 49..50.
+//   2. If no chained-fixups entry exists for the slot, PROBE candidate schemas
+//      (IB/IA × addrDiv true/false) and VERIFY via ptrauth_auth_function against
+//      the current slot value. Never sign blindly.
+//   3. Open the TPRO write window unconditionally before every store; vm_protect
+//      returning KERN_SUCCESS is not sufficient on TPRO-hardened __AUTH_CONST.
+//   4. vm_protect() / vm_region_64() only — no mach_vm.h.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -54,6 +58,224 @@ static const uint64_t kGpuCarveoutEnd   = 0x7000000000ULL;
 
 static inline bool in_gpu_carveout(uint64_t addr) {
     return addr >= kGpuCarveoutStart && addr < kGpuCarveoutEnd;
+}
+
+// ============================================================
+// Chained-fixups structures (fixup-chains.h, defined locally)
+// ============================================================
+struct cf_starts_in_image {
+    uint32_t seg_count;
+    uint32_t seg_info_offset[1];
+};
+struct cf_starts_in_segment {
+    uint32_t size;
+    uint16_t page_size;
+    uint16_t pointer_format;
+    uint64_t segment_offset;
+    uint32_t max_valid_pointer;
+    uint16_t page_count;
+    uint16_t page_start[1];
+};
+struct cf_dyld_info {
+    uint32_t fixups_version;
+    uint32_t starts_offset;
+    uint32_t imports_offset;
+    uint32_t symbols_offset;
+    uint32_t imports_count;
+    uint32_t imports_format;
+    uint32_t symbols_format;
+};
+
+#define CF_PTR_ARM64E              1
+#define CF_PTR_ARM64E_USERLAND     9
+#define CF_PTR_ARM64E_USERLAND24   12
+#define CF_PTR_ARM64E_SHARED_CACHE 13
+#define CF_START_NONE              0xFFFF
+
+// 64-bit auth-bind word (fixup-chains.h, iOS 18.4+):
+//   bits  0..15  ordinal (16) / 0..23 ordinal (24 for USERLAND24)
+//   bits 32..47  diversity (16)          <-- iOS 18.4+ offset
+//   bit  48      addrDiv (1)
+//   bits 49..50  key (2)
+//   bits 51..61  next (11)
+//   bit  62      bind (1)
+struct auth_schema {
+    bool     valid;
+    uint8_t  key;          // 0=IA, 1=IB, 2=DA, 3=DB
+    bool     addr_div;     // blend slot address into discriminator
+    uint16_t diversity;    // 16-bit constant discriminator
+};
+
+static inline struct auth_schema schema_invalid(void) {
+    struct auth_schema s = { false, 0, false, 0 };
+    return s;
+}
+
+static inline bool decode_auth_bind_word(uint64_t word, struct auth_schema* out) {
+    uint64_t bind_bit = (word >> 62) & 1ULL;
+    if (!bind_bit) return false;
+    out->key       = (uint8_t)((word >> 49) & 3ULL);
+    out->addr_div  = ((word >> 48) & 1ULL) != 0;
+    out->diversity = (uint16_t)((word >> 32) & 0xFFFFULL);
+    out->valid     = true;
+    return true;
+}
+
+static inline uint64_t decode_auth_bind_next(uint64_t word) {
+    return (word >> 51) & 0x7FFULL;
+}
+
+// Locate the chained-fixups auth schema for slot_va in the live image.
+static struct auth_schema get_auth_schema_from_fixups(const struct mach_header_64* hdr,
+                                                      intptr_t slide,
+                                                      uint64_t base_vmaddr,
+                                                      uint64_t slot_va) {
+    struct auth_schema out = schema_invalid();
+    if (!hdr || hdr->magic != MH_MAGIC_64) return out;
+
+    const struct linkedit_data_command* cf_cmd = nullptr;
+    struct { uint64_t vmaddr, vmsize, fileoff, filesize; } segs[32];
+    int seg_n = 0;
+
+    const struct load_command* lc = (const struct load_command*)(hdr + 1);
+    uint64_t rem = hdr->sizeofcmds;
+    for (uint32_t i = 0; i < hdr->ncmds && rem >= sizeof(*lc); i++) {
+        if (lc->cmdsize < sizeof(*lc) || lc->cmdsize > rem) break;
+        if (lc->cmd == LC_DYLD_CHAINED_FIXUPS) {
+            cf_cmd = (const struct linkedit_data_command*)lc;
+        } else if (lc->cmd == LC_SEGMENT_64 &&
+                   lc->cmdsize >= sizeof(struct segment_command_64)) {
+            const struct segment_command_64* s = (const struct segment_command_64*)lc;
+            if (seg_n < 32) {
+                segs[seg_n].vmaddr   = s->vmaddr;
+                segs[seg_n].vmsize   = s->vmsize;
+                segs[seg_n].fileoff  = s->fileoff;
+                segs[seg_n].filesize = s->filesize;
+                seg_n++;
+            }
+        }
+        rem -= lc->cmdsize;
+        lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
+    }
+    if (!cf_cmd || seg_n == 0) return out;
+
+    const uint8_t* image = (const uint8_t*)hdr;
+    uint64_t dataoff = cf_cmd->dataoff;
+    uint64_t datasize = cf_cmd->datasize;
+    if (datasize < sizeof(struct cf_dyld_info)) return out;
+    const uint8_t* payload = image + dataoff;
+    if (!ptr_readable_safe(payload, (size_t)datasize)) return out;
+
+    const struct cf_dyld_info* info = (const struct cf_dyld_info*)payload;
+    if (info->starts_offset >= datasize) return out;
+    const struct cf_starts_in_image* starts =
+        (const struct cf_starts_in_image*)(payload + info->starts_offset);
+    if (starts->seg_count == 0 || starts->seg_count > 64) return out;
+
+    for (uint32_t si = 0; si < starts->seg_count && si < (uint32_t)seg_n; si++) {
+        uint32_t off = starts->seg_info_offset[si];
+        if (off == 0) continue;
+        if (off + sizeof(struct cf_starts_in_segment) > datasize) continue;
+        const struct cf_starts_in_segment* ss =
+            (const struct cf_starts_in_segment*)((const uint8_t*)starts + off);
+        if (ss->size < sizeof(struct cf_starts_in_segment)) continue;
+        if (ss->pointer_format != CF_PTR_ARM64E &&
+            ss->pointer_format != CF_PTR_ARM64E_USERLAND &&
+            ss->pointer_format != CF_PTR_ARM64E_USERLAND24 &&
+            ss->pointer_format != CF_PTR_ARM64E_SHARED_CACHE) continue;
+
+        uint64_t seg_base_va = base_vmaddr + ss->segment_offset;
+        uint16_t psize = ss->page_size ? ss->page_size : 0x4000;
+
+        for (uint16_t pi = 0; pi < ss->page_count; pi++) {
+            uint16_t start = ss->page_start[pi];
+            if (start == CF_START_NONE) continue;
+            uint64_t page_va = seg_base_va + (uint64_t)pi * psize;
+            uint64_t chain_off = (uint64_t)start * 4;
+
+            for (;;) {
+                uint64_t va = page_va + chain_off;
+                if (va == slot_va) {
+                    uint64_t seg_file_off = 0;
+                    for (int k = 0; k < seg_n; k++) {
+                        if (va >= segs[k].vmaddr &&
+                            va < segs[k].vmaddr + segs[k].vmsize) {
+                            seg_file_off = segs[k].fileoff + (va - segs[k].vmaddr);
+                            break;
+                        }
+                    }
+                    if (seg_file_off == 0) return out;
+                    if (!ptr_readable_safe(image + seg_file_off, 8)) return out;
+                    uint64_t word = 0;
+                    memcpy(&word, image + seg_file_off, 8);
+                    struct auth_schema s;
+                    if (decode_auth_bind_word(word, &s)) return s;
+                    return out;
+                }
+
+                uint64_t cur_seg_file_off = 0;
+                for (int k = 0; k < seg_n; k++) {
+                    if (va >= segs[k].vmaddr &&
+                        va < segs[k].vmaddr + segs[k].vmsize) {
+                        cur_seg_file_off = segs[k].fileoff + (va - segs[k].vmaddr);
+                        break;
+                    }
+                }
+                if (cur_seg_file_off == 0) break;
+                if (!ptr_readable_safe(image + cur_seg_file_off, 8)) break;
+                uint64_t word = 0;
+                memcpy(&word, image + cur_seg_file_off, 8);
+                uint64_t next = decode_auth_bind_next(word);
+                if (next == 0) break;
+                chain_off += next * 4;
+                if (chain_off >= psize) break;
+            }
+        }
+    }
+    return out;
+}
+
+// Probe candidate schemas against the CURRENT slot value, using
+// ptrauth_auth_function + ptrauth_strip as a verifier. No crash: a wrong
+// schema yields a mangled pointer, not a fault.
+static struct auth_schema probe_auth_schema(uint64_t slot_va) {
+    struct auth_schema out = schema_invalid();
+#if HAVE_PTRAUTH
+    if (!ptr_readable_safe((void*)slot_va, 8)) return out;
+    uint64_t cur = 0;
+    memcpy(&cur, (void*)slot_va, 8);
+    if (cur == 0) return out;
+
+    struct { uint8_t key; bool addr_div; } cands[] = {
+        { 1, true }, { 1, false }, { 0, true }, { 0, false },
+    };
+
+    for (size_t i = 0; i < sizeof(cands)/sizeof(cands[0]); i++) {
+        ptrauth_key key = cands[i].key == 1
+            ? ptrauth_key_process_independent_code
+            : ptrauth_key_asia;
+        // First try diversity = 0 (covers the common case and the fallback
+        // when addrDiv is false).
+        for (uint16_t div = 0; div == 0; ) {
+            ptrauth_extra_data_t disc = cands[i].addr_div
+                ? ptrauth_blend_discriminator((void*)slot_va, div)
+                : (ptrauth_extra_data_t)div;
+
+            void* raw  = ptrauth_strip((void*)(uintptr_t)cur, key);
+            void* auth = ptrauth_auth_function((void*)(uintptr_t)cur, key, disc);
+
+            if (auth == raw) {
+                out.valid = true;
+                out.key = cands[i].key;
+                out.addr_div = cands[i].addr_div;
+                out.diversity = div;
+                return out;
+            }
+            break; // only div=0 is probed
+        }
+    }
+#endif
+    return out;
 }
 
 // ============================================================
@@ -160,6 +382,7 @@ static std::atomic<bool> g_disc_st_done{false};
 static std::atomic<int>  g_count_got{0};
 static std::atomic<int>  g_count_skipped{0};
 static std::atomic<int>  g_count_auth{0};
+static std::atomic<int>  g_count_schema_miss{0};
 
 static int add_slot(uint64_t rva, const char* image, const char* tag,
                     const char* patch, uint32_t stub_size, bool is_stub) {
@@ -229,7 +452,7 @@ static bool ptr_readable_safe(const void* p, size_t len) {
 }
 
 // ============================================================
-// Stub decoder — plain 12B / auth 16B / ldr-literal+br
+// Stub decoder
 // ============================================================
 enum stub_kind { STUB_UNKNOWN = 0, STUB_PLAIN, STUB_AUTH };
 
@@ -324,44 +547,44 @@ static struct stub_decode decode_stub(uint64_t stub_va, uint32_t stub_size) {
 }
 
 // ============================================================
-// PAC-safe GOT patch — v38
+// PAC-safe GOT patch — v40: schema-probe + verified re-sign + TPRO
 // ============================================================
-static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
+static bool patch_got_slot(uint64_t got_slot_va, void* new_fn,
+                           const struct auth_schema* sch) {
     if (!got_slot_va || !new_fn) return false;
     if ((got_slot_va & 7) != 0) return false;
     if (!ptr_readable_safe((void*)got_slot_va, 8)) return false;
 
     uint64_t store_val = (uint64_t)(uintptr_t)new_fn;
 
+    if (sch && sch->valid) {
 #if HAVE_PTRAUTH
-    if (is_auth) {
-        {
-            uint64_t cur = 0;
-            memcpy(&cur, (void*)got_slot_va, 8);
-            (void)ptrauth_auth_function(
-                (void*)(uintptr_t)cur,
-                ptrauth_key_process_independent_code,
-                0);
+        ptrauth_key key = ptrauth_key_asia;
+        if (sch->key == 1) key = ptrauth_key_process_independent_code;
+        else if (sch->key == 2) key = ptrauth_key_process_dependent_data;
+        else if (sch->key == 3) key = ptrauth_key_process_independent_data;
+
+        ptrauth_extra_data_t disc;
+        if (sch->addr_div) {
+            disc = ptrauth_blend_discriminator((void*)got_slot_va, sch->diversity);
+        } else {
+            disc = (ptrauth_extra_data_t)sch->diversity;
         }
 
-        // dyld signPointer() for shared-cache __auth_got: addr_div=1, diversity=0.
-        // The braa at the stub authenticates with IB + blend(slot_va, 0).
-        ptrauth_extra_data_t disc =
-            ptrauth_blend_discriminator((void*)got_slot_va, 0);
-        void* signed_ptr = ptrauth_sign_unauthenticated(
-            ptrauth_strip((void*)(uintptr_t)store_val, ptrauth_key_asia),
-            ptrauth_key_process_independent_code,
-            disc);
+        void* raw = ptrauth_strip((void*)(uintptr_t)store_val, ptrauth_key_asia);
+        void* signed_ptr = ptrauth_sign_unauthenticated(raw, key, disc);
         store_val = (uint64_t)(uintptr_t)signed_ptr;
 
         if (in_gpu_carveout(store_val)) {
-            HUDLog('E', "PAC_GUARD [got=0x%llx] signed 0x%llx in GPU carveout — abort",
+            HUDLog('E', "PAC_GUARD [got=0x%llx] signed 0x%llx in carveout — abort",
                    got_slot_va, store_val);
             diag_bc("ERR", "PAC_GUARD signed=0x%llx", store_val);
             return false;
         }
-    }
+#else
+        return false;
 #endif
+    }
 
     vm_address_t page_start = (vm_address_t)got_slot_va & ~(vm_address_t)(vm_page_size - 1);
     vm_size_t page_size = (vm_size_t)vm_page_size;
@@ -378,7 +601,8 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
     if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
     if (kr == KERN_SUCCESS && rsize > 0) orig_prot = info.protection;
 
-    // TPRO: request VM_PROT_COPY unconditionally on arm64e.
+    // Unconditional TPRO write window — vm_protect returning KERN_SUCCESS
+    // is not sufficient on TPRO-hardened __AUTH_CONST.
     kr = vm_protect(mach_task_self(), page_start, page_size, false,
                     VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
@@ -400,7 +624,7 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
 }
 
 // ============================================================
-// ImageInfo / Mach-O walking
+// ImageInfo / Mach-O walking / discovery / fake router
 // ============================================================
 struct ImageInfo {
     const struct mach_header_64* hdr;
@@ -672,9 +896,7 @@ static uint64_t mem_stub_for(const MachO* m, const char* sym_name, uint32_t* out
     return 0;
 }
 
-// ============================================================
 // runtime_stub_rvas — walks loaded images, returns stub RVAs
-// ============================================================
 static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
                              uint64_t* out, uint32_t* out_sizes, int max_out) {
     if (!sym_name || !out || max_out <= 0) return 0;
@@ -767,7 +989,7 @@ static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
 }
 
 // ============================================================
-// Keyword lists
+// Keyword lists / discovery / fake router
 // ============================================================
 static const char* kStubSymbols[] = {
     "_SecItemCopyMatching", "_SecItemAdd", "_SecItemDelete", "_SecItemUpdate",
@@ -803,9 +1025,6 @@ static const char* kImportNames[] = {
     "_kill", "_exit", "_abort", "_raise",
 };
 
-// ============================================================
-// Discovery
-// ============================================================
 static void discover_anogs_live(const MachO* m) {
     int stub_hits = 0, sdk_got = 0;
     for (size_t i = 0; i < ARRAYSIZE(kStubSymbols); i++) {
@@ -855,9 +1074,6 @@ static void discover_st_live(void) {
     HUDLog('I', "ST: imports=%d SDK=%d (slots=%d ovf=%d)", st_imports, sdk_got, g_slot_n, g_slot_overflow);
 }
 
-// ============================================================
-// Fake router
-// ============================================================
 static void* pick_fake(const Slot& s) {
     const char* tag = s.tag;
     if (strcmp(tag, "_kill") == 0) return (void*)&ano_fake_kill;
@@ -894,7 +1110,7 @@ static void* pick_fake(const Slot& s) {
 }
 
 // ============================================================
-// Slot snapshot + install
+// Slot snapshot + install — v40
 // ============================================================
 struct SlotSnap {
     uint64_t rva; char image[32]; char tag[32];
@@ -965,13 +1181,39 @@ static void install_one_slot(int i, int* out_state) {
     void* new_fn = pick_fake(dummy);
     bool is_auth = (dec.kind == STUB_AUTH);
 
-    bool ok = patch_got_slot(dec.got_va, new_fn, is_auth);
+    struct auth_schema sch = schema_invalid();
+    if (is_auth) {
+        // 1st: read from chained fixups (iOS 18.4+ offsets)
+        sch = get_auth_schema_from_fixups(info.hdr, info.slide, info.base_vmaddr, dec.got_va);
+        // 2nd: probe against the current slot value
+        if (!sch.valid) {
+            sch = probe_auth_schema(dec.got_va);
+            if (sch.valid) {
+                HUDLog('I', "SCHEMA_PROBE [%s] got=0x%llx key=%u div=%u addr=%u",
+                       s.image, dec.got_va, sch.key, sch.diversity, sch.addr_div ? 1 : 0);
+            }
+        }
+        if (!sch.valid) {
+            mark_slot(i, true);
+            g_count_schema_miss.fetch_add(1);
+            HUDLog('E', "AUTH_SCHEMA_MISS [%s] stub=0x%llx got=0x%llx [%s] — skip (no guess)",
+                   s.image, stub_va, dec.got_va, s.tag);
+            diag_bc("ERR", "AUTH_SCHEMA_MISS got=0x%llx", dec.got_va);
+            *out_state = -1; return;
+        }
+    }
+
+    bool ok = patch_got_slot(dec.got_va, new_fn, is_auth ? &sch : nullptr);
 
     if (ok) {
         mark_slot(i, false); g_count_got.fetch_add(1);
         if (is_auth) g_count_auth.fetch_add(1);
-        HUDLog('O', "GOT_PATCH [%s] stub=0x%llx got=0x%llx [%s] kind=%s",
-               s.image, stub_va, dec.got_va, s.tag, is_auth ? "auth" : "plain");
+        HUDLog('O', "GOT_PATCH [%s] stub=0x%llx got=0x%llx [%s] kind=%s key=%u div=%u addr=%u",
+               s.image, stub_va, dec.got_va, s.tag,
+               is_auth ? "auth" : "plain",
+               is_auth ? sch.key : 0,
+               is_auth ? sch.diversity : 0,
+               is_auth ? (sch.addr_div ? 1 : 0) : 0);
         diag_bc("OK", "GOT_PATCH [%s] stub=0x%llx [%s] kind=%s",
                 s.image, stub_va, s.tag, is_auth ? "auth" : "plain");
         *out_state = 1;
@@ -988,8 +1230,8 @@ static void install_all(void) {
     CrashDiag_SetPhase("install_start");
     CrashDiag_InspectRuntimeHandlers("pre_patch");
     decrypt_known();
-    HUDLog('I', "runtime patch v38: %d known slots, polling...", g_slot_n);
-    diag_bc("INF", "install_all v38 start: %d slots", g_slot_n);
+    HUDLog('I', "runtime patch v40: %d known slots, polling...", g_slot_n);
+    diag_bc("INF", "install_all v40 start: %d slots", g_slot_n);
 
     int last_ok = -1, last_fail = -1, last_pend = -1;
     int final_ok = 0, final_fail = 0, final_pend = 0;
@@ -1058,10 +1300,12 @@ static void install_all(void) {
         g_install_state.store(st, std::memory_order_release);
         HUDLog('W', "===== TIMEOUT: ok=%d fail=%d pending=%d =====", final_ok, final_fail, final_pend);
     }
-    HUDLog('I', "===== GOT=%d auth=%d skipped=%d =====",
-           g_count_got.load(), g_count_auth.load(), g_count_skipped.load());
-    diag_bc("INF", "install_all done: GOT=%d auth=%d skipped=%d",
-            g_count_got.load(), g_count_auth.load(), g_count_skipped.load());
+    HUDLog('I', "===== GOT=%d auth=%d skipped=%d schema_miss=%d =====",
+           g_count_got.load(), g_count_auth.load(), g_count_skipped.load(),
+           g_count_schema_miss.load());
+    diag_bc("INF", "install_all done: GOT=%d auth=%d skipped=%d schema_miss=%d",
+            g_count_got.load(), g_count_auth.load(), g_count_skipped.load(),
+            g_count_schema_miss.load());
     CrashDiag_SetPhase("done");
 }
 
@@ -1071,6 +1315,7 @@ static void reset_install_state(void) {
     g_count_got.store(0, std::memory_order_release);
     g_count_skipped.store(0, std::memory_order_release);
     g_count_auth.store(0, std::memory_order_release);
+    g_count_schema_miss.store(0, std::memory_order_release);
     pthread_mutex_lock(&g_slots_lock);
     for (int i = 0; i < g_slot_n; i++) { g_slots[i].done = false; g_slots[i].failed = false; }
     pthread_mutex_unlock(&g_slots_lock);
