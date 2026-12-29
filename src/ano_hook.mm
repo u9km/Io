@@ -1,10 +1,17 @@
-// ano_hook.mm — iOS arm64 non-jailbroken — v21 (GOT-only, no inline patch)
-// 关键约束：不触碰 anogs / ShadowTrackerExtra 的 __TEXT 段。
-// 内联 patch（MOV/RET/BL patch）会触发 anogs 的 .text 完整性校验，
-// 导致 self-kill watchdog 主动终止进程。只保留 GOT / __la_symbol_ptr hook。
+// ano_hook.mm — iOS arm64 non-jailbroken — GOT-only (no __TEXT writes)
 //
-// 已知局限：GOT hook 只能拦截通过 GOT 槽位的调用；直接 BL 无法覆盖，
-// 但不会崩溃。在“无越狱 + 无崩溃”的约束下，这是唯一可稳定运行的路径。
+// SECURITY MODEL:
+//   On non-jailbroken iOS 18–26, the kernel Code Signing Monitor (CSM)
+//   kills any process that writes to its own __TEXT segment at runtime.
+//   Therefore this code ONLY modifies pointer slots in __DATA_CONST /
+//   __AUTH_CONST via vm_protect(VM_PROT_COPY) — the fishhook standard.
+//   All inline patches (BL overwrite, function prologue rewrite) are
+//   deliberately removed. Direct BL calls that do not go through GOT
+//   cannot be intercepted, but they will NOT crash the process.
+//
+//   If you need to intercept direct BL calls, you must use static
+//   IPA-level patching (code caves embedded before signing), not
+//   runtime dylib injection.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -29,11 +36,10 @@
 
 #define ARRAYSIZE(x) (sizeof(x) / sizeof((x)[0]))
 
-static const char* PATCH_RET  = "C0035FD6";
+// ---------- Fake functions ----------
+extern "C" uint64_t ano_fake_return_zero(void) { return 0; }
 
 static uint8_t g_safe_report[4096] __attribute__((aligned(16))) = {0};
-
-extern "C" uint64_t ano_fake_return_zero(void) { return 0; }
 
 extern "C" void* ano_fake_get_report_data(void* out_size) {
     uintptr_t p = (uintptr_t)out_size;
@@ -81,7 +87,7 @@ struct Slot {
     char        tag[32];
     const char* patch;      // NULL = ptr-return, else marker
     uint32_t    stub_size;
-    bool        is_stub;
+    bool        is_stub;    // true = GOT slot, false = inline target (skipped)
     bool        done;
     bool        failed;
 };
@@ -100,8 +106,6 @@ static std::atomic<bool> g_install_running{false};
 static std::atomic<bool> g_disc_anogs_done{false};
 static std::atomic<bool> g_disc_st_done{false};
 static std::atomic<int>  g_count_got{0};
-static std::atomic<int>  g_count_inline{0};   // 保持为 0 —— 没有内联 patch
-static std::atomic<int>  g_count_bl{0};      // 保持为 0 —— 没有 BL patch
 static std::atomic<int>  g_count_skipped{0};
 
 // ---------- hex ----------
@@ -166,10 +170,10 @@ static void decrypt_known(void) {
     if (!known) return;
     memcpy(known, kEncOffsets, bytes);
     chacha20_xor((uint8_t*)known, bytes, kOffsetsKey, kOffsetsNonce);
-    // known14 的 RVA 不再做内联 patch；如果它们指向 GOT/数据段，这里不处理。
-    // 保留 slot 但标记为跳过，避免触碰 anogs __TEXT。
+    // Mark known14 as inline (is_stub = false) — they will be skipped
+    // because we cannot safely write to __TEXT at runtime.
     for (uint32_t i = 0; i < kOffsetsCount; i++) {
-        add_slot(known[i], "anogs", "known14", PATCH_RET, 4, false);
+        add_slot(known[i], "anogs", "known14", NULL, 0, false);
     }
     memset(known, 0, bytes);
     free(known);
@@ -263,7 +267,7 @@ static uint64_t decode_stub_got(uint64_t stub_va) {
     return got_va;
 }
 
-// ---------- GOT patch（唯一的写入路径） ----------
+// ---------- GOT patch (the ONLY write path) ----------
 static bool patch_got(void* got_slot, void* new_fn) {
     if (!got_slot || !new_fn) return false;
     if (((uintptr_t)got_slot & 7) != 0) return false;
@@ -284,23 +288,25 @@ static bool patch_got(void* got_slot, void* new_fn) {
     if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
     if (kr == KERN_SUCCESS && rsize > 0) orig_prot = info.protection;
 
-    // __DATA_CONST 在 iOS 15+ 上 mprotect 会被拒绝，必须用 VM_PROT_COPY
+    // VM_PROT_COPY is mandatory on iOS 14.5+ for __DATA_CONST
     kr = vm_protect(mach_task_self(), page_start, ps, false,
                     VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
+        // Fallback: plain RW (older kernels / already-COW pages)
         kr = vm_protect(mach_task_self(), page_start, ps, false,
                         VM_PROT_READ | VM_PROT_WRITE);
         if (kr != KERN_SUCCESS) return false;
     }
 
-    __atomic_store_n((uint64_t*)got_slot, (uint64_t)(uintptr_t)new_fn, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t*)got_slot, (uint64_t)(uintptr_t)new_fn,
+                     __ATOMIC_RELEASE);
 
     vm_protect(mach_task_self(), page_start, ps, false, orig_prot);
     return true;
 }
 
 // ============================================================
-// Mach-O 结构（只读，不写入 __TEXT）
+// Mach-O structures
 // ============================================================
 struct ImageInfo {
     const struct mach_header_64* hdr;
@@ -475,7 +481,7 @@ static void* find_loaded_image(const char* name, uint8_t uuid[16]) {
     return NULL;
 }
 
-// ---------- RVA -> 活地址（只用于 GOT 读取） ----------
+// ---------- RVA -> live VA ----------
 static void* rva_to_live(const ImageInfo* info, uint64_t rva,
                          bool* out_exec, bool* out_in_any) {
     if (out_exec)  *out_exec = false;
@@ -515,7 +521,9 @@ static void* rva_to_live(const ImageInfo* info, uint64_t rva,
     return NULL;
 }
 
-// ---------- MachO live view ----------
+// ============================================================
+// MachO live view (read-only for discovery)
+// ============================================================
 struct StubSec { uint64_t vmaddr; uint32_t count; uint32_t stub_size; uint32_t ind_base; };
 struct StrSec  { uint64_t addr; uint64_t size; };
 
@@ -726,7 +734,128 @@ static uint64_t mem_stub_for(const MachO* m, const char* sym_name, uint32_t* out
     return 0;
 }
 
-// ---------- 关键词表 ----------
+// ============================================================
+// runtime_stub_rvas — the previously missing function
+// ============================================================
+static int runtime_stub_rvas(const char* image_filter, const char* sym_name,
+                             uint64_t* out, uint32_t* out_sizes, int max_out) {
+    if (!sym_name || !out || max_out <= 0) return 0;
+
+    int found = 0;
+    uint32_t img_count = _dyld_image_count();
+
+    for (uint32_t i = 0; i < img_count && found < max_out; i++) {
+        const char* path = _dyld_get_image_name(i);
+        if (!path || strncmp(path, "/usr/lib/", 9) == 0 || strncmp(path, "/System/", 8) == 0) continue;
+        if (image_filter && !strstr(path, image_filter)) continue;
+
+        const struct mach_header_64* hdr = (const struct mach_header_64*)_dyld_get_image_header(i);
+        if (!hdr || hdr->magic != MH_MAGIC_64) continue;
+
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        uint64_t base_vmaddr = 0;
+        const struct symtab_command*   symtab = nullptr;
+        const struct dysymtab_command* dysymtab = nullptr;
+        const struct segment_command_64* linkedit = nullptr;
+
+        const struct load_command* lc = (const struct load_command*)(hdr + 1);
+        uint64_t rem = hdr->sizeofcmds;
+        for (uint32_t j = 0; j < hdr->ncmds && rem >= sizeof(*lc); j++) {
+            if (lc->cmdsize < sizeof(*lc) || lc->cmdsize > rem) break;
+            if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+                const struct segment_command_64* seg = (const struct segment_command_64*)lc;
+                if (seg->fileoff == 0 && seg->filesize > 0) base_vmaddr = seg->vmaddr;
+                if (strcmp(seg->segname, SEG_LINKEDIT) == 0) linkedit = seg;
+            } else if (lc->cmd == LC_SYMTAB)   symtab   = (const struct symtab_command*)lc;
+            else if (lc->cmd == LC_DYSYMTAB)   dysymtab = (const struct dysymtab_command*)lc;
+            rem -= lc->cmdsize;
+            lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
+        }
+        if (!symtab || !dysymtab || !linkedit || !base_vmaddr) continue;
+        if (symtab->nsyms == 0 || symtab->strsize < 1) continue;
+        if (dysymtab->nindirectsyms == 0) continue;
+
+        uint64_t link_start = linkedit->fileoff;
+        uint64_t link_end = 0;
+        if (__builtin_add_overflow(link_start, (uint64_t)linkedit->filesize, &link_end)) continue;
+        if (link_end <= link_start) continue;
+
+        uint64_t sym_bytes = 0, sym_end = 0;
+        if (__builtin_mul_overflow((uint64_t)symtab->nsyms, (uint64_t)sizeof(struct nlist_64), &sym_bytes)) continue;
+        if (__builtin_add_overflow((uint64_t)symtab->symoff, sym_bytes, &sym_end)) continue;
+        if (symtab->symoff < link_start || sym_end > link_end) continue;
+
+        uint64_t str_end = 0;
+        if (__builtin_add_overflow((uint64_t)symtab->stroff, (uint64_t)symtab->strsize, &str_end)) continue;
+        if (symtab->stroff < link_start || str_end > link_end) continue;
+
+        uint64_t ind_bytes = 0, ind_end = 0;
+        if (__builtin_mul_overflow((uint64_t)dysymtab->nindirectsyms, (uint64_t)sizeof(uint32_t), &ind_bytes)) continue;
+        if (__builtin_add_overflow((uint64_t)dysymtab->indirectsymoff, ind_bytes, &ind_end)) continue;
+        if (dysymtab->indirectsymoff < link_start || ind_end > link_end) continue;
+
+        if ((uint64_t)(symtab->symoff - link_start) + sym_bytes > linkedit->vmsize) continue;
+        if ((uint64_t)(symtab->stroff - link_start) + symtab->strsize > linkedit->vmsize) continue;
+        if ((uint64_t)(dysymtab->indirectsymoff - link_start) + ind_bytes > linkedit->vmsize) continue;
+
+        uintptr_t lbase = 0;
+        if (__builtin_add_overflow((uintptr_t)linkedit->vmaddr, (uintptr_t)slide, &lbase)) continue;
+
+        const struct nlist_64* syms = (const struct nlist_64*)
+            (lbase + ((uint64_t)symtab->symoff - link_start));
+        const char* strs = (const char*)
+            (lbase + ((uint64_t)symtab->stroff - link_start));
+        const uint32_t* indirect = (const uint32_t*)
+            (lbase + ((uint64_t)dysymtab->indirectsymoff - link_start));
+
+        if (!ptr_readable_safe(syms, (size_t)sym_bytes)) continue;
+        if (!ptr_readable_safe(strs, (size_t)symtab->strsize)) continue;
+        if (!ptr_readable_safe(indirect, (size_t)ind_bytes)) continue;
+        if (strs[0] != '\0') continue;
+
+        rem = hdr->sizeofcmds;
+        lc = (const struct load_command*)(hdr + 1);
+        for (uint32_t j = 0; j < hdr->ncmds && found < max_out && rem >= sizeof(*lc); j++) {
+            if (lc->cmdsize < sizeof(*lc) || lc->cmdsize > rem) break;
+            if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+                const struct segment_command_64* seg = (const struct segment_command_64*)lc;
+                if (sizeof(*seg) + (uint64_t)seg->nsects * sizeof(struct section_64) > lc->cmdsize) {
+                    rem -= lc->cmdsize;
+                    lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
+                    continue;
+                }
+                const struct section_64* sec = (const struct section_64*)(seg + 1);
+                for (uint32_t s = 0; s < seg->nsects && found < max_out; s++) {
+                    const char* sn = sec[s].sectname;
+                    if (strcmp(sn, "__stubs") != 0 && strcmp(sn, "__auth_stubs") != 0) continue;
+                    uint32_t ss = sec[s].reserved2;
+                    if (ss < 8 || ss > 32) ss = (strcmp(sn, "__auth_stubs") == 0) ? 16 : 12;
+                    uint32_t cnt = (uint32_t)(sec[s].size / ss);
+                    for (uint32_t k = 0; k < cnt && found < max_out; k++) {
+                        uint32_t ii = sec[s].reserved1 + k;
+                        if (ii >= dysymtab->nindirectsyms) break;
+                        uint32_t si = indirect[ii];
+                        if ((si & 0xC0000000) || si >= symtab->nsyms) continue;
+                        uint32_t strx = syms[si].n_un.n_strx;
+                        if (strx >= symtab->strsize) continue;
+                        if (!memchr(strs + strx, '\0', symtab->strsize - strx)) continue;
+                        if (strcmp(strs + strx, sym_name) != 0) continue;
+                        uint64_t va = sec[s].addr + (uint64_t)k * ss;
+                        if (va >= base_vmaddr) {
+                            if (out_sizes) out_sizes[found] = ss;
+                            out[found++] = va - base_vmaddr;
+                        }
+                    }
+                }
+            }
+            rem -= lc->cmdsize;
+            lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
+        }
+    }
+    return found;
+}
+
+// ---------- keyword lists ----------
 static const char* kStubSymbols[] = {
     "_SecItemCopyMatching", "_SecItemAdd", "_SecItemDelete", "_SecItemUpdate",
     "_SecKeyCreateRandomKey", "_SecKeyCopyExternalRepresentation",
@@ -764,8 +893,7 @@ static const char* kImportNames[] = {
 };
 
 // ============================================================
-// GOT-only 发现：只登记 stub（通过 GOT 槽位可拦截的调用）
-// 不再登记 symtab 内联目标；不再扫描 BL。
+// GOT-only discovery — ONLY stub slots are added
 // ============================================================
 static void add_got_slots_from_macho(const MachO* m, const char* image_tag,
                                      int* out_got) {
@@ -777,7 +905,7 @@ static void add_got_slots_from_macho(const MachO* m, const char* image_tag,
         uint32_t stub_sz = 0;
         uint64_t sva = mem_stub_for(m, name, &stub_sz);
         if (sva) {
-            const char* patch = ptr_return ? NULL : PATCH_RET;
+            const char* patch = ptr_return ? NULL : "C0035FD6";
             if (add_slot(sva - m->base_vmaddr, image_tag, name, patch, stub_sz, true))
                 got_cnt++;
         }
@@ -793,7 +921,7 @@ static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
         uint32_t stub_sz = 0;
         uint64_t sva = mem_stub_for(m, kStubSymbols[i], &stub_sz);
         if (sva) {
-            add_slot(sva - m->base_vmaddr, "anogs", kStubSymbols[i], PATCH_RET, stub_sz, true);
+            add_slot(sva - m->base_vmaddr, "anogs", kStubSymbols[i], "C0035FD6", stub_sz, true);
             stub_hits++;
         }
     }
@@ -801,7 +929,7 @@ static void discover_anogs_live(const MachO* m, const ImageInfo* info) {
         uint32_t stub_sz = 0;
         uint64_t sva = mem_stub_for(m, kImportNames[i], &stub_sz);
         if (sva) {
-            add_slot(sva - m->base_vmaddr, "anogs", kImportNames[i], PATCH_RET, stub_sz, true);
+            add_slot(sva - m->base_vmaddr, "anogs", kImportNames[i], "C0035FD6", stub_sz, true);
             stub_hits++;
         }
     }
@@ -827,7 +955,7 @@ static void discover_st_live(void) {
             uint32_t sizes[4] = {0};
             int n = runtime_stub_rvas(base, kImportNames[i], rvas, sizes, 4);
             for (int k = 0; k < n; k++) {
-                add_slot(rvas[k], base, kImportNames[i], PATCH_RET, sizes[k], true);
+                add_slot(rvas[k], base, kImportNames[i], "C0035FD6", sizes[k], true);
                 st_imports++;
             }
         }
@@ -860,7 +988,7 @@ static void* pick_fake(const Slot& s) {
 }
 
 // ============================================================
-// install — 只走 GOT 路径，绝不触碰 __TEXT
+// install — GOT-only, skip everything else
 // ============================================================
 struct SlotSnap {
     uint64_t    rva;
@@ -903,8 +1031,7 @@ static void install_one_slot(int i, int* out_state) {
     SlotSnap s;
     if (!snapshot_slot(i, &s)) { *out_state = 0; return; }
 
-    // 关键：任何 is_stub == false 的 slot（内联目标）一律跳过。
-    // 触碰 anogs / ST 的 __TEXT 会触发完整性校验 → self-kill。
+    // CRITICAL: refuse any non-stub target (would be __TEXT write).
     if (!s.is_stub) {
         mark_slot(i, true);
         g_count_skipped.fetch_add(1);
@@ -1065,12 +1192,10 @@ static void install_all(void) {
                final_ok, final_fail, final_pend);
     }
 
-    HUDLog('I', "===== GOT=%d inline=%d bl=%d skipped=%d =====",
-           g_count_got.load(), g_count_inline.load(),
-           g_count_bl.load(), g_count_skipped.load());
-    diag_bc("INF", "install_all done: GOT=%d inline=%d bl=%d skipped=%d",
-            g_count_got.load(), g_count_inline.load(),
-            g_count_bl.load(), g_count_skipped.load());
+    HUDLog('I', "===== GOT=%d skipped=%d =====",
+           g_count_got.load(), g_count_skipped.load());
+    diag_bc("INF", "install_all done: GOT=%d skipped=%d",
+            g_count_got.load(), g_count_skipped.load());
 
     CrashDiag_SetPhase("done");
 }
@@ -1080,8 +1205,6 @@ static void reset_install_state(void) {
     g_disc_anogs_done.store(false, std::memory_order_release);
     g_disc_st_done.store(false, std::memory_order_release);
     g_count_got.store(0, std::memory_order_release);
-    g_count_inline.store(0, std::memory_order_release);
-    g_count_bl.store(0, std::memory_order_release);
     g_count_skipped.store(0, std::memory_order_release);
     pthread_mutex_lock(&g_slots_lock);
     for (int i = 0; i < g_slot_n; i++) {
