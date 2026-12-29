@@ -1,22 +1,15 @@
-// ano_hook.mm — v32 — arm64e __auth_stubs + PAC signing + TPRO-safe
-//
-// ROOT CAUSES (from LLVM lld-macho + rork-hook PR + Frida):
-//   1. ShadowTrackerExtra uses __auth_stubs (16B, 4 insns: adrp x17; add x17;
-//      ldr x16,[x17]; braa x16,x17). v31 decoded only 12B as __stubs pattern
-//      (adrp x16; ldr x16,[x16,#off]; br x16) → failed every ST stub.
-//   2. Slots live in __auth_got, signed with ptrauth_key_asia and blended with
-//      the slot's address. Writing a raw pointer makes `braa` fail auth →
-//      immediate EXC_BAD_ACCESS on first call.
-//   3. TPRO on __DATA_CONST/__AUTH_CONST: vm_protect returns KERN_SUCCESS but
-//      the store still SIGBUSes (iOS 26+) because the thread's TPRO write
-//      window is closed. Must use mach_vm_protect(R|W) without COPY, and
-//      restore only after store.
-//   4. vm_protect with VM_PROT_COPY fails on iOS 27 if the page is already
-//      writable (Frida #1152).
-//   5. ano_fake_get_report_data wrote to out_size blindly → crash if arg1
-//      isn't a valid pointer.
-//   6. install_anosdk_hooks ran too early from constructor before ShadowTracker
-//      /log_overlay were ready.
+// ano_hook.mm — v32-fixed — arm64e __auth_stubs + PAC signing
+// [fix] mach_vm_protect removed (undeclared in public SDK 16.5);
+//       vm_protect(R|W) suffices on iOS 16.5/18.
+//       Optional fallback wrapped in #if HAVE_MACH_VM_H for newer SDKs.
+// Root causes addressed:
+//   1. ShadowTrackerExtra uses __auth_stubs (16B, 4 insns):
+//        adrp x17, page; add x17, x17, #off; ldr x16, [x17]; braa x16, x17
+//   2. __auth_got slots are PAC-signed with ptrauth_key_asia,
+//      discriminator blended with slot address.
+//   3. TPRO: vm_protect must NOT use VM_PROT_COPY; open R|W then restore.
+//   4. ano_fake_get_report_data does not write to arg1 (unsafe).
+//   5. install deferred 1500ms so ShadowTrackerExtra / anogs are mapped.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -40,6 +33,17 @@
 #include <stdlib.h>
 #include <dlfcn.h>
 
+#if defined(__has_include)
+#if __has_include(<mach/mach_vm.h>)
+#include <mach/mach_vm.h>
+#define HAVE_MACH_VM_H 1
+#else
+#define HAVE_MACH_VM_H 0
+#endif
+#else
+#define HAVE_MACH_VM_H 0
+#endif
+
 #if defined(__has_feature)
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
@@ -61,7 +65,7 @@
 #define ARRAYSIZE(x) (sizeof(x) / sizeof((x)[0]))
 
 // ============================================================
-// Fakes — SAFE return values (no out-param writes)
+// Fakes — SAFE return values
 // ============================================================
 
 extern "C" int  ano_fake_kill(int pid, int sig) { (void)pid; (void)sig; return 0; }
@@ -147,13 +151,10 @@ extern "C" int ano_fake_vm_read_overwrite(uint32_t task, uintptr_t addr, size_t 
     return 0;
 }
 
-// --- AnoSDK report builders (ptr-return) ---
 extern "C" uint64_t ano_fake_return_zero(void) { return 0; }
 
 static uint8_t g_safe_report[4096] __attribute__((aligned(16))) = {0};
 
-// NO out_size write — some SDKs pass `this` or other pointer as arg1.
-// Writing through arg1 caused immediate crash when it wasn't a size_t*.
 extern "C" void* ano_fake_get_report_data(void* arg1) {
     (void)arg1;
     return g_safe_report;
@@ -302,26 +303,19 @@ static bool ptr_readable_safe(const void* p, size_t len) {
 }
 
 // ============================================================
-// Stub decoder — handles BOTH __stubs (12B) and __auth_stubs (16B)
+// Stub decoder — __stubs (12B) + __auth_stubs (16B)
 // ============================================================
 enum stub_kind {
     STUB_UNKNOWN = 0,
-    STUB_PLAIN,     // adrp x16; ldr x16,[x16,#off]; br x16       (12 bytes)
-    STUB_AUTH       // adrp x17; add x17,#off; ldr x16,[x17]; braa x16,x17 (16 bytes)
+    STUB_PLAIN,
+    STUB_AUTH
 };
 
 struct stub_decode {
     enum stub_kind kind;
-    uint64_t got_va;        // address of the GOT slot
+    uint64_t got_va;
 };
 
-// __auth_stubs on arm64e (lld-macho):
-//   adrp x17, slot@page
-//   add  x17, x17, #slot@pageoff
-//   ldr  x16, [x17]
-//   braa x16, x17
-// Slot is in __auth_got; pointer signed with ptrauth_key_asia,
-// discriminator blended with slot address.
 static struct stub_decode decode_stub(uint64_t stub_va) {
     struct stub_decode r = { STUB_UNKNOWN, 0 };
     if (!ptr_readable_safe((void*)stub_va, 16)) return r;
@@ -332,33 +326,21 @@ static struct stub_decode decode_stub(uint64_t stub_va) {
     memcpy(&i2, (void*)(stub_va + 8), 4);
     memcpy(&i3, (void*)(stub_va + 12), 4);
 
-    // ---- Try __auth_stubs (4 insns, 16 bytes) ----
-    // adrp x17, page  → (i0 & 0x9F000000) == 0x90000000 && Rd == 17
+    // __auth_stubs: adrp x17 ; add x17,#imm ; ldr x16,[x17] ; braa x16,x17
     if ((i0 & 0x9F000000u) == 0x90000000u && (i0 & 0x1Fu) == 17u) {
-        // add x17, x17, #imm12  → 0x91000000 | (imm12<<10) | (Rn<<5) | Rd
         if ((i1 & 0xFF800000u) == 0x91000000u &&
             (i1 & 0x1Fu) == 17u && ((i1 >> 5) & 0x1Fu) == 17u) {
-
-            // ldr x16, [x17]  → 0xF9400000 | (1<<10) | (Rn<<5) | Rt
             if ((i2 & 0xFFC00000u) == 0xF9400000u &&
                 (i2 & 0x1Fu) == 16u && ((i2 >> 5) & 0x1Fu) == 17u) {
-
-                // braa x16, x17   → 0xD71F0800 | (Rn<<5) | (Rm<<10)?
-                // ARM64: BRAA Xn, Xm  = 0xD71F0000 | (Rm<<10) | (Rn<<5)
-                // Actually encoding: 1101 0111 0001 1111 0000 1000 0000 0000
-                //   = 0xD71F0800  (fixed bits for BRAA with Rn=X16, Rm=X17)
-                // We accept any BRAA with Rn=X16, Rm=X17.
-                // BRAA Xn, Xm: bits[9:5]=Rn, bits[14:10]=Rm, bits[4:0]=0
                 if ((i3 & 0xFFFFFC00u) == 0xD71F0800u) {
-                    // decoded got = page + (add imm12)
                     uint32_t imm12 = (i1 >> 10) & 0xFFFu;
                     uint64_t page = ((uint64_t)(i0 >> 5) & 0x7FFFFu) << 2 |
                                     ((uint64_t)(i0 >> 29) & 3u);
-                    // sign-extend 21-bit
                     if (page & (1ULL << 20)) page |= ~((1ULL << 21) - 1);
                     uint64_t pc_page = stub_va & ~0xFFFULL;
-                    uint64_t target_page = (page >= 0) ? pc_page + (page << 12)
-                                                       : pc_page - ((-(int64_t)page) << 12);
+                    uint64_t target_page = (page >= 0)
+                        ? pc_page + (page << 12)
+                        : pc_page - ((-(int64_t)page) << 12);
                     r.kind = STUB_AUTH;
                     r.got_va = target_page + imm12;
                     if (!ptr_readable_safe((void*)r.got_va, 8)) {
@@ -371,7 +353,7 @@ static struct stub_decode decode_stub(uint64_t stub_va) {
         }
     }
 
-    // ---- Try __stubs (3 insns, 12 bytes) ----
+    // __stubs: adrp x16 ; ldr x16,[x16,#off] ; br x16
     if ((i0 & 0x9F000000u) == 0x90000000u && (i0 & 0x1Fu) == 16u) {
         int64_t immlo = (i0 >> 29) & 3u;
         int64_t immhi = (i0 >> 5) & 0x7FFFFu;
@@ -405,16 +387,13 @@ static struct stub_decode decode_stub(uint64_t stub_va) {
 }
 
 // ============================================================
-// PAC-safe GOT patch
+// PAC-safe GOT patch — vm_protect only (no mandatory mach_vm_protect)
 // ============================================================
 static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
     if (!got_slot_va || !new_fn) return false;
     if ((got_slot_va & 7) != 0) return false;
     if (!ptr_readable_safe((void*)got_slot_va, 8)) return false;
 
-    // Compute the value to store.
-    // For __auth_got: the pointer must be signed with ptrauth_key_asia,
-    // discriminator blended with the slot's address (LLVM lld-macho).
     uint64_t store_val = (uint64_t)(uintptr_t)new_fn;
 #if HAVE_PTRAUTH
     if (is_auth) {
@@ -429,7 +408,6 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
     uintptr_t ps = (uintptr_t)vm_page_size;
     uintptr_t page_start = (uintptr_t)got_slot_va & ~(ps - 1);
 
-    // Query current protection
     vm_address_t raddr = (vm_address_t)page_start;
     vm_size_t rsize = 0;
     mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
@@ -443,33 +421,20 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
     if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
     if (kr == KERN_SUCCESS && rsize > 0) orig_prot = info.protection;
 
-    // TPRO write window: open R|W *without* VM_PROT_COPY.
-    // Frida #1152: VM_PROT_COPY fails on iOS 27 if page is already writable.
-    // rork-hook PR: on iOS 26+ TPRO-gated pages need the write window opened
-    // explicitly; vm_protect returning KERN_SUCCESS isn't enough for the
-    // subsequent store to pass TPRO.
-    bool opened = false;
+    // Open write window (no VM_PROT_COPY — iOS 27 rejects COPY on writable pages)
     kr = vm_protect(mach_task_self(), page_start, ps, false,
                     VM_PROT_READ | VM_PROT_WRITE);
-    if (kr == KERN_SUCCESS) {
-        opened = true;
-    } else {
-        // fallback: try mach_vm_protect (different code path)
+#if HAVE_MACH_VM_H
+    if (kr != KERN_SUCCESS) {
         kr = mach_vm_protect(mach_task_self(), (vm_address_t)page_start,
                               ps, false, VM_PROT_READ | VM_PROT_WRITE);
-        if (kr == KERN_SUCCESS) opened = true;
     }
-    if (!opened) return false;
+#endif
+    if (kr != KERN_SUCCESS) return false;
 
-    // Atomic 8-byte store (aligned)
     __atomic_store_n((uint64_t*)got_slot_va, store_val, __ATOMIC_RELEASE);
 
-    // Restore original protection — but do NOT restore EXECUTE on a data page,
-    // and never set VM_PROT_COPY again.
     vm_prot_t restore = orig_prot;
-    if ((restore & VM_PROT_EXECUTE) && !(orig_prot & VM_PROT_EXECUTE)) {
-        restore &= ~VM_PROT_EXECUTE;
-    }
     if (!(restore & VM_PROT_READ)) restore |= VM_PROT_READ;
     vm_protect(mach_task_self(), page_start, ps, false, restore);
 
@@ -477,7 +442,7 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn, bool is_auth) {
 }
 
 // ============================================================
-// Mach-O walking (same as v31)
+// ImageInfo + Mach-O walking
 // ============================================================
 struct ImageInfo {
     const struct mach_header_64* hdr;
@@ -1255,8 +1220,6 @@ static void install_one_slot(int i, int* out_state) {
 
     bool is_auth = (dec.kind == STUB_AUTH);
 
-    // Try litehook first if available AND we're NOT in __auth_got
-    // (litehook rebinds plain GOT slots; __auth_got needs PAC-signed store).
     bool ok = false;
 #if HAVE_LITEHOOK
     if (!is_auth) {
@@ -1272,7 +1235,6 @@ static void install_one_slot(int i, int* out_state) {
     }
 #endif
 
-    // Direct PAC-safe GOT store (works for both plain and auth slots)
     if (!ok) {
         ok = patch_got_slot(dec.got_va, new_fn, is_auth);
     }
@@ -1457,9 +1419,6 @@ extern "C" void anosdk_force_restart(void) {
     _exit(0);
 }
 
-// Deferred: wait 1500ms after load so ShadowTrackerExtra + anogs are both
-// mapped and log_overlay is ready. Constructor-time install raced with
-// dyld loading of the target images and caused early crashes.
 __attribute__((constructor))
 static void ano_ctor(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)),
