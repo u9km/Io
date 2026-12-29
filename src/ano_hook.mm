@@ -1,11 +1,16 @@
-// ano_hook.mm — v43 — arm64e (A14 / iOS 18.5) __auth_stubs + __auth_got hook
-// Changes vs v42:
-//   1. VERIFY after every auth-slot write: ptrauth_auth_function vs ptrauth_strip.
-//      If verification fails, revert to the original slot value.
-//   2. When chained-fixups schema is missing, fall back to IA + blend(slot, 0)
-//      instead of skipping — this is the standard __auth_got ABI for `braa`.
-//   3. Use ptrauth_key_asib for key==1 (was mislabeled on some SDKs).
-//   4. Bind-wait, TPRO VM_PROT_COPY window, GPU-carveout guard retained.
+// ano_hook.mm — v44 — arm64e (A14 / iOS 18.5) __auth_stubs + __auth_got hook
+// Fix for vm=0 crash after login to lobby:
+//   GetReportData was returning a zeroed 4KB buffer. The game read a pointer
+//   field from it (= 0), then dereferenced that NULL pointer -> SIGKILL at vm=0.
+//   Now GetReportData returns NULL — the standard "no report available" signal.
+//   Callers are expected to handle NULL (SDK contract).
+//
+// All other behavior unchanged from v43:
+//   - IA key + blend(slot, diversity) signing for __auth_got
+//   - Verify-after-write via ptrauth_auth_function
+//   - TPRO VM_PROT_COPY write window
+//   - Bind-wait (skip zero slots)
+//   - GPU carveout guard
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -90,7 +95,7 @@ struct cf_starts_in_segment {
 
 struct auth_schema {
     bool     valid;
-    uint8_t  key;          // 0=IA, 1=IB, 2=DA, 3=DB
+    uint8_t  key;
     bool     addr_div;
     uint16_t diversity;
 };
@@ -225,16 +230,16 @@ static struct auth_schema get_auth_schema_from_fixups(
 }
 
 // ============================================================
-// ptrauth key mapping — v43
+// ptrauth key mapping
 // ============================================================
 #if HAVE_PTRAUTH
 static inline ptrauth_key key_for_schema(const struct auth_schema* sch) {
     if (!sch) return ptrauth_key_asia;
     switch (sch->key) {
-        case 0: return ptrauth_key_asia;                    // IA
-        case 1: return ptrauth_key_asib;                    // IB
-        case 2: return ptrauth_key_process_dependent_data;  // DA
-        case 3: return ptrauth_key_asia;                    // DB fallback
+        case 0: return ptrauth_key_asia;
+        case 1: return ptrauth_key_asib;
+        case 2: return ptrauth_key_process_dependent_data;
+        case 3: return ptrauth_key_asia;
         default: return ptrauth_key_asia;
     }
 }
@@ -251,7 +256,6 @@ static void* ptrauth_signer(void* raw_fn, uint64_t slot_va,
     return ptrauth_sign_unauthenticated(raw_fn, key, disc);
 }
 
-// Verify that `signed_ptr` authenticates cleanly back to the stripped value.
 static bool ptrauth_verify(void* signed_ptr, uint64_t slot_va,
                            const struct auth_schema* sch) {
     ptrauth_key key = key_for_schema(sch);
@@ -327,8 +331,18 @@ extern "C" int ano_fake_vm_read_overwrite(uint32_t task, uintptr_t addr, size_t 
 }
 extern "C" uint64_t ano_fake_return_zero(void) { return 0; }
 
-static uint8_t g_safe_report[4096] __attribute__((aligned(16))) = {0};
-extern "C" void* ano_fake_get_report_data(void* arg1) { (void)arg1; return g_safe_report; }
+// v44: GetReportData returns NULL — the SDK's "no report available" signal.
+// Returning a zeroed buffer caused callers to read NULL pointer fields from
+// it and dereference them -> SIGKILL at vm=0.
+extern "C" void* ano_fake_get_report_data(void* arg1) {
+    (void)arg1;
+    static std::atomic<int> g_get_report_n{0};
+    int n = g_get_report_n.fetch_add(1, std::memory_order_relaxed);
+    if (n < 16) {
+        HUDLog('I', "FAKE GetReportData#%d → NULL", n);
+    }
+    return NULL;
+}
 
 // ============================================================
 // Diagnostics / slot table
@@ -537,7 +551,7 @@ static struct stub_decode decode_stub(uint64_t stub_va, uint32_t stub_size) {
 }
 
 // ============================================================
-// PAC-safe GOT patch — v43: verify-after-write
+// PAC-safe GOT patch — v44
 // ============================================================
 static bool patch_got_slot(uint64_t got_slot_va, void* new_fn,
                            const struct auth_schema* sch) {
@@ -569,7 +583,6 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn,
             return false;
         }
 
-        // v43: VERIFY before writing.
         if (!ptrauth_verify(signed_ptr, got_slot_va, sch)) {
             HUDLog('E', "PAC_VERIFY_FAIL [got=0x%llx] key=%u div=%u addr=%u",
                    got_slot_va, sch->key, sch->diversity, sch->addr_div ? 1 : 0);
@@ -609,20 +622,17 @@ static bool patch_got_slot(uint64_t got_slot_va, void* new_fn,
 
     __atomic_store_n((uint64_t*)got_slot_va, store_val, __ATOMIC_RELEASE);
 
-    // v43: verify-after-write — read back and auth-check.
 #if HAVE_PTRAUTH
     if (sch && sch->valid) {
         uint64_t readback = 0;
         memcpy(&readback, (void*)got_slot_va, 8);
         if (readback != store_val) {
-            // Write didn't take — revert not needed (nothing changed).
             vm_prot_t restore = orig_prot;
             if (!(restore & VM_PROT_READ)) restore |= VM_PROT_READ;
             vm_protect(mach_task_self(), page_start, page_size, false, restore);
             return false;
         }
         if (!ptrauth_verify((void*)(uintptr_t)readback, got_slot_va, sch)) {
-            // Stored pointer fails verification — revert to original.
             __atomic_store_n((uint64_t*)got_slot_va, original_val, __ATOMIC_RELEASE);
             g_count_verify_fail.fetch_add(1);
             HUDLog('E', "POST_VERIFY_FAIL [got=0x%llx] reverted", got_slot_va);
@@ -1193,8 +1203,6 @@ static void install_one_slot(int i, int* out_state) {
     if (is_auth) {
         sch = get_auth_schema_from_fixups(info.hdr, info.slide, info.base_vmaddr, dec.got_va);
         if (!sch.valid) {
-            // v43: fall back to IA + blend(slot, 0) — the standard __auth_got ABI.
-            // Never skip, never guess a different key.
             sch = schema_default_ia();
             g_count_schema_miss.fetch_add(1);
             HUDLog('I', "SCHEMA_FALLBACK_IA [%s] stub=0x%llx got=0x%llx [%s]",
@@ -1228,8 +1236,8 @@ static void install_all(void) {
     CrashDiag_SetPhase("install_start");
     CrashDiag_InspectRuntimeHandlers("pre_patch");
     decrypt_known();
-    HUDLog('I', "runtime patch v43: %d known slots, polling...", g_slot_n);
-    diag_bc("INF", "install_all v43 start: %d slots", g_slot_n);
+    HUDLog('I', "runtime patch v44: %d known slots, polling...", g_slot_n);
+    diag_bc("INF", "install_all v44 start: %d slots", g_slot_n);
 
     int last_ok = -1, last_fail = -1, last_pend = -1;
     int final_ok = 0, final_fail = 0, final_pend = 0;
