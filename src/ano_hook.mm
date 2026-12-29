@@ -12,6 +12,7 @@
 //   3. Open the TPRO write window unconditionally before every store; vm_protect
 //      returning KERN_SUCCESS is not sufficient on TPRO-hardened __AUTH_CONST.
 //   4. vm_protect() / vm_region_64() only — no mach_vm.h.
+//   5. Forward-declare ptr_readable_safe before get_auth_schema_from_fixups.
 
 #import <Foundation/Foundation.h>
 #import "log_overlay.h"
@@ -59,6 +60,9 @@ static const uint64_t kGpuCarveoutEnd   = 0x7000000000ULL;
 static inline bool in_gpu_carveout(uint64_t addr) {
     return addr >= kGpuCarveoutStart && addr < kGpuCarveoutEnd;
 }
+
+// Forward declaration — defined further below, used by get_auth_schema_from_fixups.
+static bool ptr_readable_safe(const void* p, size_t len);
 
 // ============================================================
 // Chained-fixups structures (fixup-chains.h, defined locally)
@@ -254,24 +258,20 @@ static struct auth_schema probe_auth_schema(uint64_t slot_va) {
         ptrauth_key key = cands[i].key == 1
             ? ptrauth_key_process_independent_code
             : ptrauth_key_asia;
-        // First try diversity = 0 (covers the common case and the fallback
-        // when addrDiv is false).
-        for (uint16_t div = 0; div == 0; ) {
-            ptrauth_extra_data_t disc = cands[i].addr_div
-                ? ptrauth_blend_discriminator((void*)slot_va, div)
-                : (ptrauth_extra_data_t)div;
+        uint16_t div = 0;
+        ptrauth_extra_data_t disc = cands[i].addr_div
+            ? ptrauth_blend_discriminator((void*)slot_va, div)
+            : (ptrauth_extra_data_t)div;
 
-            void* raw  = ptrauth_strip((void*)(uintptr_t)cur, key);
-            void* auth = ptrauth_auth_function((void*)(uintptr_t)cur, key, disc);
+        void* raw  = ptrauth_strip((void*)(uintptr_t)cur, key);
+        void* auth = ptrauth_auth_function((void*)(uintptr_t)cur, key, disc);
 
-            if (auth == raw) {
-                out.valid = true;
-                out.key = cands[i].key;
-                out.addr_div = cands[i].addr_div;
-                out.diversity = div;
-                return out;
-            }
-            break; // only div=0 is probed
+        if (auth == raw) {
+            out.valid = true;
+            out.key = cands[i].key;
+            out.addr_div = cands[i].addr_div;
+            out.diversity = div;
+            return out;
         }
     }
 #endif
