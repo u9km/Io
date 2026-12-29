@@ -1,16 +1,115 @@
 #include "litehook.h"
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <mach-o/dyld_images.h>
 #include <mach-o/getsect.h>
 #include <mach/vm_prot.h>
+#include <libkern/OSCacheControl.h>
 #include <ptrauth.h>
 #include <dlfcn.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
 #include <unistd.h>
 #include <dispatch/dispatch.h>
+
+// Standard dyld_cache_format.h definitions (not included in public iOS SDKs)
+struct dyld_cache_header {
+    char        magic[16];
+    uint32_t    mappingOffset;
+    uint32_t    mappingCount;
+    uint32_t    imagesOffset;
+    uint32_t    imagesCount;
+    uint64_t    dyldBaseAddress;
+    uint64_t    codeSignatureOffset;
+    uint64_t    codeSignatureSize;
+    uint64_t    slideInfoOffsetUnused;
+    uint64_t    slideInfoSizeUnused;
+    uint64_t    localSymbolsOffset;
+    uint64_t    localSymbolsSize;
+    uint8_t     uuid[16];
+    uint64_t    cacheType;
+    uint32_t    branchPoolsOffset;
+    uint32_t    branchPoolsCount;
+    uint64_t    accelerateInfoAddr;
+    uint64_t    accelerateInfoSize;
+    uint64_t    imagesTextOffset;
+    uint64_t    imagesTextCount;
+    uint64_t    patchInfoAddr;
+    uint64_t    patchInfoSize;
+    uint64_t    otherImageGroupAddrUnused;
+    uint64_t    otherImageGroupSizeUnused;
+    uint64_t    progClosuresAddr;
+    uint64_t    progClosuresSize;
+    uint64_t    progClosuresTrieAddr;
+    uint64_t    progClosuresTrieSize;
+    uint32_t    platform;
+    uint32_t    formatVersion          : 8,
+                dylibsExpectedOnDisk   : 1,
+                simulator              : 1,
+                locallyBuiltCache      : 1,
+                builtFromChainedFixups : 1,
+                padding                : 20;
+    uint64_t    sharedRegionStart;
+    uint64_t    sharedRegionSize;
+    uint64_t    maxSlide;
+    uint64_t    dylibsImageArrayAddr;
+    uint64_t    dylibsImageArraySize;
+    uint64_t    dylibsTrieAddr;
+    uint64_t    dylibsTrieSize;
+    uint64_t    otherImageArrayAddr;
+    uint64_t    otherImageArraySize;
+    uint64_t    otherTrieAddr;
+    uint64_t    otherTrieSize;
+    uint32_t    mappingWithSlideOffset;
+    uint32_t    mappingWithSlideCount;
+    uint64_t    dylibsPBLStateArrayAddrUnused;
+    uint64_t    dylibsPBLSetAddr;
+    uint64_t    programsPBLSetPoolAddr;
+    uint64_t    programsPBLSetPoolSize;
+    uint64_t    programTrieAddr;
+    uint32_t    programTrieSize;
+    uint32_t    osVersion;
+    uint32_t    altPlatform;
+    uint32_t    altOsVersion;
+    uint64_t    swiftOptsOffset;
+    uint64_t    swiftOptsSize;
+    uint32_t    subCacheArrayOffset;
+    uint32_t    subCacheArrayCount;
+    uint8_t     symbolFileUUID[16];
+};
+
+struct dyld_cache_image_info {
+    uint64_t    address;
+    uint64_t    modTime;
+    uint64_t    inode;
+    uint32_t    pathFileOffset;
+    uint32_t    pad;
+};
+
+struct dyld_cache_local_symbols_info {
+    uint32_t    nlistOffset;
+    uint32_t    nlistCount;
+    uint32_t    stringsOffset;
+    uint32_t    stringsSize;
+    uint32_t    entriesOffset;
+    uint32_t    entriesCount;
+};
+
+struct dyld_cache_local_symbols_entry {
+    uint32_t    dylibOffset;
+    uint32_t    nlistStartIndex;
+    uint32_t    nlistCount;
+};
+
+struct dyld_cache_local_symbols_entry_64 {
+    uint64_t    dylibOffset;
+    uint32_t    nlistStartIndex;
+    uint32_t    nlistCount;
+};
 
 #if __arm64__
 #define _COMM_PAGE_START_ADDRESS (0x0000000FFFFFC000ULL)
@@ -57,7 +156,7 @@ void os_thread_self_restrict_tpro_to_ro(void) {
 
 size_t _lth_fstrlen(FILE *f) {
     size_t sz = 0;
-    uint32_t prev = ftell(f);
+    long prev = ftell(f);
     while (true) {
         char c = 0;
         if (fread(&c, sizeof(c), 1, f) != 1) break;
@@ -89,7 +188,7 @@ uint32_t _lth_arm64_gen_br(uint8_t x) {
     return base | rn;
 }
 
-__attribute__((noinline, naked)) volatile kern_return_t litehook_vm_protect(mach_port_name_t target, mach_vm_address_t address, mach_vm_size_t size, boolean_t set_maximum, vm_prot_t new_protection) {
+__attribute__((noinline, naked)) kern_return_t litehook_vm_protect(mach_port_name_t target, mach_vm_address_t address, mach_vm_size_t size, boolean_t set_maximum, vm_prot_t new_protection) {
     #ifdef __arm64__
     __asm("mov x16, #-14");
     __asm("svc 0x80");
@@ -162,7 +261,7 @@ const char *litehook_locate_dsc(void) {
             "_arm64e_x1", "_arm64e", "_arm64", "_armv7s", "_armv7",
         };
         char *rChar = &dscPath[strlen(dscPath)];
-        for (int i = 0; i < sizeof(suffixCandidates)/sizeof(*suffixCandidates); i++) {
+        for (size_t i = 0; i < sizeof(suffixCandidates)/sizeof(*suffixCandidates); i++) {
             *rChar = '\0';
             strlcat(dscPath, suffixCandidates[i], PATH_MAX);
             if (!access(dscPath, F_OK)) {
@@ -295,7 +394,7 @@ void *litehook_find_dsc_symbol(const char *imagePath, const char *symbolName) {
     int imageIndex = -1;
     struct dyld_cache_header mainHeader;
     if (fread(&mainHeader, sizeof(mainHeader), 1, mainDSC) != 1) goto end;
-    for (int i = 0; i < mainHeader.imagesCount; i++) {
+    for (uint32_t i = 0; i < mainHeader.imagesCount; i++) {
         struct dyld_cache_image_info imageInfo;
         fseek(mainDSC, mainHeader.imagesOffset + sizeof(imageInfo) * i, SEEK_SET);
         if (fread(&imageInfo, sizeof(imageInfo), 1, mainDSC) != 1) goto end;
@@ -303,7 +402,7 @@ void *litehook_find_dsc_symbol(const char *imagePath, const char *symbolName) {
         fseek(mainDSC, imageInfo.pathFileOffset, SEEK_SET);
         if (fread(path, PATH_MAX, 1, mainDSC) != 1) goto end;
         if (!strcmp(path, imagePath)) {
-            imageIndex = i;
+            imageIndex = (int)i;
             break;
         }
     }
@@ -312,16 +411,16 @@ void *litehook_find_dsc_symbol(const char *imagePath, const char *symbolName) {
     struct dyld_cache_local_symbols_info symbolInfo;
     fseek(symbolDSC, symbolHeader.localSymbolsOffset, SEEK_SET);
     if (fread(&symbolInfo, sizeof(symbolInfo), 1, symbolDSC) != 1) goto end;
-    if (imageIndex >= symbolInfo.entriesCount) goto end;
+    if (imageIndex < 0 || (uint32_t)imageIndex >= symbolInfo.entriesCount) goto end;
     struct dyld_cache_local_symbols_entry_64 entry;
     if (mainHeader.mappingOffset >= offsetof(struct dyld_cache_header, symbolFileUUID)) {
         // New shared cache, dyld_cache_local_symbols_entry_64
-        fseek(symbolDSC, symbolHeader.localSymbolsOffset + symbolInfo.entriesOffset + (sizeof(entry) * imageIndex), SEEK_SET);
+        fseek(symbolDSC, symbolHeader.localSymbolsOffset + symbolInfo.entriesOffset + (sizeof(entry) * (uint32_t)imageIndex), SEEK_SET);
         if (fread(&entry, sizeof(entry), 1, symbolDSC) != 1) goto end;
     } else {
         // Old shared cache, dyld_cache_local_symbols_entry struct
         struct dyld_cache_local_symbols_entry entryOld;
-        fseek(symbolDSC, symbolHeader.localSymbolsOffset + symbolInfo.entriesOffset + (sizeof(entryOld) * imageIndex), SEEK_SET);
+        fseek(symbolDSC, symbolHeader.localSymbolsOffset + symbolInfo.entriesOffset + (sizeof(entryOld) * (uint32_t)imageIndex), SEEK_SET);
         if (fread(&entryOld, sizeof(entryOld), 1, symbolDSC) != 1) goto end;
         // Convert dyld_cache_local_symbols_entry to dyld_cache_local_symbols_entry_64
         entry = (struct dyld_cache_local_symbols_entry_64) {
@@ -413,6 +512,7 @@ void _litehook_apply_global_rebind(const mach_header_u *mh, global_rebind *rebin
 }
 
 void _litehook_apply_global_rebinds(const mach_header_u *mh, intptr_t vmaddr_slide) {
+    (void)vmaddr_slide;
     if (!gRebinds || gRebindCount == 0) return;
     for (uint32_t i = 0; i < gRebindCount; i++) {
         // Apply all existing rebinds for newly loaded image
@@ -452,14 +552,14 @@ void litehook_rebind_symbol(const mach_header_u *targetHeader, void *replacee, v
     } else {
         const struct load_command *lc;
         lc = (const struct load_command *)((const uint8_t *)targetHeader + sizeof(mach_header_u));
-        for(int i = 0; i < targetHeader->ncmds; i++) {
+        for (uint32_t i = 0; i < targetHeader->ncmds; i++) {
             if (lc->cmd == LC_SEGMENT_U) {
                 segment_command_u *seg = (segment_command_u *)lc;
                 if (!strncmp(seg->segname, "__AUTH_CONST", sizeof(seg->segname)) ||
                     !strncmp(seg->segname, "__DATA_CONST", sizeof(seg->segname)) ||
                     !strncmp(seg->segname, "__DATA", sizeof(seg->segname))) {
                     section_u *sections = (void *)((uintptr_t)lc + sizeof(segment_command_u));
-                    for (int j = 0; j < seg->nsects; j++) {
+                    for (uint32_t j = 0; j < seg->nsects; j++) {
                         if ((sections[j].flags & SECTION_TYPE) == S_LAZY_SYMBOL_POINTERS ||
                             (sections[j].flags & SECTION_TYPE) == S_NON_LAZY_SYMBOL_POINTERS) {
                             _litehook_rebind_symbol_in_section(targetHeader, &sections[j], replacee, replacement);
