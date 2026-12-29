@@ -1,6 +1,6 @@
 # ============================================================
-# Makefile — AnoHook.dylib for iOS arm64 [v26 Pro Build System]
-# Builds: PatchNonJB + ano_hook + log_overlay + self_hide + crash_diagnostics + main
+# Makefile — AnoHook.dylib for iOS arm64 [v27 Pro Build System]
+# Builds: PatchNonJB + ano_hook + log_overlay + crash_diagnostics + litehook + main
 # Python Pipeline:
 #   tools/gen_offsets.py            -> src/enc_offsets.h            (required)
 #   tools/gen_st_offsets.py         -> src/enc_st_offsets.h         (required)
@@ -93,19 +93,20 @@ define log_step
 endef
 
 # ── Sources ─────────────────────────────────────────────────────
+# NOTE: litehook.c is plain C — handled by the .c rule below with CFLAGS_C.
 SRCS := src/PatchNonJB.mm \
         src/ano_hook.mm \
         src/log_overlay.mm \
         src/crash_diagnostics.mm \
+        src/litehook.c \
         src/main.mm
 
-OBJS := $(patsubst src/%.mm,$(OBJ_DIR)/%.o,$(SRCS))
+# Convert src/foo.mm -> $(OBJ_DIR)/foo.o AND src/foo.c -> $(OBJ_DIR)/foo.o
+OBJS := $(patsubst src/%.mm,$(OBJ_DIR)/%.o,\
+          $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SRCS)))
 DEPS := $(OBJS:.o=.d)
 
 # ── Optional anogs SDK offsets support ──────────────────────────
-# If tools/gen_anogs_sdk_offsets.py exists, Makefile will build
-# src/enc_anogs_sdk_offsets.h and add it as dependency of ano_hook.o.
-# If not present, v27 ano_hook.mm works fine without it.
 ifneq ($(wildcard tools/gen_anogs_sdk_offsets.py),)
   PY_ANOGS_OPT     := tools/gen_anogs_sdk_offsets.py
   ANOGS_OPT_HEADER := src/enc_anogs_sdk_offsets.h
@@ -127,24 +128,34 @@ endif
 ARC_FLAGS := $(if $(filter 1,$(ARC)),-fobjc-arc,)
 LTO_FLAGS := $(if $(filter 1,$(LTO)),-flto=thin,)
 
-CFLAGS := -target $(TARGET) \
-          -isysroot $(SDK) \
+# ---- Common flags (C + ObjC++ + C++) ----
+COMMON_FLAGS := -target $(TARGET) \
+                -isysroot $(SDK) \
+                -I$(SDK)/usr/include \
+                -Isrc \
+                $(OPT_FLAGS) \
+                $(LTO_FLAGS) \
+                -DANO_GIT_REV=\"$(GIT_REV)\" \
+                -fPIC \
+                -fvisibility=hidden \
+                -Wall -Wextra \
+                -Wno-unused-parameter \
+                -Wno-deprecated-declarations \
+                -Wno-format \
+                -MMD -MP
+
+# ---- Objective-C++ / C++ flags (.mm only) ----
+# WARNING: -std=c++17 is a HARD ERROR on .c files -> keep it OUT of CFLAGS_C
+CFLAGS := $(COMMON_FLAGS) \
           -F$(SDK)/System/Library/Frameworks \
-          -I$(SDK)/usr/include \
-          -Isrc \
-          $(OPT_FLAGS) \
           $(ARC_FLAGS) \
-          $(LTO_FLAGS) \
-          -DANO_GIT_REV=\"$(GIT_REV)\" \
-          -fPIC \
           -fno-exceptions -fno-rtti \
-          -fvisibility=hidden \
-          -Wall -Wextra \
-          -Wno-unused-parameter \
-          -Wno-deprecated-declarations \
-          -Wno-format \
-          -std=c++17 \
-          -MMD -MP
+          -std=c++17
+
+# ---- Plain C flags (.c only — litehook.c) ----
+# No -std=c++17, no -fno-exceptions/-fno-rtti (C++ only), no -fobjc-arc.
+CFLAGS_C := $(COMMON_FLAGS) \
+            -std=gnu11
 
 FRAMEWORKS := -framework Foundation \
               -framework UIKit \
@@ -175,7 +186,7 @@ ifeq ($(FORCE_OFFSETS),1)
 endif
 
 .PHONY: all release debug regen py-check analyze analyze-strict analyze-all \
-        inspect symbolicate compdb clean distclean help FORCE
+        inspect symbolicate compdb check-litehook clean distclean help FORCE
 
 # ── Primary Targets ─────────────────────────────────────────────
 all: $(OUT)
@@ -197,6 +208,12 @@ regen:
 	$(Q)rm -f src/enc_offsets.h src/enc_st_offsets.h $(ANOGS_OPT_HEADER)
 	$(Q)$(MAKE) --no-print-directory all
 
+# ── Litehook presence check (optional sanity) ───────────────────
+check-litehook:
+	@test -f src/litehook.c && test -f src/litehook.h || { \
+	  echo "ERROR: src/litehook.c and src/litehook.h must exist"; exit 1; }
+	@echo "  litehook.c / litehook.h present"
+
 # ── Python Offset Header Generation ─────────────────────────────
 src/enc_offsets.h: $(OFFSETS_DEPS)
 	@mkdir -p $(dir $@)
@@ -208,7 +225,6 @@ src/enc_st_offsets.h: $(ST_OFFSETS_DEPS)
 	$(call log_step,GEN,$(C_MAG),$@)
 	$(Q)$(PYTHON) tools/gen_st_offsets.py
 
-# Optional anogs SDK offsets — only generated when script exists
 ifneq ($(ANOGS_OPT_HEADER),)
 $(ANOGS_OPT_HEADER): $(ANOGS_DEPS)
 	@mkdir -p $(dir $@)
@@ -221,12 +237,21 @@ $(OBJ_DIR)/ano_hook.o: src/enc_offsets.h src/enc_st_offsets.h $(ANOGS_OPT_HEADER
 # log_overlay.mm requires ARC always, even if ARC=0 is passed
 $(OBJ_DIR)/log_overlay.o: EXTRA_CFLAGS := -fobjc-arc
 
-# ── Compile / Link / Symbols / Strip / Sign ─────────────────────
+# ── Compile Rules — .mm (ObjC++) ────────────────────────────────
+# Note: $(OBJ_DIR)/%.o: src/%.mm declared FIRST so .mm files match it;
+# .c files fall through to the .c rule (their .mm prerequisite does not exist).
 $(OBJ_DIR)/%.o: src/%.mm $(FLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	$(call log_step,CC,$(C_CYAN),$<)
 	$(Q)$(CC) $(CFLAGS) $(EXTRA_CFLAGS) -c $< -o $@
 
+# ── Compile Rules — .c (plain C: litehook) ──────────────────────
+$(OBJ_DIR)/%.o: src/%.c $(FLAGS_STAMP)
+	@mkdir -p $(dir $@)
+	$(call log_step,CC,$(C_CYAN),$< [C])
+	$(Q)$(CC) $(CFLAGS_C) -c $< -o $@
+
+# ── Link / Symbols / Strip / Sign ───────────────────────────────
 $(OUT): $(OBJS)
 	@mkdir -p $(dir $@) $(SYM_DIR)
 	$(call log_step,LD,$(C_CYAN),$@)
@@ -337,7 +362,7 @@ symbolicate:
 
 compdb:
 	$(call log_step,GEN,$(C_MAG),compile_commands.json)
-	$(Q)$(PYTHON) -c 'import json, os, shlex; cwd = os.getcwd(); srcs = shlex.split("""$(SRCS)"""); base = ["$(CC)"] + shlex.split("""$(CFLAGS)"""); db = [{"directory": cwd, "file": os.path.join(cwd, s), "arguments": base + (["-fobjc-arc"] if s.endswith("log_overlay.mm") else []) + ["-c", s, "-o", os.path.join("$(OBJ_DIR)", os.path.basename(s)[:-3] + ".o")]} for s in srcs]; f = open("compile_commands.json", "w", encoding="utf-8"); json.dump(db, f, indent=2); f.write("\n"); f.close()'
+	$(Q)$(PYTHON) -c 'import json, os, shlex; cwd = os.getcwd(); srcs = shlex.split("""$(SRCS)"""); base_mm = ["$(CC)"] + shlex.split("""$(CFLAGS)"""); base_c = ["$(CC)"] + shlex.split("""$(CFLAGS_C)"""); db = [{"directory": cwd, "file": os.path.join(cwd, s), "arguments": (base_c if s.endswith(".c") else base_mm + (["-fobjc-arc"] if s.endswith("log_overlay.mm") else [])) + ["-c", s, "-o", os.path.join("$(OBJ_DIR)", os.path.splitext(os.path.basename(s))[0] + ".o")]} for s in srcs]; f = open("compile_commands.json", "w", encoding="utf-8"); json.dump(db, f, indent=2); f.write("\n"); f.close()'
 
 # ── Cleanup & Help ──────────────────────────────────────────────
 clean:
@@ -349,11 +374,12 @@ distclean: clean
 	$(Q)rm -f src/enc_offsets.h src/enc_st_offsets.h $(ANOGS_OPT_HEADER) compile_commands.json
 
 help:
-	@printf "$(C_CYAN)AnoHook.dylib Build & Forensics Makefile [v26]$(C_RESET)\n"
+	@printf "$(C_CYAN)AnoHook.dylib Build & Forensics Makefile [v27]$(C_RESET)\n"
 	@printf "  make [all]             Build dylib (DEBUG=%s ARC=%s LTO=%s STRIP=%s SIGN=%s)\n" "$(DEBUG)" "$(ARC)" "$(LTO)" "$(STRIP)" "$(SIGN)"
 	@printf "  make release           Optimized ThinLTO + stripped + signed build (saves symbols)\n"
 	@printf "  make debug             Unoptimized -O0 -g build with DEBUG=1\n"
 	@printf "  make regen             Force regenerate all offset headers then build\n"
+	@printf "  make check-litehook    Verify src/litehook.c + src/litehook.h exist\n"
 	@printf "  make py-check          Syntax-check all Python tools (tools/*.py)\n"
 	@printf "  make analyze [LOG=..]  Analyze latest/specified anohook_*.jsonl -> build/reports/\n"
 	@printf "  make analyze-strict    High-sensitivity spike/stall forensics pass\n"
