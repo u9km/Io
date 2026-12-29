@@ -1,11 +1,16 @@
 #ifndef LITEHOOK_H
 #define LITEHOOK_H
 
+#include <mach/kern_return.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #ifdef __arm64__
 typedef struct mach_header_64 mach_header_u;
@@ -31,4 +36,8 @@ kern_return_t litehook_hook_function(void *source, void *target);
 #define LITEHOOK_REBIND_GLOBAL NULL
 void litehook_rebind_symbol(const mach_header_u *targetHeader, void *replacee, void *replacement, bool (*exceptionFilter)(const mach_header_u *header));
 
+#ifdef __cplusplus
+}
 #endif
+
+#endif /* LITEHOOK_H */
