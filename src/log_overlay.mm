@@ -1,4 +1,4 @@
-// log_overlay.mm — Quantum Glass Futuristic Telemetry & Forensics HUD [v26]
+// log_overlay.mm — Quantum Glass Futuristic Telemetry & Forensics HUD [v26.1]
 // Linked with: log_overlay.h / crash_diagnostics.h / crash_diagnostics.mm [v25/v26]
 // Compile with: -std=c++17 -fobjc-arc
 
@@ -34,6 +34,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,6 +42,23 @@
 #include <mutex>
 #include <string>
 #include <vector>
+
+// ============================================================================
+//  Linker Shim for @available() on ld64.lld without libclang_rt.ios.a
+//  يحل خطأ __isPlatformVersionAtLeast في log_overlay.mm و crash_diagnostics.mm معاً
+// ============================================================================
+
+extern "C" __attribute__((weak, visibility("hidden")))
+int32_t __isPlatformVersionAtLeast(uint32_t platform,
+                                   uint32_t major,
+                                   uint32_t minor,
+                                   uint32_t subminor) {
+    (void)platform;
+    NSOperatingSystemVersion cur = NSProcessInfo.processInfo.operatingSystemVersion;
+    if (cur.majorVersion != (NSInteger)major) return (cur.majorVersion > (NSInteger)major) ? 1 : 0;
+    if (cur.minorVersion != (NSInteger)minor) return (cur.minorVersion > (NSInteger)minor) ? 1 : 0;
+    return (cur.patchVersion >= (NSInteger)subminor) ? 1 : 0;
+}
 
 namespace {
 
@@ -103,31 +121,36 @@ static UIColor* theme_base(HUDThemeId tid, CGFloat alpha) {
     return [UIColor colorWithRed:t.br green:t.bg blue:t.bb alpha:alpha];
 }
 
-// Runtime-safe iOS 26 Liquid Glass (UIGlassEffect) with seamless fallback
+// Runtime-safe Liquid Glass (UIGlassEffect on iOS 26+) with zero @available overhead
 static UIVisualEffect* hud_make_glass_effect(UIColor* tintColor, BOOL interactive) {
-    if (@available(iOS 26.0, *)) {
-        Class glassCls = NSClassFromString(@"UIGlassEffect");
-        if (glassCls) {
-            id eff = [[glassCls alloc] init];
-            if (eff) {
-                SEL selTint = NSSelectorFromString(@"setTintColor:");
-                if (tintColor && [eff respondsToSelector:selTint]) {
-                    typedef void (*SetColFn)(id, SEL, UIColor*);
-                    ((SetColFn)[eff methodForSelector:selTint])(eff, selTint, tintColor);
-                }
-                SEL selInt = NSSelectorFromString(@"setInteractive:");
-                if ([eff respondsToSelector:selInt]) {
-                    typedef void (*SetBoolFn)(id, SEL, BOOL);
-                    ((SetBoolFn)[eff methodForSelector:selInt])(eff, selInt, interactive);
-                }
-                return (UIVisualEffect*)eff;
+    Class glassCls = NSClassFromString(@"UIGlassEffect");
+    if (glassCls) {
+        id eff = [[glassCls alloc] init];
+        if (eff) {
+            SEL selTint = NSSelectorFromString(@"setTintColor:");
+            if (tintColor && [eff respondsToSelector:selTint]) {
+                typedef void (*SetColFn)(id, SEL, UIColor*);
+                ((SetColFn)[eff methodForSelector:selTint])(eff, selTint, tintColor);
             }
+            SEL selInt = NSSelectorFromString(@"setInteractive:");
+            if ([eff respondsToSelector:selInt]) {
+                typedef void (*SetBoolFn)(id, SEL, BOOL);
+                ((SetBoolFn)[eff methodForSelector:selInt])(eff, selInt, interactive);
+            }
+            return (UIVisualEffect*)eff;
         }
     }
     if (@available(iOS 13.0, *)) {
         return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
     }
     return [UIBlurEffect effectWithStyle:UIBlurEffectStyleDark];
+}
+
+static void hud_set_btn_insets(UIButton* btn, UIEdgeInsets insets) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    btn.contentEdgeInsets = insets;
+#pragma clang diagnostic pop
 }
 
 static UIImage* hud_symbol(NSString* name, CGFloat ptSize) {
@@ -827,11 +850,11 @@ static BOOL is_ident_ch(unichar c) {
 
 // Fast linear-scan highlighter for [TAGS], 0xHEX, KEY=VAL, and VERDICT=
 static NSAttributedString* format_body_highlighted(const LogRecord& rec, HUDThemeId theme) {
-    static UIFont* s_reg  = nil;
-    static UIFont* s_bold = nil;
-    static UIColor* s_hexCol = nil;
-    static UIColor* s_keyCol = nil;
-    static UIColor* s_locCol = nil;
+    static UIFont* s_reg         = nil;
+    static UIFont* s_bold        = nil;
+    static UIColor* s_hexCol     = nil;
+    static UIColor* s_keyCol     = nil;
+    static UIColor* s_locCol     = nil;
     static UIColor* s_verdictCol = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -930,10 +953,10 @@ static NSAttributedString* format_meta_header(const LogRecord& rec, HUDThemeId t
     static UIColor* s_dup = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        s_reg = hud_mono_font(8.2, NO);
+        s_reg  = hud_mono_font(8.2, NO);
         s_bold = hud_mono_font(8.2, YES);
-        s_dim = [UIColor colorWithWhite:0.62 alpha:0.92];
-        s_dup = [UIColor colorWithRed:1.0 green:0.92 blue:0.45 alpha:1.0];
+        s_dim  = [UIColor colorWithWhite:0.62 alpha:0.92];
+        s_dup  = [UIColor colorWithRed:1.0 green:0.92 blue:0.45 alpha:1.0];
     });
 
     UIColor* lvlCol = hud_color_for_level(rec.level, rec.is_marker, theme);
@@ -947,9 +970,9 @@ static NSAttributedString* format_meta_header(const LogRecord& rec, HUDThemeId t
         NSForegroundColorAttributeName: lvlCol
     }]];
 
-    int h = (rec.repeat_count > 1) ? rec.last_hour : rec.hour;
+    int h  = (rec.repeat_count > 1) ? rec.last_hour : rec.hour;
     int mn = (rec.repeat_count > 1) ? rec.last_min  : rec.min;
-    int s = (rec.repeat_count > 1) ? rec.last_sec  : rec.sec;
+    int s  = (rec.repeat_count > 1) ? rec.last_sec  : rec.sec;
     int ms = (rec.repeat_count > 1) ? rec.last_ms   : rec.ms;
 
     NSString* ts = [NSString stringWithFormat:@"#%04llu · %02d:%02d:%02d.%03d · +%.2fs · Δ%.1fms  ",
@@ -1025,6 +1048,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
 @implementation HUDCyberOverlayView {
     CAGradientLayer* _scanLine;
     CAShapeLayer*    _bracketsLayer;
+    CGFloat          _lastScanHeight;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -1033,6 +1057,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
         self.backgroundColor = [UIColor clearColor];
         self.opaque = NO;
         _accentColor = theme_accent(HUDThemeCyber, 1.0);
+        _lastScanHeight = 0.0;
 
         _bracketsLayer = [CAShapeLayer layer];
         _bracketsLayer.fillColor = UIColor.clearColor.CGColor;
@@ -1047,7 +1072,6 @@ static NSString* format_record_plain(const LogRecord& rec) {
         [self.layer addSublayer:_scanLine];
 
         [self applyColors];
-        [self startScanAnimation];
     }
     return self;
 }
@@ -1072,11 +1096,15 @@ static NSString* format_record_plain(const LogRecord& rec) {
     ];
 }
 
-- (void)startScanAnimation {
+- (void)startScanAnimationForHeight:(CGFloat)h {
+    if (std::fabs(h - _lastScanHeight) < 2.0 && [_scanLine animationForKey:@"holoScan"] != nil) {
+        return;
+    }
+    _lastScanHeight = h;
     [_scanLine removeAnimationForKey:@"holoScan"];
     CABasicAnimation* anim = [CABasicAnimation animationWithKeyPath:@"position.y"];
     anim.fromValue = @(0.0);
-    anim.toValue   = @(MAX(120.0, CGRectGetHeight(self.bounds)));
+    anim.toValue   = @(MAX(120.0, h));
     anim.duration  = 5.5;
     anim.repeatCount = HUGE_VALF;
     anim.removedOnCompletion = NO;
@@ -1119,7 +1147,8 @@ static NSString* format_record_plain(const LogRecord& rec) {
     _bracketsLayer.frame = b;
     _bracketsLayer.path = p.CGPath;
     _scanLine.frame = CGRectMake(0, 0, w, 1.5);
-    [self startScanAnimation];
+    [self startScanAnimationForHeight:h];
+    [self setNeedsDisplay];
 }
 
 - (void)drawRect:(CGRect)rect {
@@ -1264,7 +1293,6 @@ static NSString* format_record_plain(const LogRecord& rec) {
     if (!ctx) return;
     CGFloat w = rect.size.width, h = rect.size.height;
 
-    // Subtle horizontal telemetry guide lines
     CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0 alpha:0.06].CGColor);
     CGContextSetLineWidth(ctx, 0.5);
     CGContextMoveToPoint(ctx, 0, h * 0.5);
@@ -1285,7 +1313,6 @@ static NSString* format_record_plain(const LogRecord& rec) {
 
     CGFloat stepX = w / (CGFloat)(kSparkSamples - 1);
 
-    // Frame jank spikes
     for (size_t i = 0; i < _count; ++i) {
         float fm = _frameMs[(start + i) % kSparkSamples];
         if (fm < 22.0f) continue;
@@ -1323,7 +1350,6 @@ static NSString* format_record_plain(const LogRecord& rec) {
     [fillPath addLineToPoint:CGPointMake(lastPt.x, h)];
     [fillPath closePath];
 
-    // Translucent gradient under curve
     CGContextSaveGState(ctx);
     [fillPath addClip];
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
@@ -1337,7 +1363,6 @@ static NSString* format_record_plain(const LogRecord& rec) {
     CGColorSpaceRelease(cs);
     CGContextRestoreGState(ctx);
 
-    // Glowing neon line + active head dot
     CGContextSaveGState(ctx);
     CGContextSetShadowWithColor(ctx, CGSizeZero, 4.0, [_accentColor colorWithAlphaComponent:0.85].CGColor);
     linePath.lineWidth = 1.5;
@@ -1433,15 +1458,24 @@ static NSString* format_record_plain(const LogRecord& rec) {
 }
 @end
 
-// Holographic Log Card Cell (Card Mode + Compact Matrix Mode)
+// Holographic Log Card Cell (True Card Mode + Compact Matrix Mode)
 @interface HUDLogCardCell : UITableViewCell
 @property (nonatomic, strong) UIView*  cardView;
 @property (nonatomic, strong) UIView*  stripeView;
 @property (nonatomic, strong) UILabel* metaLabel;
 @property (nonatomic, strong) UILabel* bodyLabel;
+- (void)setCompactMode:(BOOL)compact;
 @end
 
-@implementation HUDLogCardCell
+@implementation HUDLogCardCell {
+    NSLayoutConstraint* _cardTop;
+    NSLayoutConstraint* _cardBottom;
+    NSLayoutConstraint* _bodyToMeta;
+    NSLayoutConstraint* _bodyToTop;
+    NSLayoutConstraint* _bodyBottom;
+    BOOL                _isCompact;
+}
+
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString*)reuseIdentifier {
     if ((self = [super initWithStyle:style reuseIdentifier:reuseIdentifier])) {
         self.backgroundColor = [UIColor clearColor];
@@ -1471,9 +1505,15 @@ static NSString* format_record_plain(const LogRecord& rec) {
         _bodyLabel.lineBreakMode = NSLineBreakByCharWrapping;
         [_cardView addSubview:_bodyLabel];
 
+        _cardTop    = [_cardView.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:2.0];
+        _cardBottom = [_cardView.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-2.0];
+        _bodyToMeta = [_bodyLabel.topAnchor constraintEqualToAnchor:_metaLabel.bottomAnchor constant:2.0];
+        _bodyToTop  = [_bodyLabel.topAnchor constraintEqualToAnchor:_cardView.topAnchor constant:1.5];
+        _bodyBottom = [_bodyLabel.bottomAnchor constraintEqualToAnchor:_cardView.bottomAnchor constant:-4.0];
+
         [NSLayoutConstraint activateConstraints:@[
-            [_cardView.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:2.0],
-            [_cardView.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-2.0],
+            _cardTop,
+            _cardBottom,
             [_cardView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:6.0],
             [_cardView.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-6.0],
 
@@ -1486,13 +1526,35 @@ static NSString* format_record_plain(const LogRecord& rec) {
             [_metaLabel.leadingAnchor constraintEqualToAnchor:_stripeView.trailingAnchor constant:6.0],
             [_metaLabel.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor constant:-6.0],
 
-            [_bodyLabel.topAnchor constraintEqualToAnchor:_metaLabel.bottomAnchor constant:2.0],
-            [_bodyLabel.bottomAnchor constraintEqualToAnchor:_cardView.bottomAnchor constant:-4.0],
+            _bodyToMeta,
+            _bodyBottom,
             [_bodyLabel.leadingAnchor constraintEqualToAnchor:_stripeView.trailingAnchor constant:6.0],
             [_bodyLabel.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor constant:-6.0],
         ]];
+        _isCompact = NO;
     }
     return self;
+}
+
+- (void)setCompactMode:(BOOL)compact {
+    if (_isCompact == compact) return;
+    _isCompact = compact;
+    _metaLabel.hidden = compact;
+    if (compact) {
+        _bodyToMeta.active = NO;
+        _bodyToTop.active  = YES;
+        _cardTop.constant    = 0.5;
+        _cardBottom.constant = -0.5;
+        _bodyBottom.constant = -1.5;
+        _cardView.layer.cornerRadius = 3.0;
+    } else {
+        _bodyToTop.active  = NO;
+        _bodyToMeta.active = YES;
+        _cardTop.constant    = 2.0;
+        _cardBottom.constant = -2.0;
+        _bodyBottom.constant = -4.0;
+        _cardView.layer.cornerRadius = 7.0;
+    }
 }
 @end
 
@@ -1661,9 +1723,9 @@ static NSString* format_record_plain(const LogRecord& rec) {
     btn.titleLabel.font = hud_mono_font(fs, YES);
 
     UIImage* icon = sym ? hud_symbol(sym, fs + 1.5) : nil;
-    if (icon && (!title || title.length == 0)) {
+    if (icon) {
         [btn setImage:icon forState:UIControlStateNormal];
-    } else {
+    } else if (title) {
         [btn setTitle:title forState:UIControlStateNormal];
     }
     [btn addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
@@ -1674,7 +1736,6 @@ static NSString* format_record_plain(const LogRecord& rec) {
 - (void)setupViews {
     NSMutableArray<UIButton*>* tbtns = [NSMutableArray array];
 
-    // Main floating chassis
     UIView* container = [[UIView alloc] initWithFrame:CGRectMake(8, 48, kDefaultWidth, kDefaultHeight)];
     container.backgroundColor = [UIColor clearColor];
     container.layer.cornerRadius = 16.0;
@@ -1691,7 +1752,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
     [container addSubview:glass];
     self.glassBg = glass;
 
-    // Layer 1: Dark obsidian contrast veil (user controls alpha)
+    // Layer 1: Dark obsidian contrast veil
     UIView* veil = [[UIView alloc] init];
     veil.translatesAutoresizingMaskIntoConstraints = NO;
     veil.userInteractionEnabled = NO;
@@ -1731,16 +1792,16 @@ static NSString* format_record_plain(const LogRecord& rec) {
     title.translatesAutoresizingMaskIntoConstraints = NO;
     title.text = @"QUANTUM HUD v26";
     title.textColor = [UIColor colorWithWhite:0.96 alpha:1.0];
-    title.font = hud_mono_font(9.2, YES);
+    title.font = hud_mono_font(9.0, YES);
     title.adjustsFontSizeToFitWidth = YES;
-    title.minimumScaleFactor = 0.65;
+    title.minimumScaleFactor = 0.62;
     [header addSubview:title];
     self.titleLabel = title;
 
-    UIButton* themeBtn = [self makeCyberBtn:@"THM" symbol:nil action:@selector(onCycleTheme) width:32.0 fontSize:8.2];
-    UIButton* alphaBtn = [self makeCyberBtn:@"α"   symbol:nil action:@selector(onCycleAlpha) width:24.0 fontSize:10.0];
-    UIButton* diagBtn  = [self makeCyberBtn:@"DIAG" symbol:nil action:@selector(onToggleDiag) width:38.0 fontSize:8.2];
-    UIButton* minBtn   = [self makeCyberBtn:@"—" symbol:@"minus" action:@selector(onMinimize) width:26.0 fontSize:9.5];
+    UIButton* themeBtn = [self makeCyberBtn:@"THM"  symbol:nil      action:@selector(onCycleTheme) width:32.0 fontSize:8.2];
+    UIButton* alphaBtn = [self makeCyberBtn:@"α"    symbol:nil      action:@selector(onCycleAlpha) width:24.0 fontSize:10.0];
+    UIButton* diagBtn  = [self makeCyberBtn:@"DIAG" symbol:nil      action:@selector(onToggleDiag) width:38.0 fontSize:8.2];
+    UIButton* minBtn   = [self makeCyberBtn:@"—"    symbol:@"minus" action:@selector(onMinimize)   width:26.0 fontSize:9.5];
     self.themeBtn      = themeBtn;
     self.diagToggleBtn = diagBtn;
     [tbtns addObjectsFromArray:@[themeBtn, alphaBtn, diagBtn, minBtn]];
@@ -1749,7 +1810,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
     [header addSubview:diagBtn];
     [header addSubview:minBtn];
 
-    // 2) Spacecraft Telemetry Deck (FPS Radial + CPU Radial + Area Sparkline + Stats)
+    // 2) Spacecraft Telemetry Deck
     UIView* deck = [[UIView alloc] init];
     deck.translatesAutoresizingMaskIntoConstraints = NO;
     deck.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.22];
@@ -1800,7 +1861,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
                                    symbol:nil action:@selector(onChipTapped:) width:0 fontSize:8.2];
         cb.tag = i;
         cb.layer.cornerRadius = 10.0;
-        cb.contentEdgeInsets = UIEdgeInsetsMake(0, 8.5, 0, 8.5);
+        hud_set_btn_insets(cb, UIEdgeInsetsMake(0, 8.5, 0, 8.5));
         [cb.heightAnchor constraintEqualToConstant:20.0].active = YES;
         [chipStack addArrangedSubview:cb];
         [cbtns addObject:cb];
@@ -1833,11 +1894,11 @@ static NSString* format_record_plain(const LogRecord& rec) {
     [toolbar addSubview:search];
     self.searchField = search;
 
-    UIButton* viewBtn = [self makeCyberBtn:@"CRD" symbol:nil action:@selector(onToggleDensity) width:0 fontSize:8.0];
-    UIButton* clrBtn  = [self makeCyberBtn:@"CLR" symbol:@"trash" action:@selector(onClear) width:0 fontSize:8.2];
-    UIButton* cpyBtn  = [self makeCyberBtn:@"CPY" symbol:@"doc.on.doc" action:@selector(onCopy) width:0 fontSize:8.2];
-    UIButton* expBtn  = [self makeCyberBtn:@"EXP" symbol:@"square.and.arrow.up" action:@selector(onExport) width:0 fontSize:8.2];
-    UIButton* pauBtn  = [self makeCyberBtn:@"⏸"  symbol:@"pause.fill" action:@selector(onPause) width:0 fontSize:8.5];
+    UIButton* viewBtn = [self makeCyberBtn:@"CRD" symbol:nil                  action:@selector(onToggleDensity) width:0 fontSize:8.0];
+    UIButton* clrBtn  = [self makeCyberBtn:@"CLR" symbol:@"trash"             action:@selector(onClear)         width:0 fontSize:8.2];
+    UIButton* cpyBtn  = [self makeCyberBtn:@"CPY" symbol:@"doc.on.doc"        action:@selector(onCopy)          width:0 fontSize:8.2];
+    UIButton* expBtn  = [self makeCyberBtn:@"EXP" symbol:@"square.and.arrow.up" action:@selector(onExport)      width:0 fontSize:8.2];
+    UIButton* pauBtn  = [self makeCyberBtn:@"⏸"   symbol:@"pause.fill"        action:@selector(onPause)         width:0 fontSize:8.5];
     self.viewModeBtn = viewBtn;
     self.exportBtn   = expBtn;
     self.pauseBtn    = pauBtn;
@@ -1868,7 +1929,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
     auto addDiagBtn = ^UIButton*(NSString* t, SEL sel, UIColor* borderCol) {
         UIButton* b = [self makeCyberBtn:t symbol:nil action:sel width:0 fontSize:8.2];
         b.layer.cornerRadius = 8.0;
-        b.contentEdgeInsets = UIEdgeInsetsMake(0, 8, 0, 8);
+        hud_set_btn_insets(b, UIEdgeInsetsMake(0, 8, 0, 8));
         b.layer.borderColor = borderCol.CGColor;
         [b setTitleColor:borderCol forState:UIControlStateNormal];
         [b.heightAnchor constraintEqualToConstant:21.0].active = YES;
@@ -1914,7 +1975,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
 
     // 7) Jump-to-Live Capsule
     UIButton* jumpBtn = [self makeCyberBtn:@"↓ LIVE" symbol:nil action:@selector(onJumpBottom) width:0 fontSize:8.8];
-    jumpBtn.contentEdgeInsets = UIEdgeInsetsMake(0, 10, 0, 10);
+    hud_set_btn_insets(jumpBtn, UIEdgeInsetsMake(0, 10, 0, 10));
     jumpBtn.layer.cornerRadius = 12.0;
     jumpBtn.hidden = YES;
     [container addSubview:jumpBtn];
@@ -1949,7 +2010,6 @@ static NSString* format_record_plain(const LogRecord& rec) {
     self.diagHeightConstraint = [diagDrawer.heightAnchor constraintEqualToConstant:0.0];
 
     [NSLayoutConstraint activateConstraints:@[
-        // Background layers
         [glass.topAnchor constraintEqualToAnchor:container.topAnchor],
         [glass.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
         [glass.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
@@ -2121,6 +2181,9 @@ static NSString* format_record_plain(const LogRecord& rec) {
         b.tintColor = [UIColor colorWithWhite:0.92 alpha:1.0];
         [b setTitleColor:[UIColor colorWithWhite:0.92 alpha:1.0] forState:UIControlStateNormal];
     }
+    self.diagToggleBtn.backgroundColor = self.diagExpanded
+        ? [acc colorWithAlphaComponent:0.28]
+        : [UIColor colorWithWhite:1.0 alpha:0.07];
     self.jumpBtn.backgroundColor = [acc colorWithAlphaComponent:0.24];
     self.jumpBtn.layer.borderColor = acc.CGColor;
 
@@ -2297,9 +2360,10 @@ static NSString* format_record_plain(const LogRecord& rec) {
     }
 
     self.titleLabel.text = [NSString stringWithFormat:
-        @"#%llu(%zu) E:%llu W:%llu H:%llu%@",
+        @"#%llu(%zu) O:%llu W:%llu E:%llu H:%llu%@",
         (unsigned long long)total, _visible.size(),
-        (unsigned long long)err, (unsigned long long)wrn, (unsigned long long)hok,
+        (unsigned long long)ok, (unsigned long long)wrn,
+        (unsigned long long)err, (unsigned long long)hok,
         dup > 0 ? [NSString stringWithFormat:@" ~%llu", (unsigned long long)dup] : @""];
 
     if (err > 0) {
@@ -2397,6 +2461,8 @@ static NSString* format_record_plain(const LogRecord& rec) {
 
 - (UITableViewCell*)tableView:(UITableView*)tableView cellForRowAtIndexPath:(NSIndexPath*)indexPath {
     HUDLogCardCell* cell = [tableView dequeueReusableCellWithIdentifier:@"HUDLogCardCell" forIndexPath:indexPath];
+    [cell setCompactMode:self.compactMatrixMode];
+
     if (indexPath.row >= 0 && (size_t)indexPath.row < _visible.size()) {
         const LogRecord& rec = _visible[(size_t)indexPath.row];
         UIColor* lvlCol = hud_color_for_level(rec.level, rec.is_marker, self.themeId);
@@ -2410,8 +2476,12 @@ static NSString* format_record_plain(const LogRecord& rec) {
             cell.metaLabel.attributedText = nil;
 
             NSMutableAttributedString* compact = [[NSMutableAttributedString alloc] init];
-            NSString* pre = [NSString stringWithFormat:@"%02d:%02d:%02d [%s] ",
-                             rec.hour, rec.min, rec.sec, tag_trimmed(rec.level)];
+            int h  = (rec.repeat_count > 1) ? rec.last_hour : rec.hour;
+            int mn = (rec.repeat_count > 1) ? rec.last_min  : rec.min;
+            int s  = (rec.repeat_count > 1) ? rec.last_sec  : rec.sec;
+            NSString* pre = (rec.repeat_count > 1)
+                ? [NSString stringWithFormat:@"%02d:%02d:%02d [%s]×%u ", h, mn, s, tag_trimmed(rec.level), rec.repeat_count]
+                : [NSString stringWithFormat:@"%02d:%02d:%02d [%s] ", h, mn, s, tag_trimmed(rec.level)];
             [compact appendAttributedString:[[NSAttributedString alloc] initWithString:pre attributes:@{
                 NSFontAttributeName: hud_mono_font(8.6, YES),
                 NSForegroundColorAttributeName: lvlCol
@@ -2431,6 +2501,11 @@ static NSString* format_record_plain(const LogRecord& rec) {
             cell.metaLabel.attributedText = format_meta_header(rec, self.themeId);
             cell.bodyLabel.attributedText = format_body_highlighted(rec, self.themeId);
         }
+    } else {
+        cell.stripeView.backgroundColor = [UIColor clearColor];
+        cell.cardView.backgroundColor   = [UIColor clearColor];
+        cell.metaLabel.attributedText   = nil;
+        cell.bodyLabel.attributedText   = nil;
     }
     return cell;
 }
@@ -2619,7 +2694,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
     self.diagExpanded = !self.diagExpanded;
     self.diagHeightConstraint.constant = self.diagExpanded ? kDiagDrawerHeight : 0.0;
     self.diagToggleBtn.backgroundColor = self.diagExpanded
-        ? [theme_accent(self.themeId, 0.28) colorWithAlphaComponent:0.28]
+        ? theme_accent(self.themeId, 0.28)
         : [UIColor colorWithWhite:1.0 alpha:0.07];
     [UIView animateWithDuration:0.24 delay:0 usingSpringWithDamping:0.84 initialSpringVelocity:0.5 options:0 animations:^{
         [self.container layoutIfNeeded];
@@ -2667,7 +2742,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
     NSMutableString* dump = [[NSMutableString alloc] init];
     std::string model = device_model_string();
     NSString* osVer = NSProcessInfo.processInfo.operatingSystemVersionString ?: @"iOS";
-    [dump appendFormat:@"# Quantum HUD v26 | model=%s | os=%@ | pid=%d | mem=%.1fMB | avail=%.1fMB | threads=%u\n",
+    [dump appendFormat:@"# Quantum HUD v26.1 | model=%s | os=%@ | pid=%d | mem=%.1fMB | avail=%.1fMB | threads=%u\n",
      model.c_str(), osVer, (int)getpid(), _lastSnap.mem_mb, _lastSnap.avail_mb, _lastSnap.thread_count];
     for (const auto& rec : _visible) [dump appendString:format_record_plain(rec)];
     [self shareText:dump filename:[NSString stringWithFormat:@"anohook_%lld.log", (long long)time(NULL)]];
@@ -2680,7 +2755,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
     NSString* osVer = NSProcessInfo.processInfo.operatingSystemVersionString ?: @"iOS";
     char hdr[320];
     std::snprintf(hdr, sizeof(hdr),
-                  "{\"type\":\"session\",\"hud\":\"quantum_v26\",\"device\":\"%s\",\"pid\":%d,"
+                  "{\"type\":\"session\",\"hud\":\"quantum_v26_1\",\"device\":\"%s\",\"pid\":%d,"
                   "\"mem_mb\":%.1f,\"avail_mb\":%.1f,\"threads\":%u,\"count\":%zu,\"os\":",
                   model.c_str(), (int)getpid(), _lastSnap.mem_mb, _lastSnap.avail_mb, _lastSnap.thread_count, _visible.size());
     out.append(hdr);
@@ -2891,8 +2966,11 @@ static void try_build_overlay_on_main(void) {
         }
     }
     if (!win) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         if (app.windows.count == 0 && !app.delegate) return;
         win = [[HUDPassthroughWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+#pragma clang diagnostic pop
     }
 
     HUDRootViewController* vc = [[HUDRootViewController alloc] init];
