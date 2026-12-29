@@ -1,4 +1,4 @@
-// log_overlay.mm — Quantum Glass Futuristic Telemetry & Forensics HUD [v26.1]
+// log_overlay.mm — Quantum Glass Futuristic Telemetry & Forensics HUD [v27.0]
 // Linked with: log_overlay.h / crash_diagnostics.h / crash_diagnostics.mm [v25/v26]
 // Compile with: -std=c++17 -fobjc-arc
 
@@ -39,8 +39,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 // ============================================================================
@@ -78,7 +80,9 @@ static constexpr CGFloat  kChipBarHeight     = 28.0;
 static constexpr CGFloat  kToolbarHeight     = 32.0;
 static constexpr CGFloat  kDiagDrawerHeight  = 30.0;
 static constexpr CGFloat  kOrbSize           = 54.0;
-static constexpr uint64_t kFlushIntervalNs   = 65ULL * 1000000ULL;
+static constexpr uint64_t kFlushIntervalNs   = 200ULL * 1000000ULL;
+static constexpr NSUInteger kMaxCellChars    = 600;   // حد العرض داخل الخلية فقط
+static constexpr NSUInteger kMaxRegexChars   = 2048;  // حد البحث بـ regex لكل سجل
 
 // ============================================================================
 //  Futuristic Theme Engine (Cyber Cyan / Matrix / Solar / Crimson)
@@ -168,6 +172,10 @@ static void hud_haptic(UIImpactFeedbackStyle style) {
     [g impactOccurred];
 }
 
+static void hud_smooth(CALayer* layer) {
+    if (@available(iOS 13.0, *)) layer.cornerCurve = kCACornerCurveContinuous;
+}
+
 // ============================================================================
 //  Channels, Query DSL & Log Record
 // ============================================================================
@@ -242,6 +250,8 @@ struct LogRecord {
         return {};
     }
 };
+
+using RecordPtr = std::shared_ptr<const LogRecord>;
 
 struct TelemetrySnapshot {
     double   mem_mb       = 0.0;
@@ -574,7 +584,7 @@ static NSString* safe_nsstring(const std::string& s) {
 
 struct LogEngine {
     std::mutex            mtx;
-    std::deque<LogRecord> ring;
+    std::deque<RecordPtr> ring;
     uint64_t              seq         = 0;
     uint64_t              cnt_ok      = 0;
     uint64_t              cnt_wrn     = 0;
@@ -668,18 +678,21 @@ static void append_record_internal(int level, const char* file, int line,
 
         bool coalesced = false;
         if (!is_marker && eng.coalesce_on.load(std::memory_order_relaxed) && !eng.ring.empty()) {
-            LogRecord& back = eng.ring.back();
+            const LogRecord& back = *eng.ring.back();
             double since_prev = (now_mono.tv_sec - back.last_seen_mono.tv_sec) +
                                 (now_mono.tv_nsec - back.last_seen_mono.tv_nsec) / 1e9;
             if (!back.is_marker && since_prev >= 0.0 && since_prev <= kCoalesceWindowSec &&
                 back.level == level && back.thread_tag == tbuf &&
                 back.func_name == func_str && back.body == body_str) {
-                back.repeat_count++;
-                back.last_hour = tm_now.tm_hour; back.last_min = tm_now.tm_min;
-                back.last_sec  = tm_now.tm_sec;  back.last_ms  = (int)(tv.tv_usec / 1000);
-                back.last_seen_mono = now_mono;
-                back.elapsed_s = elapsed_s; back.delta_ms = delta_ms;
-                repeat_val = back.repeat_count; emitted_seq = back.seq;
+                // copy-on-write: اللقطة التي تقرأها الواجهة لا تتغير
+                auto upd = std::make_shared<LogRecord>(back);
+                upd->repeat_count++;
+                upd->last_hour = tm_now.tm_hour; upd->last_min = tm_now.tm_min;
+                upd->last_sec  = tm_now.tm_sec;  upd->last_ms  = (int)(tv.tv_usec / 1000);
+                upd->last_seen_mono = now_mono;
+                upd->elapsed_s = elapsed_s; upd->delta_ms = delta_ms;
+                repeat_val = upd->repeat_count; emitted_seq = upd->seq;
+                eng.ring.back() = std::move(upd);
                 eng.cnt_dropped_dup++; eng.generation++;
                 coalesced = true;
                 forward_bc = should_forward_repeat_breadcrumb(repeat_val);
@@ -705,7 +718,7 @@ static void append_record_internal(int level, const char* file, int line,
             else if (level == HUD_LEVEL_ERR) eng.cnt_err++;
             else if (level == HUD_LEVEL_HOK) eng.cnt_hok++;
 
-            eng.ring.push_back(std::move(rec));
+            eng.ring.push_back(std::make_shared<const LogRecord>(std::move(rec)));
             while (eng.ring.size() > kMaxEntries) eng.ring.pop_front();
             eng.generation++;
         }
@@ -820,12 +833,12 @@ void HUDLogBacktrace(int level, const char* label, int max_frames) {
 // ============================================================================
 
 static UIFont* hud_mono_font(CGFloat size, BOOL bold) {
-    if (bold) {
-        return [UIFont fontWithName:@"Menlo-Bold" size:size]
-               ?: [UIFont monospacedSystemFontOfSize:size weight:UIFontWeightBold];
+    if (@available(iOS 13.0, *)) {
+        return [UIFont monospacedSystemFontOfSize:size
+                                           weight:(bold ? UIFontWeightBold : UIFontWeightRegular)];
     }
-    return [UIFont fontWithName:@"Menlo" size:size]
-           ?: [UIFont monospacedSystemFontOfSize:size weight:UIFontWeightRegular];
+    return [UIFont fontWithName:(bold ? @"Menlo-Bold" : @"Menlo") size:size]
+           ?: [UIFont systemFontOfSize:size];
 }
 
 static UIColor* hud_color_for_level(int level, bool is_marker, HUDThemeId theme) {
@@ -849,7 +862,7 @@ static BOOL is_ident_ch(unichar c) {
 }
 
 // Fast linear-scan highlighter for [TAGS], 0xHEX, KEY=VAL, and VERDICT=
-static NSAttributedString* format_body_highlighted(const LogRecord& rec, HUDThemeId theme) {
+static NSAttributedString* format_body_highlighted(const LogRecord& rec, HUDThemeId theme, NSUInteger maxChars) {
     static UIFont* s_reg         = nil;
     static UIFont* s_bold        = nil;
     static UIColor* s_hexCol     = nil;
@@ -881,6 +894,10 @@ static NSAttributedString* format_body_highlighted(const LogRecord& rec, HUDThem
     }
 
     NSString* bodyNS = safe_nsstring(rec.body);
+    if (bodyNS.length > maxChars) {
+        NSRange keep = [bodyNS rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, maxChars)];
+        bodyNS = [[bodyNS substringWithRange:keep] stringByAppendingString:@" … (اضغط للتوسيع)"];
+    }
     NSMutableAttributedString* attr = [[NSMutableAttributedString alloc] initWithString:bodyNS attributes:@{
         NSFontAttributeName: rec.is_marker ? s_bold : s_reg,
         NSForegroundColorAttributeName: baseCol
@@ -1097,6 +1114,8 @@ static NSString* format_record_plain(const LogRecord& rec) {
 }
 
 - (void)startScanAnimationForHeight:(CGFloat)h {
+    _scanLine.hidden = UIAccessibilityIsReduceMotionEnabled();
+    if (_scanLine.hidden) return;
     if (std::fabs(h - _lastScanHeight) < 2.0 && [_scanLine animationForKey:@"holoScan"] != nil) {
         return;
     }
@@ -1435,7 +1454,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
         spin.duration  = 11.0;
         spin.repeatCount = HUGE_VALF;
         spin.removedOnCompletion = NO;
-        [_outerRing addAnimation:spin forKey:@"orbSpin"];
+        if (!UIAccessibilityIsReduceMotionEnabled()) [_outerRing addAnimation:spin forKey:@"orbSpin"];
     }
     return self;
 }
@@ -1486,6 +1505,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
         _cardView.translatesAutoresizingMaskIntoConstraints = NO;
         _cardView.layer.cornerRadius = 7.0;
         _cardView.layer.masksToBounds = YES;
+        hud_smooth(_cardView.layer);
         _cardView.layer.borderWidth = 0.6;
         [self.contentView addSubview:_cardView];
 
@@ -1621,7 +1641,8 @@ static NSString* format_record_plain(const LogRecord& rec) {
 @end
 
 @implementation HUDRootViewController {
-    std::vector<LogRecord>  _visible;
+    std::vector<RecordPtr>  _visible;
+    std::unordered_set<uint64_t> _expanded;
     std::vector<QueryToken> _queryTokens;
     NSRegularExpression*    _queryRegex;
     BOOL                    _queryRegexInvalid;
@@ -1719,6 +1740,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
     btn.translatesAutoresizingMaskIntoConstraints = NO;
     btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.07];
     btn.layer.cornerRadius = 7.0;
+    hud_smooth(btn.layer);
     btn.layer.borderWidth = 0.75;
     btn.titleLabel.font = hud_mono_font(fs, YES);
 
@@ -1738,7 +1760,8 @@ static NSString* format_record_plain(const LogRecord& rec) {
 
     UIView* container = [[UIView alloc] initWithFrame:CGRectMake(8, 48, kDefaultWidth, kDefaultHeight)];
     container.backgroundColor = [UIColor clearColor];
-    container.layer.cornerRadius = 16.0;
+    container.layer.cornerRadius = 22.0;
+    hud_smooth(container.layer);
     container.layer.borderWidth = 1.0;
     container.layer.masksToBounds = YES;
     [self.view addSubview:container];
@@ -1790,7 +1813,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
 
     UILabel* title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.text = @"QUANTUM HUD v26";
+    title.text = @"QUANTUM HUD v27";
     title.textColor = [UIColor colorWithWhite:0.96 alpha:1.0];
     title.font = hud_mono_font(9.0, YES);
     title.adjustsFontSizeToFitWidth = YES;
@@ -1877,7 +1900,8 @@ static NSString* format_record_plain(const LogRecord& rec) {
     UITextField* search = [[UITextField alloc] init];
     search.translatesAutoresizingMaskIntoConstraints = NO;
     search.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
-    search.layer.cornerRadius = 8.0;
+    search.layer.cornerRadius = 10.0;
+    hud_smooth(search.layer);
     search.layer.borderWidth = 0.75;
     search.font = hud_mono_font(9.4, NO);
     search.textColor = [UIColor whiteColor];
@@ -1969,7 +1993,8 @@ static NSString* format_record_plain(const LogRecord& rec) {
 
     UILongPressGestureRecognizer* lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onLongPressTable:)];
     lp.minimumPressDuration = 0.35;
-    [tv addGestureRecognizer:lp];
+    if (@available(iOS 13.0, *)) { /* القائمة السياقية تحل محله */ }
+    else [tv addGestureRecognizer:lp];
     [container addSubview:tv];
     self.tableView = tv;
 
@@ -2216,7 +2241,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
     _frameCount = 0; _maxFrameMs = 0.0f;
     _windowStartTs = ts;
 
-    bool fullSample = ((_sampleTickDiv++ & 1U) == 0U);
+    bool fullSample = !self.container.hidden && ((_sampleTickDiv++ & 1U) == 0U);
     TelemetrySnapshot snap = sample_telemetry(fullSample, nullptr);
     if (!fullSample) {
         snap.cpu_pct      = _lastSnap.cpu_pct;
@@ -2316,7 +2341,8 @@ static NSString* format_record_plain(const LogRecord& rec) {
     if (!rec_matches_channel(rec, self.channelMode)) return false;
     if (_queryRegex) {
         NSString* s = safe_nsstring(rec.body);
-        return [_queryRegex numberOfMatchesInString:s options:0 range:NSMakeRange(0, s.length)] > 0;
+        NSRange range = NSMakeRange(0, MIN(s.length, kMaxRegexChars));
+        return [_queryRegex firstMatchInString:s options:0 range:range] != nil;
     }
     return rec_matches_tokens(rec, _queryTokens);
 }
@@ -2324,7 +2350,8 @@ static NSString* format_record_plain(const LogRecord& rec) {
 - (void)refreshFromEngineForce:(BOOL)force {
     LogEngine& eng = engine();
     uint64_t total = 0, ok = 0, wrn = 0, err = 0, hok = 0, dup = 0, gen = 0;
-    std::vector<LogRecord> snapshot;
+    std::vector<RecordPtr> snapshot;
+    const bool uiHidden = self.container.hidden || self.stripCollapsed;
 
     {
         std::lock_guard<std::mutex> lk(eng.mtx);
@@ -2332,7 +2359,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
         if (!force && gen == self.lastRenderedGen) return;
         total = eng.seq; ok = eng.cnt_ok; wrn = eng.cnt_wrn;
         err = eng.cnt_err; hok = eng.cnt_hok; dup = eng.cnt_dropped_dup;
-        snapshot.assign(eng.ring.begin(), eng.ring.end());
+        if (!uiHidden) snapshot.assign(eng.ring.begin(), eng.ring.end());
     }
 
     self.lastRenderedGen = gen;
@@ -2341,22 +2368,24 @@ static NSString* format_record_plain(const LogRecord& rec) {
     }
     _lastErrCount = err;
 
-    _visible.clear();
-    _visible.reserve(snapshot.size());
-    uint64_t newestSeq = 0;
-    uint32_t newlyAdded = 0;
-    for (auto& rec : snapshot) {
-        if (![self recordMatchesActiveQuery:rec]) continue;
-        if (rec.seq > newestSeq) newestSeq = rec.seq;
-        if (!self.autoScroll && _lastSeenVisibleSeq > 0 && rec.seq > _lastSeenVisibleSeq) newlyAdded++;
-        _visible.push_back(std::move(rec));
-    }
-    if (self.autoScroll) {
-        _lastSeenVisibleSeq = newestSeq;
-        _unreadCount = 0;
-    } else if (newlyAdded > 0) {
-        _unreadCount += newlyAdded;
-        _lastSeenVisibleSeq = std::max(_lastSeenVisibleSeq, newestSeq);
+    if (!uiHidden) {
+        _visible.clear();
+        _visible.reserve(snapshot.size());
+        uint64_t newestSeq = 0;
+        uint32_t newlyAdded = 0;
+        for (auto& rec : snapshot) {
+            if (![self recordMatchesActiveQuery:*rec]) continue;
+            if (rec->seq > newestSeq) newestSeq = rec->seq;
+            if (!self.autoScroll && _lastSeenVisibleSeq > 0 && rec->seq > _lastSeenVisibleSeq) newlyAdded++;
+            _visible.push_back(std::move(rec));
+        }
+        if (self.autoScroll) {
+            _lastSeenVisibleSeq = newestSeq;
+            _unreadCount = 0;
+        } else if (newlyAdded > 0) {
+            _unreadCount += newlyAdded;
+            _lastSeenVisibleSeq = std::max(_lastSeenVisibleSeq, newestSeq);
+        }
     }
 
     self.titleLabel.text = [NSString stringWithFormat:
@@ -2378,7 +2407,21 @@ static NSString* format_record_plain(const LogRecord& rec) {
                          subText:[NSString stringWithFormat:@"%.0fFPS", _lastFPS]];
     }
 
-    if (self.container.hidden || self.stripCollapsed) return;
+    if (uiHidden) return;
+
+    for (UIButton* chip in self.chipButtons) {
+        uint64_t n = 0;
+        switch ((HUDChannelMode)chip.tag) {
+            case HUDChanErr:     n = err;       break;
+            case HUDChanWarnErr: n = wrn + err; break;
+            case HUDChanHook:    n = hok;       break;
+            case HUDChanOk:      n = ok;        break;
+            default: continue;
+        }
+        NSString* name = safe_nsstring(chan_title((HUDChannelMode)chip.tag));
+        [chip setTitle:(n ? [NSString stringWithFormat:@"%@ %llu", name, (unsigned long long)n] : name)
+              forState:UIControlStateNormal];
+    }
 
     [self.tableView reloadData];
     [self updateJumpBadge];
@@ -2464,7 +2507,8 @@ static NSString* format_record_plain(const LogRecord& rec) {
     [cell setCompactMode:self.compactMatrixMode];
 
     if (indexPath.row >= 0 && (size_t)indexPath.row < _visible.size()) {
-        const LogRecord& rec = _visible[(size_t)indexPath.row];
+        const LogRecord& rec = *_visible[(size_t)indexPath.row];
+        const NSUInteger maxChars = _expanded.count(rec.seq) ? NSUIntegerMax : kMaxCellChars;
         UIColor* lvlCol = hud_color_for_level(rec.level, rec.is_marker, self.themeId);
         cell.stripeView.backgroundColor = lvlCol;
 
@@ -2486,7 +2530,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
                 NSFontAttributeName: hud_mono_font(8.6, YES),
                 NSForegroundColorAttributeName: lvlCol
             }]];
-            [compact appendAttributedString:format_body_highlighted(rec, self.themeId)];
+            [compact appendAttributedString:format_body_highlighted(rec, self.themeId, maxChars)];
             cell.bodyLabel.attributedText = compact;
         } else {
             CGFloat bgAlpha = (rec.level == HUD_LEVEL_ERR) ? 0.14 : (rec.is_marker ? 0.18 : 0.055);
@@ -2499,7 +2543,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
                 : [UIColor colorWithWhite:1.0 alpha:0.09].CGColor;
 
             cell.metaLabel.attributedText = format_meta_header(rec, self.themeId);
-            cell.bodyLabel.attributedText = format_body_highlighted(rec, self.themeId);
+            cell.bodyLabel.attributedText = format_body_highlighted(rec, self.themeId, maxChars);
         }
     } else {
         cell.stripeView.backgroundColor = [UIColor clearColor];
@@ -2511,12 +2555,56 @@ static NSString* format_record_plain(const LogRecord& rec) {
 }
 
 - (void)tableView:(UITableView*)tableView didSelectRowAtIndexPath:(NSIndexPath*)indexPath {
-    (void)tableView;
     if (indexPath.row < 0 || (size_t)indexPath.row >= _visible.size()) return;
-    const LogRecord& rec = _visible[(size_t)indexPath.row];
-    UIPasteboard.generalPasteboard.string = format_record_plain(rec);
+    const uint64_t seq = _visible[(size_t)indexPath.row]->seq;
+    if (!_expanded.erase(seq)) _expanded.insert(seq);
+    self.autoScroll = NO; // حتى لا يقفز السجل أثناء القراءة
+    [self updatePauseButtonIcon];
+    [self updateJumpBadge];
     hud_haptic(UIImpactFeedbackStyleLight);
-    [self showToast:[NSString stringWithFormat:@"Copied #%llu", (unsigned long long)rec.seq]];
+    [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationFade];
+}
+
+- (UIContextMenuConfiguration*)tableView:(UITableView*)tableView
+    contextMenuConfigurationForRowAtIndexPath:(NSIndexPath*)indexPath
+                                        point:(CGPoint)point API_AVAILABLE(ios(13.0)) {
+    if (indexPath.row < 0 || (size_t)indexPath.row >= _visible.size()) return nil;
+    RecordPtr rec = _visible[(size_t)indexPath.row];
+    __weak HUDRootViewController* weakSelf = self;
+
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
+                                                    actionProvider:^UIMenu*(NSArray<UIMenuElement*>* suggested) {
+        HUDRootViewController* me = weakSelf;
+        if (!me) return nil;
+        NSMutableArray<UIMenuElement*>* items = [NSMutableArray array];
+        void (^add)(NSString*, NSString*, void (^)(void)) = ^(NSString* title, NSString* icon, void (^run)(void)) {
+            [items addObject:[UIAction actionWithTitle:title image:hud_symbol(icon, 13.0) identifier:nil
+                                               handler:^(UIAction* a) { run(); }]];
+        };
+        void (^filter)(NSString*) = ^(NSString* query) {
+            me.searchField.text = query;
+            [me onSearchChanged:me.searchField];
+        };
+        add(@"Copy", @"doc.on.doc", ^{
+            UIPasteboard.generalPasteboard.string = format_record_plain(*rec);
+            [me showToast:@"Copied"];
+        });
+        add(@"Copy JSON", @"curlybraces", ^{
+            UIPasteboard.generalPasteboard.string = safe_nsstring(format_record_jsonl(*rec));
+            [me showToast:@"Copied JSON"];
+        });
+        add(@"Filter Thread", @"line.horizontal.3.decrease.circle", ^{
+            filter([NSString stringWithFormat:@"t:%s", rec->thread_tag.c_str()]);
+        });
+        if (!rec->func_name.empty()) {
+            add(@"Filter Function", @"function", ^{
+                filter([NSString stringWithFormat:@"fn:%s", rec->func_name.c_str()]);
+            });
+        }
+        add(@"Context ±5", @"list.bullet", ^{ [me showContextWindowForSeq:rec->seq]; });
+        return [UIMenu menuWithTitle:[NSString stringWithFormat:@"#%llu", (unsigned long long)rec->seq]
+                            children:items];
+    }];
 }
 
 - (void)onLongPressTable:(UILongPressGestureRecognizer*)gr {
@@ -2526,7 +2614,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
     if (!idx || idx.row < 0 || (size_t)idx.row >= _visible.size()) return;
 
     hud_haptic(UIImpactFeedbackStyleMedium);
-    LogRecord rec = _visible[(size_t)idx.row];
+    LogRecord rec = *_visible[(size_t)idx.row];
     NSString* plainText = format_record_plain(rec);
     NSString* jsonText  = safe_nsstring(format_record_jsonl(rec));
 
@@ -2567,14 +2655,14 @@ static NSString* format_record_plain(const LogRecord& rec) {
         std::lock_guard<std::mutex> lk(eng.mtx);
         size_t found = eng.ring.size();
         for (size_t i = 0; i < eng.ring.size(); ++i) {
-            if (eng.ring[i].seq == targetSeq) { found = i; break; }
+            if (eng.ring[i]->seq == targetSeq) { found = i; break; }
         }
         if (found == eng.ring.size()) { [self showToast:@"Evicted from ring"]; return; }
         size_t start = (found > 5) ? (found - 5) : 0;
         size_t end   = std::min(eng.ring.size(), found + 6);
         for (size_t i = start; i < end; ++i) {
-            if (eng.ring[i].seq == targetSeq) [ctx appendString:@"▶ "];
-            [ctx appendString:format_record_plain(eng.ring[i])];
+            if (eng.ring[i]->seq == targetSeq) [ctx appendString:@"▶ "];
+            [ctx appendString:format_record_plain(*eng.ring[i])];
         }
     }
     UIAlertController* ac = [UIAlertController alertControllerWithTitle:
@@ -2710,6 +2798,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
 - (void)onClear {
     hud_haptic(UIImpactFeedbackStyleMedium);
     HUDLogClear();
+    _expanded.clear();
     _lastSeenVisibleSeq = 0; _unreadCount = 0; _lastErrCount = 0;
     [self updateJumpBadge];
     [self showToast:@"Buffer cleared"];
@@ -2717,7 +2806,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
 
 - (void)onCopy {
     NSMutableString* dump = [[NSMutableString alloc] init];
-    for (const auto& rec : _visible) [dump appendString:format_record_plain(rec)];
+    for (const auto& rec : _visible) [dump appendString:format_record_plain(*rec)];
     UIPasteboard.generalPasteboard.string = dump;
     hud_haptic(UIImpactFeedbackStyleLight);
     [self showToast:[NSString stringWithFormat:@"Copied %zu lines", _visible.size()]];
@@ -2742,9 +2831,9 @@ static NSString* format_record_plain(const LogRecord& rec) {
     NSMutableString* dump = [[NSMutableString alloc] init];
     std::string model = device_model_string();
     NSString* osVer = NSProcessInfo.processInfo.operatingSystemVersionString ?: @"iOS";
-    [dump appendFormat:@"# Quantum HUD v26.1 | model=%s | os=%@ | pid=%d | mem=%.1fMB | avail=%.1fMB | threads=%u\n",
+    [dump appendFormat:@"# Quantum HUD v27.0 | model=%s | os=%@ | pid=%d | mem=%.1fMB | avail=%.1fMB | threads=%u\n",
      model.c_str(), osVer, (int)getpid(), _lastSnap.mem_mb, _lastSnap.avail_mb, _lastSnap.thread_count];
-    for (const auto& rec : _visible) [dump appendString:format_record_plain(rec)];
+    for (const auto& rec : _visible) [dump appendString:format_record_plain(*rec)];
     [self shareText:dump filename:[NSString stringWithFormat:@"anohook_%lld.log", (long long)time(NULL)]];
 }
 
@@ -2761,7 +2850,7 @@ static NSString* format_record_plain(const LogRecord& rec) {
     out.append(hdr);
     json_append_escaped(out, osVer.UTF8String ?: "iOS");
     out.append("}\n");
-    for (const auto& rec : _visible) out.append(format_record_jsonl(rec));
+    for (const auto& rec : _visible) out.append(format_record_jsonl(*rec));
     [self shareText:safe_nsstring(out) filename:[NSString stringWithFormat:@"anohook_%lld.jsonl", (long long)time(NULL)]];
 }
 
