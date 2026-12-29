@@ -1,11 +1,21 @@
-// crash_diagnostics.mm — Unified 3-Layer iOS arm64 Crash & Mach-O Diagnostics Engine [v25]
+// crash_diagnostics.mm — Unified 4-Layer iOS arm64/arm64e Forensic Diagnostics Engine [v26]
 // Features:
-//   - Live dyld Mach-O Image Tracker (_dyld_register_func_for_add_image / remove_image, 1536 slots)
-//   - Latest Mach-O Libraries Ring + LC_UUID / LC_BUILD_VERSION / LC_ENCRYPTION_INFO_64 / LC_LOAD_DYLIB Inspector
-//   - Async-Signal-Safe arm64 FP StackWalk + Local LC_SYMTAB Symbol Resolver via vm_read_overwrite (zero dladdr)
-//   - Seqlock-protected SDK Call Ring + Boot Step & Previous Crash Correlation (fixes v24 swap bug)
-//   - Mach Exception Ports (decoded masks) + sigaction + CrashSight/UQMCrash + sbxk FNV-1a Dedup
+//   - Fixed ARM64 Seqlock memory ordering (acquire fence before g2) + CAS dyld slot reservation
+//   - Live dyld Mach-O Tracker (1536 slots) + LC_UUID / LC_BUILD_VERSION / LC_ENCRYPTION_INFO_64 /
+//     LC_FUNCTION_STARTS / LC_DYLD_EXPORTS_TRIE / LC_CODE_SIGNATURE / LC_LOAD_DYLIB
+//   - Two-Stage Signal Handler:
+//       Stage A (Strict Async-Signal-Safe + fsync): ARM64 ESR decoder (EC/IL/WnR/DFSC/IFSC/PAC/BRK),
+//                PC opcode decode, LC_SYMTAB + ULEB128 LC_FUNCTION_STARTS resolver (stripped binaries!),
+//                FP StackWalk, SDK Ring, Mach-O Ring, Breadcrumbs, heuristic VERDICT
+//       Stage B (Best-effort post-fsync): vm_region_64 forensics on FAR/PC (prot/max_prot/tag/gap),
+//                read-only csops snapshot, stack/code hex window
+//   - Read-only Code Signing / Rejection Inspector (csops: CS_OPS_STATUS/IDENTITY/TEAMID/CDHASH)
+//   - Kernel Peak Memory via proc_pid_rusage(RUSAGE_INFO_V4) + TASK_VM_INFO fallback
+//   - Apple MetricKit Bridge (MXMetricManagerSubscriber, iOS 14–26+) for OS terminationReason & JSON
+//   - Kernel Termination Code / OS_REASON_* / EXC_GUARD 64-bit bitfield decoders
+//   - Recursive NSError & subsystem rejection reporter
 // Compile with: -std=c++17 -fobjc-arc
+// Optional: -DCD_ENABLE_CSOPS=0 for strict public App Store builds
 
 #if !__has_feature(objc_arc)
 #error "crash_diagnostics.mm requires ARC (-fobjc-arc)"
@@ -16,6 +26,8 @@
 
 #import <UIKit/UIKit.h>
 #import <mach/mach.h>
+#import <mach/vm_map.h>
+#import <mach/vm_statistics.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
@@ -24,6 +36,7 @@
 #import <pthread.h>
 #import <signal.h>
 #import <sys/ucontext.h>
+#import <sys/resource.h>
 #import <fcntl.h>
 #import <unistd.h>
 #import <limits.h>
@@ -36,6 +49,24 @@
 #define CD_HAS_OS_PROC 0
 #endif
 
+#if __has_include(<libproc.h>)
+#import <libproc.h>
+#define CD_HAS_LIBPROC 1
+#else
+#define CD_HAS_LIBPROC 0
+#endif
+
+#if __has_include(<MetricKit/MetricKit.h>)
+#import <MetricKit/MetricKit.h>
+#define CD_HAS_METRICKIT 1
+#else
+#define CD_HAS_METRICKIT 0
+#endif
+
+#ifndef CD_ENABLE_CSOPS
+#define CD_ENABLE_CSOPS 1
+#endif
+
 #if defined(__has_feature)
 #if __has_feature(ptrauth_calls)
 #import <ptrauth.h>
@@ -45,6 +76,51 @@
 #ifndef MH_DYLIB_IN_CACHE
 #define MH_DYLIB_IN_CACHE 0x80000000U
 #endif
+#ifndef LC_DYLD_EXPORTS_TRIE
+#define LC_DYLD_EXPORTS_TRIE (0x33 | LC_REQ_DYLD)
+#endif
+#ifndef LC_FUNCTION_STARTS
+#define LC_FUNCTION_STARTS 0x26
+#endif
+#ifndef LC_CODE_SIGNATURE
+#define LC_CODE_SIGNATURE 0x1D
+#endif
+#ifndef EXC_MASK_GUARD
+#define EXC_MASK_GUARD (1 << 12)
+#endif
+
+// XNU codesign.h constants (read-only diagnostics only)
+#define CD_CS_VALID                 0x00000001U
+#define CD_CS_ADHOC                 0x00000002U
+#define CD_CS_GET_TASK_ALLOW        0x00000004U
+#define CD_CS_FORCED_LV             0x00000010U
+#define CD_CS_HARD                  0x00000100U
+#define CD_CS_KILL                  0x00000200U
+#define CD_CS_CHECK_EXPIRATION      0x00000400U
+#define CD_CS_RESTRICT              0x00000800U
+#define CD_CS_ENFORCEMENT           0x00001000U
+#define CD_CS_REQUIRE_LV            0x00002000U
+#define CD_CS_ENTITLEMENTS_VALID    0x00004000U
+#define CD_CS_RUNTIME               0x00010000U
+#define CD_CS_LINKER_SIGNED         0x00020000U
+#define CD_CS_KILLED                0x01000000U
+#define CD_CS_NO_UNTRUSTED_HELPERS  0x02000000U
+#define CD_CS_PLATFORM_BINARY       0x04000000U
+
+#define CD_CS_OPS_STATUS            0U
+#define CD_CS_OPS_CDHASH            5U
+#define CD_CS_OPS_IDENTITY          11U
+#define CD_CS_OPS_TEAMID            14U
+#define CD_CS_OPS_VALIDATION_CAT    17U
+
+#if CD_ENABLE_CSOPS
+extern "C" int csops(pid_t pid, unsigned int ops, void* useraddr, size_t usersize);
+#endif
+
+// XNU exc_guard.h bitfield decoders
+#define CD_EXC_GUARD_TYPE(code)     ((((uint64_t)(code)) >> 61) & 0x7ULL)
+#define CD_EXC_GUARD_FLAVOR(code)   ((((uint64_t)(code)) >> 32) & 0x1FFFFFFFULL)
+#define CD_EXC_GUARD_TARGET(code)   ((uint32_t)(code))
 
 #include <algorithm>
 #include <atomic>
@@ -55,6 +131,13 @@
 #include <exception>
 #include <mutex>
 #include <string>
+
+#if CD_HAS_METRICKIT
+@interface CDMetricKitBridge : NSObject <MXMetricManagerSubscriber>
++ (instancetype)shared;
+- (void)start;
+@end
+#endif
 
 namespace {
 
@@ -74,22 +157,23 @@ enum SessionState : int {
 //  Layer 1 State (POSIX paths + Seqlock Breadcrumbs + Hang/OOM Monitors)
 // ============================================================================
 
-static constexpr size_t kBreadcrumbSlots = 32;
+static constexpr size_t kBreadcrumbSlots = 40;
 static constexpr size_t kBreadcrumbLen   = 192;
 static constexpr size_t kPhaseLen        = 96;
-static constexpr size_t kMaxReportBytes  = 9200;
+static constexpr size_t kMaxReportBytes  = 12288;
 
 struct BreadcrumbSlot {
     std::atomic<uint32_t> guard{0};
     char                  text[kBreadcrumbLen];
 };
 
-static char                  g_base_dir[PATH_MAX]          = {};
-static char                  g_path_l1_session[PATH_MAX]   = {};
-static char                  g_path_l1_tmp[PATH_MAX]       = {};
-static char                  g_path_l2_crash[PATH_MAX]     = {};
-static char                  g_path_l3_pending[PATH_MAX]   = {};
-static char                  g_path_l3_sbxk_hash[PATH_MAX] = {};
+static char                  g_base_dir[PATH_MAX]           = {};
+static char                  g_path_l1_session[PATH_MAX]    = {};
+static char                  g_path_l1_tmp[PATH_MAX]        = {};
+static char                  g_path_l2_crash[PATH_MAX]      = {};
+static char                  g_path_l3_pending[PATH_MAX]    = {};
+static char                  g_path_l3_sbxk_hash[PATH_MAX]  = {};
+static char                  g_path_l4_metrickit[PATH_MAX]  = {};
 static std::atomic<bool>     g_paths_ready{false};
 
 static BreadcrumbSlot        g_breadcrumbs[kBreadcrumbSlots];
@@ -116,12 +200,14 @@ static std::atomic<uint64_t> g_main_max_hang_ms{0};
 static std::atomic<bool>     g_main_ping_inflight{false};
 static std::atomic<uint32_t> g_cs_stuck_count{0};
 static std::atomic<uint32_t> g_cs_exc_count{0};
+static std::atomic<uint32_t> g_boot_cs_flags{0};
+static std::atomic<uint32_t> g_rejection_count{0};
 
 static struct timespec       g_start_mono = {};
 static std::mutex            g_session_io_mtx;
 
 // ============================================================================
-//  [v25] Seqlock-Protected SDK Call Ring (Lock-free & Async-Signal-Safe)
+//  Seqlock-Protected SDK Call Ring (Lock-free & Async-Signal-Safe)
 // ============================================================================
 
 static constexpr uint32_t kSDKMaxIds   = 64;
@@ -148,33 +234,37 @@ static std::atomic<uint64_t> g_last_sdk_ret{0};
 static std::atomic<uint64_t> g_last_sdk_call_ms{0};
 
 // ============================================================================
-//  [v25] Live Mach-O / dyld Image Tracker (1536 slots + Recent Ring)
+//  Live Mach-O / dyld Image Tracker (1536 slots + LC_FUNCTION_STARTS)
 // ============================================================================
 
-static constexpr size_t kMaxTrackedImages  = 1536;
-static constexpr size_t kRecentImagesRing  = 64;
+static constexpr size_t kMaxTrackedImages = 1536;
+static constexpr size_t kRecentImagesRing = 64;
 
 struct MachOImageInfo {
     std::atomic<uint32_t> guard{0};
-    uint64_t              header_addr = 0;
-    int64_t               slide       = 0;
-    uint64_t              text_start  = 0;
-    uint64_t              text_end    = 0;
-    uint64_t              symtab_addr = 0;
-    uint64_t              strtab_addr = 0;
-    uint32_t              nsyms       = 0;
-    uint32_t              strsize     = 0;
-    uint32_t              filetype    = 0;
-    uint32_t              flags       = 0;
-    uint32_t              load_order  = 0;
-    uint64_t              load_ms     = 0;
-    uint8_t               uuid[16]    = {};
-    bool                  has_uuid    = false;
-    bool                  in_cache    = false;
-    bool                  encrypted   = false;
+    uint64_t              header_addr       = 0;
+    int64_t               slide             = 0;
+    uint64_t              text_start        = 0;
+    uint64_t              text_end          = 0;
+    uint64_t              symtab_addr       = 0;
+    uint64_t              strtab_addr       = 0;
+    uint64_t              func_starts_addr  = 0;
+    uint32_t              func_starts_size  = 0;
+    uint32_t              exports_trie_size = 0;
+    uint32_t              codesig_size      = 0;
+    uint32_t              nsyms             = 0;
+    uint32_t              strsize           = 0;
+    uint32_t              filetype          = 0;
+    uint32_t              flags             = 0;
+    uint32_t              load_order        = 0;
+    uint64_t              load_ms           = 0;
+    uint8_t               uuid[16]          = {};
+    bool                  has_uuid          = false;
+    bool                  in_cache          = false;
+    bool                  encrypted         = false;
     std::atomic<bool>     unloaded{false};
-    char                  name[56]    = {};
-    char                  path[160]   = {};
+    char                  name[56]          = {};
+    char                  path[160]         = {};
 };
 
 static MachOImageInfo        g_live_images[kMaxTrackedImages];
@@ -182,16 +272,14 @@ static std::atomic<size_t>   g_live_img_count{0};
 static std::atomic<uint32_t> g_live_custom_count{0};
 static std::atomic<uint32_t> g_img_load_seq{0};
 static std::atomic<bool>     g_dyld_hooks_registered{false};
-static std::atomic<bool>     g_dyld_initial_done{false};
 static std::atomic<uint32_t> g_last_custom_img_slot{0xFFFFFFFFU};
 
-// حلقة فهارس آخر مكتبات Mach-O حُمّلت (تتبع فوري بدون Mutex للقراءة)
 static std::atomic<uint32_t> g_recent_img_slots[kRecentImagesRing];
 static std::atomic<uint64_t> g_recent_img_write_idx{0};
 static std::atomic<uint64_t> g_recent_announced_idx{0};
 
 // ============================================================================
-//  Layer 2 State (Multi-Thread AltStack + Signal/Exception Handlers)
+//  Layer 2 & Layer 3 State
 // ============================================================================
 
 static constexpr size_t kAltStackSlots = 8;
@@ -200,16 +288,11 @@ static uint8_t               g_alt_stack_pool[kAltStackSlots][kAltStackBytes];
 static std::atomic<size_t>   g_alt_stack_next{0};
 static thread_local bool     tl_altstack_done = false;
 
-static struct sigaction      g_prev_sigactions[kCrashSignalCount];
-static bool                  g_sig_installed[kCrashSignalCount] = {};
+static struct sigaction            g_prev_sigactions[kCrashSignalCount];
+static bool                        g_sig_installed[kCrashSignalCount] = {};
 static NSUncaughtExceptionHandler* g_prev_ns_handler   = nullptr;
 static std::terminate_handler      g_prev_term_handler = nullptr;
-static std::atomic<bool>     g_l2_crash_captured{false};
-static std::atomic<bool>     g_chain_mode{false};
-
-// ============================================================================
-//  Layer 3 State (Recovery + sbxk + CrashSight)
-// ============================================================================
+static std::atomic<bool>           g_l2_crash_captured{false};
 
 static std::atomic<bool>     g_bootstrapped{false};
 static std::atomic<bool>     g_observers_installed{false};
@@ -218,7 +301,7 @@ static std::atomic<bool>     g_hud_ready{false};
 
 static std::mutex            g_l3_mtx;
 static std::string           g_l3_pending_delivery;
-static std::string           g_l3_retained_report; // تبقى محفوظة طوال الجلسة لتحليل AnalyzeBootCrash
+static std::string           g_l3_retained_report;
 static uint64_t              g_l3_sbxk_hash_to_commit = 0;
 
 static std::atomic<bool (*)(void)>    g_probe_is_last_crash{nullptr};
@@ -259,14 +342,37 @@ static void raw_write_hex(int fd, uint64_t val) {
     raw_write_all(fd, buf, 18);
 }
 
+static void raw_write_hex32(int fd, uint32_t val) {
+    static const char hex[] = "0123456789abcdef";
+    char buf[10];
+    buf[0] = '0';
+    buf[1] = 'x';
+    for (int i = 7; i >= 0; --i) {
+        buf[2 + i] = hex[val & 0xF];
+        val >>= 4;
+    }
+    raw_write_all(fd, buf, 10);
+}
+
+static void raw_write_hex16(int fd, uint16_t val) {
+    static const char hex[] = "0123456789abcdef";
+    char buf[6];
+    buf[0] = '0';
+    buf[1] = 'x';
+    for (int i = 3; i >= 0; --i) {
+        buf[2 + i] = hex[val & 0xF];
+        val >>= 4;
+    }
+    raw_write_all(fd, buf, 6);
+}
+
 static void raw_write_uuid_short(int fd, const uint8_t uuid[16]) {
     static const char hex[] = "0123456789ABCDEF";
-    char buf[9];
+    char buf[8];
     for (int i = 0; i < 4; ++i) {
         buf[i * 2]     = hex[(uuid[i] >> 4) & 0xF];
         buf[i * 2 + 1] = hex[uuid[i] & 0xF];
     }
-    buf[8] = '\0';
     raw_write_all(fd, buf, 8);
 }
 
@@ -350,14 +456,16 @@ static const char* sig_reason(int sig, int code) {
             if (code == ILL_ILLOPC) return "ILL_ILLOPC (illegal opcode)";
             if (code == ILL_ILLTRP) return "ILL_ILLTRP (illegal trap)";
             if (code == ILL_PRVOPC) return "ILL_PRVOPC (privileged opcode)";
+            if (code == ILL_ILLOPN) return "ILL_ILLOPN (illegal operand)";
             return "Illegal instruction";
         case SIGFPE:
             if (code == FPE_INTDIV) return "FPE_INTDIV (int div by zero)";
             if (code == FPE_FLTDIV) return "FPE_FLTDIV (float div by zero)";
+            if (code == FPE_INTOVF) return "FPE_INTOVF (integer overflow)";
             return "Floating point exception";
-        case SIGABRT: return "Abort / assert / uncaught exception";
-        case SIGTRAP: return "Trap / breakpoint / PAC auth failure";
-        case SIGSYS:  return "Bad system call";
+        case SIGABRT: return "Abort / assert / uncaught exception / fatal error";
+        case SIGTRAP: return "Trap / BRK / PAC auth failure / debugger trap";
+        case SIGSYS:  return "Bad or denied system call";
         default:      return "Fatal signal";
     }
 }
@@ -372,13 +480,86 @@ static const char* macho_filetype_str(uint32_t ft) {
     }
 }
 
-static double current_footprint_mb(void) {
-    task_vm_info_data_t info = {};
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
-        return (double)info.phys_footprint / (1024.0 * 1024.0);
+// Kernel termination codes (EXC_CRASH / SIGKILL) & OS_REASON_* decoders
+static const char* decode_termination_code_cstr(uint64_t code) {
+    switch (code) {
+        case 0x2182bad2ULL: return "BG_TASK_TIMEOUT (background task failed to complete in time)";
+        case 0x2182bad3ULL: return "BG_URLSESSION_TIMEOUT (background URL session failed in time)";
+        case 0x2182bad4ULL: return "BG_FETCH_TIMEOUT (background fetch failed in time)";
+        case 0x8badf00dULL: return "WATCHDOG (main thread / scene / launch time exhausted)";
+        case 0xdead10ccULL: return "DEAD10CC (held file lock / assertion while suspended)";
+        case 0xc00010ffULL: return "THERMAL_KILL (device thermal event limit)";
+        case 0xbaadca11ULL: return "CALLKIT_MISSED (failed to report CallKit for PushKit)";
+        case 0xbad22222ULL: return "VOIP_TOO_FREQUENT (VoIP push resumed too frequently)";
+        case 0xbaddd15cULL: return "LOW_DISK_CACHE_RECLAIM (OS killed app to reclaim disk)";
+        case 0xd00d2badULL: return "RESOURCE_EXHAUSTED (excessive key system resource use)";
+        default:            return nullptr;
     }
-    return 0.0;
+}
+
+static const char* os_reason_namespace_str(uint32_t ns) {
+    switch (ns) {
+        case 1:  return "OS_REASON_JETSAM";
+        case 2:  return "OS_REASON_SIGNAL";
+        case 3:  return "OS_REASON_CODESIGNING";
+        case 6:  return "OS_REASON_DYLD";
+        case 7:  return "OS_REASON_LIBXPC";
+        case 8:  return "OS_REASON_OBJC";
+        case 15: return "OS_REASON_RUNNINGBOARD";
+        case 20: return "OS_REASON_WATCHDOG";
+        case 21: return "OS_REASON_METAL";
+        case 22: return "OS_REASON_WATCHKIT";
+        case 23: return "OS_REASON_GUARD";
+        default: return "OS_REASON_OTHER";
+    }
+}
+
+static const char* guard_type_str(uint64_t t) {
+    switch (t) {
+        case 0x1: return "GUARD_TYPE_MACH_PORT";
+        case 0x2: return "GUARD_TYPE_FD";
+        case 0x3: return "GUARD_TYPE_USER";
+        case 0x4: return "GUARD_TYPE_VN";
+        case 0x5: return "GUARD_TYPE_VIRT_MEMORY";
+        default:  return "GUARD_TYPE_NONE/OTHER";
+    }
+}
+
+// Kernel memory footprint + real lifetime peak (RUSAGE_INFO_V4 -> TASK_VM_INFO fallback)
+static void query_memory_footprint(double* out_cur_mb, double* out_peak_mb) {
+    double cur_mb = 0.0;
+    double peak_mb = 0.0;
+
+#if CD_HAS_LIBPROC
+    struct rusage_info_v4 ru = {};
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t*)&ru) == 0) {
+        cur_mb  = (double)ru.ri_phys_footprint / (1024.0 * 1024.0);
+        peak_mb = (double)ru.ri_lifetime_max_phys_footprint / (1024.0 * 1024.0);
+    }
+#endif
+    if (cur_mb <= 0.0) {
+        task_vm_info_data_t info = {};
+        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+            cur_mb = (double)info.phys_footprint / (1024.0 * 1024.0);
+        }
+    }
+
+    uint64_t cur_kb = (uint64_t)(cur_mb * 1024.0);
+    uint64_t krn_peak_kb = (uint64_t)(peak_mb * 1024.0);
+    uint64_t cand_kb = std::max(cur_kb, krn_peak_kb);
+    uint64_t prev_peak = g_mem_peak_kb.load(std::memory_order_relaxed);
+    while (cand_kb > prev_peak &&
+           !g_mem_peak_kb.compare_exchange_weak(prev_peak, cand_kb, std::memory_order_relaxed)) {}
+
+    if (out_cur_mb)  *out_cur_mb  = cur_mb;
+    if (out_peak_mb) *out_peak_mb = (double)std::max(prev_peak, cand_kb) / 1024.0;
+}
+
+static double current_footprint_mb(void) {
+    double cur = 0.0;
+    query_memory_footprint(&cur, nullptr);
+    return cur;
 }
 
 static double available_jetsam_mb(void) {
@@ -409,14 +590,86 @@ static bool safe_read_u64(uint64_t addr, uint64_t* out) {
 }
 
 // ============================================================================
-//  Lock-Free Seqlock Readers (Phase / BootStep / Breadcrumbs / SDK / Mach-O)
+//  Read-Only Code Signing Telemetry (csops)
+// ============================================================================
+
+static uint32_t query_cs_status_flags(void) {
+#if CD_ENABLE_CSOPS
+    uint32_t flags = 0;
+    if (csops(getpid(), CD_CS_OPS_STATUS, &flags, sizeof(flags)) == 0) {
+        return flags;
+    }
+#endif
+    return 0;
+}
+
+static void raw_write_cs_flags(int fd, uint32_t f) {
+    raw_write_hex32(fd, f);
+    raw_write_str(fd, " [");
+    bool first = true;
+    auto emit = [&](uint32_t bit, const char* name) {
+        if (f & bit) {
+            if (!first) raw_write_str(fd, "|");
+            raw_write_str(fd, name);
+            first = false;
+        }
+    };
+    emit(CD_CS_VALID,                "VALID");
+    emit(CD_CS_ADHOC,                "ADHOC");
+    emit(CD_CS_GET_TASK_ALLOW,       "GET_TASK_ALLOW");
+    emit(CD_CS_FORCED_LV,            "FORCED_LV");
+    emit(CD_CS_HARD,                 "HARD");
+    emit(CD_CS_KILL,                 "KILL");
+    emit(CD_CS_CHECK_EXPIRATION,     "CHECK_EXP");
+    emit(CD_CS_RESTRICT,             "RESTRICT");
+    emit(CD_CS_ENFORCEMENT,          "ENFORCE");
+    emit(CD_CS_REQUIRE_LV,           "REQUIRE_LV");
+    emit(CD_CS_ENTITLEMENTS_VALID,   "ENT_OK");
+    emit(CD_CS_RUNTIME,              "RUNTIME");
+    emit(CD_CS_LINKER_SIGNED,        "LINKER_SIGNED");
+    emit(CD_CS_KILLED,               "CS_KILLED");
+    emit(CD_CS_NO_UNTRUSTED_HELPERS, "NO_UNTRUSTED");
+    emit(CD_CS_PLATFORM_BINARY,      "PLATFORM");
+    if (first) raw_write_str(fd, "NONE/UNAVAILABLE");
+    raw_write_str(fd, "]");
+}
+
+static std::string format_cs_flags_str(uint32_t f) {
+    std::string out;
+    auto add = [&](uint32_t bit, const char* name) {
+        if (f & bit) {
+            if (!out.empty()) out.push_back('|');
+            out.append(name);
+        }
+    };
+    add(CD_CS_VALID,                "VALID");
+    add(CD_CS_ADHOC,                "ADHOC");
+    add(CD_CS_GET_TASK_ALLOW,       "GET_TASK_ALLOW");
+    add(CD_CS_FORCED_LV,            "FORCED_LV");
+    add(CD_CS_HARD,                 "HARD");
+    add(CD_CS_KILL,                 "KILL");
+    add(CD_CS_CHECK_EXPIRATION,     "CHECK_EXP");
+    add(CD_CS_RESTRICT,             "RESTRICT");
+    add(CD_CS_ENFORCEMENT,          "ENFORCE");
+    add(CD_CS_REQUIRE_LV,           "REQUIRE_LV");
+    add(CD_CS_ENTITLEMENTS_VALID,   "ENT_OK");
+    add(CD_CS_RUNTIME,              "RUNTIME");
+    add(CD_CS_LINKER_SIGNED,        "LINKER_SIGNED");
+    add(CD_CS_KILLED,               "CS_KILLED");
+    add(CD_CS_NO_UNTRUSTED_HELPERS, "NO_UNTRUSTED");
+    add(CD_CS_PLATFORM_BINARY,      "PLATFORM");
+    return out.empty() ? "NONE/UNAVAILABLE" : out;
+}
+
+// ============================================================================
+//  Fixed ARM64 Seqlock Readers (acquire fence BEFORE g2!)
 // ============================================================================
 
 static void read_seqlock_str(const std::atomic<uint32_t>& guard, const char* src,
                              size_t src_cap, char* out, size_t out_sz) {
     if (!out || out_sz == 0) return;
     out[0] = '\0';
-    for (int tries = 0; tries < 3; ++tries) {
+    for (int tries = 0; tries < 4; ++tries) {
         uint32_t g1 = guard.load(std::memory_order_acquire);
         if ((g1 & 1U) != 0U) continue;
         size_t i = 0;
@@ -425,7 +678,8 @@ static void read_seqlock_str(const std::atomic<uint32_t>& guard, const char* src
             ++i;
         }
         out[i] = '\0';
-        uint32_t g2 = guard.load(std::memory_order_acquire);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        uint32_t g2 = guard.load(std::memory_order_relaxed);
         if (g1 == g2) return;
     }
     out[0] = '?';
@@ -443,7 +697,7 @@ static void read_boot_step_lockfree(char* out, size_t out_sz) {
 static bool read_sdk_slot_lockfree(size_t slot_idx, uint32_t& id, uint32_t& st,
                                    uint64_t& ret, uint64_t& ts, char* phase_out, size_t phase_sz) {
     const SDKCallSlot& s = g_sdk_calls[slot_idx % kSDKCallRing];
-    for (int tries = 0; tries < 3; ++tries) {
+    for (int tries = 0; tries < 4; ++tries) {
         uint32_t g1 = s.guard.load(std::memory_order_acquire);
         if ((g1 & 1U) != 0U || g1 == 0U) return false;
         id  = s.sdk_id;
@@ -458,7 +712,8 @@ static bool read_sdk_slot_lockfree(size_t slot_idx, uint32_t& id, uint32_t& st,
             }
             phase_out[i] = '\0';
         }
-        uint32_t g2 = s.guard.load(std::memory_order_acquire);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        uint32_t g2 = s.guard.load(std::memory_order_relaxed);
         if (g1 == g2) return true;
     }
     return false;
@@ -481,7 +736,8 @@ static void raw_dump_breadcrumbs(int fd) {
             ++len;
         }
         copy[len] = '\0';
-        uint32_t g2 = slot.guard.load(std::memory_order_acquire);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        uint32_t g2 = slot.guard.load(std::memory_order_relaxed);
         if (g1 != g2 || len == 0) continue;
 
         raw_write_str(fd, "  ");
@@ -515,7 +771,7 @@ static void raw_dump_recent_sdk_calls(int fd, size_t max_items) {
 }
 
 // ============================================================================
-//  [v25] Live Mach-O Header Parser & dyld Image Tracker (Zero dyld-lock)
+//  Live Mach-O Header Parser & dyld Image Tracker (CAS-Safe)
 // ============================================================================
 
 static bool is_system_path(const char* path) {
@@ -542,7 +798,6 @@ static void copy_cstr_bounded(char* dst, size_t dst_sz, const char* src, size_t 
     dst[i] = '\0';
 }
 
-// تُستدعى مباشرة من dyld عند تحميل أي مكتبة Mach-O — ممنوع هنا أي نداء ObjC أو HUDLog أو dladdr
 static void cd_dyld_add_image_cb(const struct mach_header* mh, intptr_t vmaddr_slide) {
     if (!mh || mh->magic != MH_MAGIC_64) return;
 
@@ -552,7 +807,9 @@ static void cd_dyld_add_image_cb(const struct mach_header* mh, intptr_t vmaddr_s
     uint64_t text_start = 0, text_end = 0;
     uint64_t linkedit_vmaddr = 0, linkedit_fileoff = 0, linkedit_filesize = 0;
     uint32_t symoff = 0, nsyms = 0, stroff = 0, strsize = 0;
-    bool has_linkedit = false, has_symtab = false;
+    uint32_t fs_off = 0, fs_size = 0;
+    uint32_t exports_size = 0, codesig_size = 0;
+    bool has_linkedit = false, has_symtab = false, has_fs = false;
     bool has_uuid = false, encrypted = false;
     uint8_t uuid_bytes[16] = {};
     char id_path[160] = {};
@@ -593,6 +850,15 @@ static void cd_dyld_add_image_cb(const struct mach_header* mh, intptr_t vmaddr_s
             stroff  = scmd->stroff;
             strsize = scmd->strsize;
             has_symtab = true;
+        } else if (lc->cmd == LC_FUNCTION_STARTS && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
+            const struct linkedit_data_command* ldc = (const struct linkedit_data_command*)lc;
+            fs_off  = ldc->dataoff;
+            fs_size = ldc->datasize;
+            has_fs  = (fs_size > 0);
+        } else if (lc->cmd == LC_DYLD_EXPORTS_TRIE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
+            exports_size = ((const struct linkedit_data_command*)lc)->datasize;
+        } else if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
+            codesig_size = ((const struct linkedit_data_command*)lc)->datasize;
         }
 #ifdef LC_ENCRYPTION_INFO_64
         else if (lc->cmd == LC_ENCRYPTION_INFO_64 && lc->cmdsize >= sizeof(struct encryption_info_command_64)) {
@@ -616,16 +882,23 @@ static void cd_dyld_add_image_cb(const struct mach_header* mh, intptr_t vmaddr_s
 
     bool in_cache = ((mh64->flags & MH_DYLIB_IN_CACHE) != 0U) || is_system_path(id_path);
 
-    uint64_t symtab_addr = 0, strtab_addr = 0;
-    if (has_linkedit && has_symtab && nsyms > 0 && strsize > 0 &&
-        symoff >= linkedit_fileoff && stroff >= linkedit_fileoff &&
-        (uint64_t)stroff + (uint64_t)strsize <= linkedit_fileoff + linkedit_filesize) {
+    uint64_t symtab_addr = 0, strtab_addr = 0, func_starts_addr = 0;
+    uint32_t valid_fs_size = 0;
+    if (has_linkedit) {
         uint64_t linkedit_base = (uint64_t)((intptr_t)linkedit_vmaddr + vmaddr_slide) - linkedit_fileoff;
-        symtab_addr = linkedit_base + symoff;
-        strtab_addr = linkedit_base + stroff;
+        if (has_symtab && nsyms > 0 && strsize > 0 &&
+            symoff >= linkedit_fileoff && stroff >= linkedit_fileoff &&
+            (uint64_t)stroff + (uint64_t)strsize <= linkedit_fileoff + linkedit_filesize) {
+            symtab_addr = linkedit_base + symoff;
+            strtab_addr = linkedit_base + stroff;
+        }
+        if (has_fs && fs_off >= linkedit_fileoff &&
+            (uint64_t)fs_off + (uint64_t)fs_size <= linkedit_fileoff + linkedit_filesize) {
+            func_starts_addr = linkedit_base + fs_off;
+            valid_fs_size    = fs_size;
+        }
     }
 
-    // التحقق إن كانت الصورة مسجلة مسبقاً (إعادة تحميل أو تداخل)
     size_t existing_count = g_live_img_count.load(std::memory_order_acquire);
     size_t slot_idx = kMaxTrackedImages;
     for (size_t i = 0; i < existing_count && i < kMaxTrackedImages; ++i) {
@@ -635,10 +908,14 @@ static void cd_dyld_add_image_cb(const struct mach_header* mh, intptr_t vmaddr_s
         }
     }
     if (slot_idx == kMaxTrackedImages) {
-        slot_idx = g_live_img_count.fetch_add(1, std::memory_order_acq_rel);
-        if (slot_idx >= kMaxTrackedImages) {
-            g_live_img_count.store(kMaxTrackedImages, std::memory_order_release);
-            return;
+        // CAS loop guarantees g_live_img_count never overflows kMaxTrackedImages
+        size_t cur = g_live_img_count.load(std::memory_order_acquire);
+        while (true) {
+            if (cur >= kMaxTrackedImages) return;
+            if (g_live_img_count.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel)) {
+                slot_idx = cur;
+                break;
+            }
         }
     }
 
@@ -647,21 +924,25 @@ static void cd_dyld_add_image_cb(const struct mach_header* mh, intptr_t vmaddr_s
     uint32_t g = dst.guard.load(std::memory_order_relaxed);
     dst.guard.store(g + 1U, std::memory_order_release);
 
-    dst.header_addr = header_addr;
-    dst.slide       = (int64_t)vmaddr_slide;
-    dst.text_start  = text_start;
-    dst.text_end    = text_end;
-    dst.symtab_addr = symtab_addr;
-    dst.strtab_addr = strtab_addr;
-    dst.nsyms       = nsyms;
-    dst.strsize     = strsize;
-    dst.filetype    = mh64->filetype;
-    dst.flags       = mh64->flags;
-    dst.load_order  = order;
-    dst.load_ms     = mono_now_ms();
-    dst.has_uuid    = has_uuid;
-    dst.in_cache    = in_cache;
-    dst.encrypted   = encrypted;
+    dst.header_addr       = header_addr;
+    dst.slide             = (int64_t)vmaddr_slide;
+    dst.text_start        = text_start;
+    dst.text_end          = text_end;
+    dst.symtab_addr       = symtab_addr;
+    dst.strtab_addr       = strtab_addr;
+    dst.func_starts_addr  = func_starts_addr;
+    dst.func_starts_size  = valid_fs_size;
+    dst.exports_trie_size = exports_size;
+    dst.codesig_size      = codesig_size;
+    dst.nsyms             = nsyms;
+    dst.strsize           = strsize;
+    dst.filetype          = mh64->filetype;
+    dst.flags             = mh64->flags;
+    dst.load_order        = order;
+    dst.load_ms           = mono_now_ms();
+    dst.has_uuid          = has_uuid;
+    dst.in_cache          = in_cache;
+    dst.encrypted         = encrypted;
     if (has_uuid) std::memcpy(dst.uuid, uuid_bytes, 16);
     copy_cstr_bounded(dst.path, sizeof(dst.path), id_path, sizeof(id_path));
     copy_cstr_bounded(dst.name, sizeof(dst.name), basename_ptr(id_path), sizeof(dst.name));
@@ -691,7 +972,6 @@ static void cd_dyld_remove_image_cb(const struct mach_header* mh, intptr_t vmadd
     }
 }
 
-// إثراء مسارات الصور (مثل @rpath أو MH_EXECUTE) خارج callback الـ dyld بأمان
 static void enrich_dyld_image_paths_safe(void) {
     uint32_t dyld_cnt = _dyld_image_count();
     size_t tracked = std::min(g_live_img_count.load(std::memory_order_acquire), kMaxTrackedImages);
@@ -725,12 +1005,10 @@ static void register_dyld_live_trackers(void) {
     for (size_t i = 0; i < kRecentImagesRing; ++i) {
         g_recent_img_slots[i].store(0xFFFFFFFFU, std::memory_order_relaxed);
     }
-    // يُستدعى فوراً لكل مكتبة محمّلة حالياً ثم تلقائياً لكل مكتبة تُحمّل لاحقاً بـ dlopen
     _dyld_register_func_for_add_image(cd_dyld_add_image_cb);
     _dyld_register_func_for_remove_image(cd_dyld_remove_image_cb);
     g_recent_announced_idx.store(g_recent_img_write_idx.load(std::memory_order_acquire),
                                  std::memory_order_release);
-    g_dyld_initial_done.store(true, std::memory_order_release);
 }
 
 static uint64_t strip_pac(uint64_t addr) {
@@ -753,9 +1031,14 @@ static const MachOImageInfo* lookup_image_lockfree(uint64_t addr, uint64_t* out_
         for (size_t i = 0; i < count; ++i) {
             const MachOImageInfo& img = g_live_images[i];
             if (img.unloaded.load(std::memory_order_relaxed)) continue;
-            uint32_t g = img.guard.load(std::memory_order_acquire);
-            if ((g & 1U) != 0U || g == 0U) continue;
-            if (a >= img.text_start && a < img.text_end) {
+            uint32_t g1 = img.guard.load(std::memory_order_acquire);
+            if ((g1 & 1U) != 0U || g1 == 0U) continue;
+            uint64_t ts = img.text_start;
+            uint64_t te = img.text_end;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            uint32_t g2 = img.guard.load(std::memory_order_relaxed);
+            if (g1 != g2) continue;
+            if (a >= ts && a < te) {
                 if (out_clean) *out_clean = a;
                 return &img;
             }
@@ -772,13 +1055,12 @@ static const MachOImageInfo* lookup_image_lockfree(uint64_t addr, uint64_t* out_
     return nullptr;
 }
 
-// محلّل رموز Mach-O LC_SYMTAB آمن 100% داخل Signal Handler (عبر vm_read_overwrite فقط — صفر dladdr)
+// Local LC_SYMTAB Symbol Resolver (async-signal-safe via vm_read_overwrite)
 static bool resolve_local_macho_symbol_safe(const MachOImageInfo* img,
                                             uint64_t clean_addr,
                                             char* out_sym, size_t out_sz,
                                             uint64_t* out_delta) {
     if (!img || !out_sym || out_sz < 4) return false;
-    // لا نمسح dyld shared cache الضخم داخل signal handler — نركز على مكتبات التطبيق والـ SDKs والـ dylibs
     if (img->in_cache || img->nsyms == 0 || img->nsyms > 48000 ||
         img->symtab_addr == 0 || img->strtab_addr == 0) {
         return false;
@@ -818,13 +1100,70 @@ static bool resolve_local_macho_symbol_safe(const MachOImageInfo* img,
     if (max_read == 0) return false;
     if (!safe_read_bytes(img->strtab_addr + best_strx, out_sym, max_read)) return false;
     out_sym[max_read] = '\0';
-    // تنظيف أي محرف غير قابل للطباعة
     for (size_t k = 0; out_sym[k] != '\0'; ++k) {
         unsigned char ch = (unsigned char)out_sym[k];
         if (ch < 32 || ch > 126) { out_sym[k] = '\0'; break; }
     }
     if (out_sym[0] == '\0') return false;
     if (out_delta) *out_delta = clean_addr - best_addr;
+    return true;
+}
+
+// [v26] Stripped-Binary Function Boundary Resolver via LC_FUNCTION_STARTS (ULEB128)
+// Uses a 256-byte stack read buffer to avoid per-byte kernel traps.
+static bool resolve_function_start_safe(const MachOImageInfo* img,
+                                        uint64_t clean_addr,
+                                        uint64_t* out_fn_addr,
+                                        uint64_t* out_fn_delta) {
+    if (!img || img->in_cache || img->func_starts_addr == 0 || img->func_starts_size == 0) {
+        return false;
+    }
+    if (clean_addr < img->text_start || clean_addr >= img->text_end) return false;
+    uint64_t target_off = clean_addr - img->text_start;
+
+    uint32_t total = std::min(img->func_starts_size, (uint32_t)(2U * 1024U * 1024U));
+    uint32_t pos = 0;
+    uint8_t  buf[256];
+    uint32_t buf_pos = 0, buf_len = 0;
+
+    auto next_byte = [&](uint8_t& b) -> bool {
+        if (buf_pos >= buf_len) {
+            if (pos >= total) return false;
+            uint32_t want = std::min((uint32_t)sizeof(buf), total - pos);
+            if (!safe_read_bytes(img->func_starts_addr + pos, buf, want)) return false;
+            pos += want;
+            buf_pos = 0;
+            buf_len = want;
+        }
+        b = buf[buf_pos++];
+        return true;
+    };
+
+    uint64_t cur_off = 0;
+    uint64_t prev_off = 0;
+    bool have_prev = false;
+
+    for (uint32_t iter = 0; iter < 200000; ++iter) {
+        uint64_t delta = 0;
+        uint32_t shift = 0;
+        uint8_t byte = 0;
+        while (true) {
+            if (!next_byte(byte)) return false;
+            delta |= (uint64_t)(byte & 0x7FU) << shift;
+            if ((byte & 0x80U) == 0U) break;
+            shift += 7;
+            if (shift >= 63) return false;
+        }
+        if (delta == 0) break; // terminator
+        cur_off += delta;
+        if (cur_off > target_off) break;
+        prev_off = cur_off;
+        have_prev = true;
+    }
+
+    if (!have_prev) return false;
+    if (out_fn_addr)  *out_fn_addr  = img->text_start + prev_off;
+    if (out_fn_delta) *out_fn_delta = target_off - prev_off;
     return true;
 }
 
@@ -852,7 +1191,278 @@ static void raw_write_resolved(int fd, const char* label, uint64_t addr) {
             raw_write_str(fd, sym_buf);
             raw_write_str(fd, "+");
             raw_write_hex(fd, sym_delta);
+        } else {
+            uint64_t fn_addr = 0, fn_delta = 0;
+            if (resolve_function_start_safe(img, clean, &fn_addr, &fn_delta)) {
+                raw_write_str(fd, " sub_");
+                raw_write_hex(fd, fn_addr - img->text_start);
+                raw_write_str(fd, "+");
+                raw_write_hex(fd, fn_delta);
+            }
         }
+        raw_write_str(fd, ")");
+    }
+    raw_write_str(fd, "\n");
+}
+
+// ============================================================================
+//  [v26] ARM64 ESR Syndrome + Faulting Instruction + vm_region_64 Forensics
+// ============================================================================
+
+static const char* fsc_desc(uint32_t fsc) {
+    if (fsc >= 0x04 && fsc <= 0x07) {
+        static const char* kTrans[] = {
+            "Translation fault L0 (unmapped)",
+            "Translation fault L1 (unmapped)",
+            "Translation fault L2 (unmapped)",
+            "Translation fault L3 (unmapped)"
+        };
+        return kTrans[fsc - 0x04];
+    }
+    if (fsc >= 0x0C && fsc <= 0x0F) {
+        static const char* kPerm[] = {
+            "Permission fault L0 (r/w/x denied)",
+            "Permission fault L1 (r/w/x denied)",
+            "Permission fault L2 (r/w/x denied)",
+            "Permission fault L3 (r/w/x denied)"
+        };
+        return kPerm[fsc - 0x0C];
+    }
+    if (fsc == 0x21) return "Alignment fault";
+    if (fsc == 0x35) return "TLB conflict abort";
+    return "Other MMU/abort status";
+}
+
+static void raw_decode_arm64_esr(int fd, uint32_t esr, uint64_t far) {
+    uint32_t ec  = (esr >> 26) & 0x3FU;
+    uint32_t il  = (esr >> 25) & 0x1U;
+    uint32_t iss = esr & 0x1FFFFFFU;
+
+    raw_write_str(fd, "ESR-Decode: EC=");
+    raw_write_hex32(fd, ec);
+    raw_write_str(fd, " IL=");
+    raw_write_str(fd, il ? "32b" : "16b");
+    raw_write_str(fd, " ISS=");
+    raw_write_hex32(fd, iss);
+    raw_write_str(fd, " => ");
+
+    switch (ec) {
+        case 0x00:
+            raw_write_str(fd, "UNKNOWN/UNCATEGORIZED\n");
+            break;
+        case 0x0D:
+            raw_write_str(fd, "BTI_FAULT (indirect branch landed on non-BTI instruction)\n");
+            break;
+        case 0x0E:
+            raw_write_str(fd, "ILLEGAL_EXECUTION_STATE\n");
+            break;
+        case 0x1C:
+            raw_write_str(fd, "PAC_AUTH_FAIL / FPAC (corrupted return/function pointer or forged PAC)\n");
+            break;
+        case 0x20:
+        case 0x21: {
+            uint32_t ifsc = iss & 0x3FU;
+            raw_write_str(fd, ec == 0x20 ? "INSN_ABORT_EL0 " : "INSN_ABORT_EL1 ");
+            raw_write_str(fd, fsc_desc(ifsc));
+            raw_write_str(fd, " IFSC=");
+            raw_write_hex32(fd, ifsc);
+            raw_write_str(fd, "\n");
+            break;
+        }
+        case 0x24:
+        case 0x25: {
+            uint32_t dfsc = iss & 0x3FU;
+            uint32_t wnr  = (iss >> 6) & 0x1U;
+            uint32_t fnv  = (iss >> 10) & 0x1U;
+            raw_write_str(fd, ec == 0x24 ? "DATA_ABORT_EL0 " : "DATA_ABORT_EL1 ");
+            raw_write_str(fd, wnr ? "[WRITE] " : "[READ] ");
+            raw_write_str(fd, fsc_desc(dfsc));
+            raw_write_str(fd, " DFSC=");
+            raw_write_hex32(fd, dfsc);
+            if (fnv) raw_write_str(fd, " (FAR_NOT_VALID)");
+            else { raw_write_str(fd, " FAR="); raw_write_hex(fd, far); }
+            raw_write_str(fd, "\n");
+            break;
+        }
+        case 0x26:
+            raw_write_str(fd, "SP_ALIGNMENT_FAULT (stack pointer misaligned to 16 bytes)\n");
+            break;
+        case 0x3C: {
+            uint16_t imm = (uint16_t)(iss & 0xFFFFU);
+            raw_write_str(fd, "BRK_AARCH64 imm=");
+            raw_write_hex16(fd, imm);
+            if (imm == 0x0001) {
+                raw_write_str(fd, " (Swift/Clang runtime trap / assertion / fatalError)");
+            } else if (imm >= 0xC470 && imm <= 0xC473) {
+                raw_write_str(fd, " (arm64e PAC authentication failure trap)");
+            } else if (imm == 0x5512 || imm == 0x5513 || imm == 0x5514) {
+                raw_write_str(fd, " (ObjC/ARC/C++ sanitizer/ubsan trap)");
+            }
+            raw_write_str(fd, "\n");
+            break;
+        }
+        default:
+            raw_write_str(fd, "OTHER_EC\n");
+            break;
+    }
+}
+
+static void raw_decode_pc_insn(int fd, uint64_t pc) {
+    uint64_t clean_pc = strip_pac(pc);
+    if (clean_pc == 0 || (clean_pc & 0x3ULL) != 0) return;
+    uint32_t insn = 0;
+    if (!safe_read_bytes(clean_pc, &insn, sizeof(insn))) {
+        raw_write_str(fd, "PC-Insn: unreadable (unmapped or execute-only?)\n");
+        return;
+    }
+    raw_write_str(fd, "PC-Insn: ");
+    raw_write_hex32(fd, insn);
+    if ((insn & 0xFFE0001FU) == 0xD4200000U) {
+        uint16_t imm = (uint16_t)((insn >> 5) & 0xFFFFU);
+        raw_write_str(fd, " (BRK #");
+        raw_write_hex16(fd, imm);
+        raw_write_str(fd, ")");
+    } else if ((insn & 0xFFFF0000U) == 0x00000000U) {
+        raw_write_str(fd, " (UDF — deliberate illegal trap)");
+    } else if (insn == 0xD65F0FFFU || insn == 0xD65F0BFFU) {
+        raw_write_str(fd, " (RETAA/RETAB — PAC return auth)");
+    } else if ((insn & 0xFFFFFC1FU) == 0xD71F0800U || (insn & 0xFFFFFC1FU) == 0xD71F0C00U) {
+        raw_write_str(fd, " (BRAA/BLRAA — PAC indirect branch/call)");
+    }
+    raw_write_str(fd, "\n");
+}
+
+static void raw_write_verdict(int fd, int sig, int code, uint32_t esr,
+                              uint64_t far, uint64_t sp, uint32_t cs_flags) {
+    uint32_t ec  = (esr >> 26) & 0x3FU;
+    uint32_t iss = esr & 0x1FFFFFFU;
+    uint32_t fsc = iss & 0x3FU;
+    uint32_t wnr = (iss >> 6) & 0x1U;
+
+    const char* v = "FATAL_CRASH";
+    if (cs_flags != 0 && ((cs_flags & CD_CS_VALID) == 0 || (cs_flags & CD_CS_KILLED) != 0)) {
+        v = "CODESIGN_INVALIDATED_OR_CS_KILLED";
+    } else if (ec == 0x1C) {
+        v = "PAC_AUTH_FAIL_FPAC (corrupted pointer or invalid PAC signature)";
+    } else if (ec == 0x3C) {
+        uint16_t imm = (uint16_t)(iss & 0xFFFFU);
+        if (imm >= 0xC470 && imm <= 0xC473) v = "PAC_AUTH_FAIL_BRK_TRAP";
+        else v = "SOFTWARE_TRAP_BRK (runtime check / assert / fatalError)";
+    } else if (ec == 0x26) {
+        v = "SP_MISALIGNED_16B";
+    } else if (ec == 0x20 || ec == 0x21) {
+        if (far == 0) v = "CALL_NULL_FUNCTION_POINTER";
+        else if (fsc >= 0x0C && fsc <= 0x0F) v = "EXEC_PERMISSION_FAULT_NX (jumping to non-executable memory)";
+        else v = "EXEC_UNMAPPED_ADDRESS (dangling/bad function pointer or unloaded dylib)";
+    } else if (ec == 0x24 || ec == 0x25 || sig == SIGSEGV || sig == SIGBUS) {
+        if (far < 0x10000ULL) {
+            v = wnr ? "NULL_DEREF_WRITE" : "NULL_DEREF_READ";
+        } else if (sp != 0 && far < sp && (sp - far) <= (128ULL * 1024ULL)) {
+            v = "LIKELY_STACK_OVERFLOW_GUARD_PAGE";
+        } else if (fsc >= 0x0C && fsc <= 0x0F) {
+            v = wnr ? "WRITE_TO_READONLY_PAGE (__TEXT/__DATA_CONST/RO)" : "READ_PROTECTED_OR_GUARD_PAGE";
+        } else if (code == BUS_ADRALN || fsc == 0x21) {
+            v = "MEMORY_ALIGNMENT_FAULT";
+        } else {
+            v = wnr ? "INVALID_MEMORY_WRITE (UAF / wild pointer / unmapped)"
+                    : "INVALID_MEMORY_READ (UAF / wild pointer / unmapped)";
+        }
+    } else if (sig == SIGABRT) {
+        v = "ABORT_ASSERT_OR_UNCAUGHT_EXCEPTION";
+    } else if (sig == SIGILL) {
+        v = "ILLEGAL_INSTRUCTION_OR_UNSUPPORTED_ISA";
+    } else if (sig == SIGSYS) {
+        v = "DISALLOWED_OR_INVALID_SYSCALL";
+    }
+
+    raw_write_str(fd, "VERDICT=");
+    raw_write_str(fd, v);
+    raw_write_str(fd, "\n");
+}
+
+static void raw_write_prot(int fd, vm_prot_t p) {
+    raw_write_str(fd, (p & VM_PROT_READ)    ? "r" : "-");
+    raw_write_str(fd, (p & VM_PROT_WRITE)   ? "w" : "-");
+    raw_write_str(fd, (p & VM_PROT_EXECUTE) ? "x" : "-");
+}
+
+static const char* vm_tag_name(unsigned int tag) {
+    switch (tag) {
+        case VM_MEMORY_MALLOC:       return "MALLOC";
+        case VM_MEMORY_MALLOC_SMALL: return "MALLOC_SMALL";
+        case VM_MEMORY_MALLOC_LARGE: return "MALLOC_LARGE";
+        case VM_MEMORY_MALLOC_TINY:  return "MALLOC_TINY";
+        case VM_MEMORY_MALLOC_NANO:  return "MALLOC_NANO";
+        case VM_MEMORY_STACK:        return "STACK";
+        case VM_MEMORY_GUARD:        return "GUARD";
+        case VM_MEMORY_DYLIB:        return "DYLIB";
+        case VM_MEMORY_MACH_MSG:     return "MACH_MSG";
+        case VM_MEMORY_IOKIT:        return "IOKIT";
+        case VM_MEMORY_COREGRAPHICS: return "COREGRAPHICS";
+        case VM_MEMORY_APPLICATION_SPECIFIC_1: return "APP_SPECIFIC";
+        default:                     return "OTHER";
+    }
+}
+
+// Stage B (best-effort after Stage A fsync): inspects virtual memory protection & tag
+static void raw_inspect_vm_region_best_effort(int fd, const char* label, uint64_t target) {
+    uint64_t clean = strip_pac(target);
+    if (clean == 0) return;
+
+    vm_address_t raddr = (vm_address_t)clean;
+    vm_size_t rsize = 0;
+    vm_region_basic_info_data_64_t binfo = {};
+    mach_msg_type_number_t bcnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+
+    kern_return_t kr = vm_region_64(
+        mach_task_self(), &raddr, &rsize,
+        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&binfo, &bcnt, &obj);
+    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+
+    raw_write_str(fd, "  VM[");
+    raw_write_str(fd, label);
+    raw_write_str(fd, "]: ");
+    if (kr != KERN_SUCCESS) {
+        raw_write_str(fd, "no mapped region at/after ");
+        raw_write_hex(fd, clean);
+        raw_write_str(fd, "\n");
+        return;
+    }
+
+    if (clean < (uint64_t)raddr) {
+        raw_write_str(fd, "UNMAPPED (gap=");
+        raw_write_hex(fd, (uint64_t)raddr - clean);
+        raw_write_str(fd, " before next ");
+        raw_write_hex(fd, (uint64_t)raddr);
+        raw_write_str(fd, " ");
+        raw_write_prot(fd, binfo.protection);
+        raw_write_str(fd, ")\n");
+        return;
+    }
+
+    vm_address_t eaddr = raddr;
+    vm_size_t esize = 0;
+    vm_region_extended_info_data_t einfo = {};
+    mach_msg_type_number_t ecnt = VM_REGION_EXTENDED_INFO_COUNT;
+    obj = MACH_PORT_NULL;
+    kern_return_t ekr = vm_region_64(
+        mach_task_self(), &eaddr, &esize,
+        VM_REGION_EXTENDED_INFO, (vm_region_info_t)&einfo, &ecnt, &obj);
+    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+
+    raw_write_hex(fd, (uint64_t)raddr);
+    raw_write_str(fd, "..");
+    raw_write_hex(fd, (uint64_t)(raddr + rsize));
+    raw_write_str(fd, " prot=");
+    raw_write_prot(fd, binfo.protection);
+    raw_write_str(fd, "/");
+    raw_write_prot(fd, binfo.max_protection);
+    if (ekr == KERN_SUCCESS) {
+        raw_write_str(fd, " tag=");
+        raw_write_str(fd, vm_tag_name(einfo.user_tag));
+        raw_write_str(fd, "(");
+        raw_write_dec(fd, (int64_t)einfo.user_tag);
         raw_write_str(fd, ")");
     }
     raw_write_str(fd, "\n");
@@ -872,8 +1482,10 @@ static void raw_dump_latest_macho_images(int fd, size_t max_custom) {
     for (size_t i = count; i > 0 && emitted < max_custom; --i) {
         const MachOImageInfo& img = g_live_images[i - 1];
         if (img.in_cache || img.unloaded.load(std::memory_order_relaxed)) continue;
-        uint32_t g = img.guard.load(std::memory_order_acquire);
-        if ((g & 1U) != 0U || g == 0U) continue;
+        uint32_t g1 = img.guard.load(std::memory_order_acquire);
+        if ((g1 & 1U) != 0U || g1 == 0U) continue;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g1 != img.guard.load(std::memory_order_relaxed)) continue;
 
         raw_write_str(fd, "  #");
         raw_write_dec(fd, (int64_t)img.load_order);
@@ -893,12 +1505,12 @@ static void raw_dump_latest_macho_images(int fd, size_t max_custom) {
 }
 
 static void raw_walk_arm64_fp(int fd, uint64_t pc, uint64_t lr, uint64_t fp, uint64_t sp) {
-    raw_write_str(fd, "StackWalk (Async-Safe FP + Mach-O Sym):\n");
+    raw_write_str(fd, "StackWalk (Async-Safe FP + SYMTAB/FUNC_STARTS):\n");
     raw_write_resolved(fd, "PC", pc);
     raw_write_resolved(fd, "LR", lr);
 
     uint64_t cur = fp;
-    for (int depth = 0; depth < 16 && cur != 0; ++depth) {
+    for (int depth = 0; depth < 20 && cur != 0; ++depth) {
         if (sp != 0 && (cur < sp || (cur - sp) > (2ULL * 1024ULL * 1024ULL))) break;
 
         uint64_t next_fp = 0;
@@ -925,8 +1537,22 @@ static void raw_walk_arm64_fp(int fd, uint64_t pc, uint64_t lr, uint64_t fp, uin
     }
 }
 
+static void raw_dump_stack_hex(int fd, uint64_t sp) {
+    if (sp == 0 || (sp & 0x7ULL) != 0) return;
+    raw_write_str(fd, "StackQwords (SP+0..0x38):\n");
+    for (int i = 0; i < 8; ++i) {
+        uint64_t v = 0;
+        if (!safe_read_u64(sp + (uint64_t)i * 8ULL, &v)) break;
+        raw_write_str(fd, "  [SP+");
+        raw_write_dec(fd, i * 8);
+        raw_write_str(fd, "]=");
+        raw_write_hex(fd, v);
+        raw_write_str(fd, "\n");
+    }
+}
+
 // ============================================================================
-//  Layer 2 Handlers (Async-Signal-Safe + Full Chaining)
+//  Layer 2 Handlers (Two-Stage Signal Capture + ObjC + C++)
 // ============================================================================
 
 static void cd_signal_handler(int sig, siginfo_t* info, void* uap) {
@@ -941,35 +1567,10 @@ static void cd_signal_handler(int sig, siginfo_t* info, void* uap) {
 
             int code = info ? info->si_code : 0;
             uint64_t fault_addr = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
-            uint64_t pc = 0, lr = 0, sp = 0, fp = 0;
+            uint64_t pc = 0, lr = 0, sp = 0, fp = 0, far = fault_addr;
+            uint32_t esr = 0;
             uint64_t tid = 0;
             pthread_threadid_np(nullptr, &tid);
-
-            raw_write_str(fd, "[L2-SIGNAL] ");
-            raw_write_str(fd, sig_name(sig));
-            raw_write_str(fd, " (");
-            raw_write_dec(fd, sig);
-            raw_write_str(fd, ") | ");
-            raw_write_str(fd, sig_reason(sig, code));
-            raw_write_str(fd, "\nphase=");
-            raw_write_str(fd, phase);
-            raw_write_str(fd, " | boot_step=");
-            raw_write_str(fd, bstep);
-            raw_write_str(fd, " | tid=");
-            raw_write_hex(fd, tid);
-            raw_write_str(fd, " | si_addr=");
-            raw_write_hex(fd, fault_addr);
-            raw_write_str(fd, "\n");
-
-            raw_write_str(fd, "SDK: total=");
-            raw_write_dec(fd, (int64_t)g_sdk_total.load(std::memory_order_relaxed));
-            raw_write_str(fd, " last_id=");
-            raw_write_dec(fd, (int64_t)g_last_sdk_id.load(std::memory_order_relaxed));
-            raw_write_str(fd, " last_ret=");
-            raw_write_hex(fd, g_last_sdk_ret.load(std::memory_order_relaxed));
-            raw_write_str(fd, " boot_done_ms=");
-            raw_write_dec(fd, (int64_t)g_boot_complete_ms.load(std::memory_order_relaxed));
-            raw_write_str(fd, "\n");
 
 #if defined(__arm64__) || defined(__aarch64__)
             if (uap) {
@@ -986,32 +1587,84 @@ static void cd_signal_handler(int sig, siginfo_t* info, void* uap) {
                     sp = uc->uc_mcontext->__ss.__sp;
                     fp = uc->uc_mcontext->__ss.__fp;
 #endif
-                    uint64_t far = uc->uc_mcontext->__es.__far;
-                    uint32_t esr = uc->uc_mcontext->__es.__esr;
-                    uint64_t x0  = uc->uc_mcontext->__ss.__x[0];
-                    uint64_t x1  = uc->uc_mcontext->__ss.__x[1];
-                    uint64_t x2  = uc->uc_mcontext->__ss.__x[2];
-                    uint64_t x3  = uc->uc_mcontext->__ss.__x[3];
-
-                    raw_write_str(fd, "Regs: PC=");    raw_write_hex(fd, pc);
-                    raw_write_str(fd, " LR=");         raw_write_hex(fd, lr);
-                    raw_write_str(fd, " SP=");         raw_write_hex(fd, sp);
-                    raw_write_str(fd, " FP=");         raw_write_hex(fd, fp);
-                    raw_write_str(fd, "\n      FAR="); raw_write_hex(fd, far);
-                    raw_write_str(fd, " ESR=");        raw_write_hex(fd, esr);
-                    raw_write_str(fd, " X0=");         raw_write_hex(fd, x0);
-                    raw_write_str(fd, " X1=");         raw_write_hex(fd, x1);
-                    raw_write_str(fd, " X2=");         raw_write_hex(fd, x2);
-                    raw_write_str(fd, " X3=");         raw_write_hex(fd, x3);
-                    raw_write_str(fd, "\n");
+                    far = uc->uc_mcontext->__es.__far ? uc->uc_mcontext->__es.__far : fault_addr;
+                    esr = uc->uc_mcontext->__es.__esr;
                 }
             }
 #endif
-            fsync(fd);
+            // --- Stage A: strictly async-signal-safe ---
+            raw_write_str(fd, "[L2-SIGNAL-V26] ");
+            raw_write_str(fd, sig_name(sig));
+            raw_write_str(fd, " (");
+            raw_write_dec(fd, sig);
+            raw_write_str(fd, ") | ");
+            raw_write_str(fd, sig_reason(sig, code));
+            raw_write_str(fd, "\n");
+
+            raw_write_verdict(fd, sig, code, esr, far, sp, g_boot_cs_flags.load(std::memory_order_relaxed));
+
+            raw_write_str(fd, "phase=");
+            raw_write_str(fd, phase);
+            raw_write_str(fd, " | boot_step=");
+            raw_write_str(fd, bstep);
+            raw_write_str(fd, " | tid=");
+            raw_write_hex(fd, tid);
+            raw_write_str(fd, " | si_addr=");
+            raw_write_hex(fd, fault_addr);
+            raw_write_str(fd, "\n");
+
+            if (esr != 0) raw_decode_arm64_esr(fd, esr, far);
+            if (pc != 0)  raw_decode_pc_insn(fd, pc);
+
+            raw_write_str(fd, "SDK: total=");
+            raw_write_dec(fd, (int64_t)g_sdk_total.load(std::memory_order_relaxed));
+            raw_write_str(fd, " last_id=");
+            raw_write_dec(fd, (int64_t)g_last_sdk_id.load(std::memory_order_relaxed));
+            raw_write_str(fd, " last_ret=");
+            raw_write_hex(fd, g_last_sdk_ret.load(std::memory_order_relaxed));
+            raw_write_str(fd, " rej=");
+            raw_write_dec(fd, (int64_t)g_rejection_count.load(std::memory_order_relaxed));
+            raw_write_str(fd, "\n");
+
+#if defined(__arm64__) || defined(__aarch64__)
+            if (uap && ((ucontext_t*)uap)->uc_mcontext) {
+                const auto& ss = ((ucontext_t*)uap)->uc_mcontext->__ss;
+                raw_write_str(fd, "Regs: PC=");  raw_write_hex(fd, pc);
+                raw_write_str(fd, " LR=");       raw_write_hex(fd, lr);
+                raw_write_str(fd, " SP=");       raw_write_hex(fd, sp);
+                raw_write_str(fd, " FP=");       raw_write_hex(fd, fp);
+                raw_write_str(fd, "\n      FAR="); raw_write_hex(fd, far);
+                raw_write_str(fd, " ESR=");      raw_write_hex32(fd, esr);
+                raw_write_str(fd, " X0=");       raw_write_hex(fd, ss.__x[0]);
+                raw_write_str(fd, " X1=");       raw_write_hex(fd, ss.__x[1]);
+                raw_write_str(fd, "\n      X2="); raw_write_hex(fd, ss.__x[2]);
+                raw_write_str(fd, " X3=");       raw_write_hex(fd, ss.__x[3]);
+                raw_write_str(fd, " X4=");       raw_write_hex(fd, ss.__x[4]);
+                raw_write_str(fd, " X5=");       raw_write_hex(fd, ss.__x[5]);
+                raw_write_str(fd, "\n      X16="); raw_write_hex(fd, ss.__x[16]);
+                raw_write_str(fd, " X17=");      raw_write_hex(fd, ss.__x[17]);
+                raw_write_str(fd, "\n");
+            }
+#endif
+            fsync(fd); // Guarantee core crash facts hit disk BEFORE deeper probes
+
             raw_walk_arm64_fp(fd, pc, lr, fp, sp);
             raw_dump_latest_macho_images(fd, 8);
             raw_dump_recent_sdk_calls(fd, 12);
             raw_dump_breadcrumbs(fd);
+            fsync(fd);
+
+            // --- Stage B: best-effort deep forensics (after Stage A is committed) ---
+            raw_write_str(fd, "Forensics-StageB:\n");
+            raw_inspect_vm_region_best_effort(fd, "FAR", far);
+            raw_inspect_vm_region_best_effort(fd, "PC", pc);
+            uint32_t cs_now = query_cs_status_flags();
+            if (cs_now != 0) {
+                raw_write_str(fd, "  CS_NOW=");
+                raw_write_cs_flags(fd, cs_now);
+                raw_write_str(fd, "\n");
+            }
+            raw_dump_stack_hex(fd, sp);
             fsync(fd);
             close(fd);
         }
@@ -1024,7 +1677,6 @@ static void cd_signal_handler(int sig, siginfo_t* info, void* uap) {
             break;
         }
     }
-
     if (idx < kCrashSignalCount) {
         struct sigaction prev = g_prev_sigactions[idx];
         sigaction(sig, &prev, nullptr);
@@ -1038,7 +1690,6 @@ static void cd_signal_handler(int sig, siginfo_t* info, void* uap) {
             prev.sa_handler(sig);
         }
     }
-
     signal(sig, SIG_DFL);
     raise(sig);
 }
@@ -1051,15 +1702,40 @@ static void cd_ns_exception_handler(NSException* exception) {
             char phase[kPhaseLen];
             read_phase_lockfree(phase, sizeof(phase));
 
-            raw_write_str(fd, "[L2-OBJC-EXC] name=");
+            raw_write_str(fd, "[L2-OBJC-EXC-V26]\nVERDICT=UNCAUGHT_OBJC_EXCEPTION\nname=");
             raw_write_str(fd, exception.name ? exception.name.UTF8String : "(null)");
             raw_write_str(fd, "\nreason=");
             raw_write_str(fd, exception.reason ? exception.reason.UTF8String : "(null)");
             raw_write_str(fd, "\nphase=");
             raw_write_str(fd, phase);
-            raw_write_str(fd, "\nCallStack:\n");
+            raw_write_str(fd, "\n");
+
+            if (exception.userInfo.count > 0) {
+                id under = exception.userInfo[NSUnderlyingErrorKey];
+                if ([under isKindOfClass:[NSError class]]) {
+                    NSError* ue = (NSError*)under;
+                    raw_write_str(fd, "underlying_err=");
+                    raw_write_str(fd, ue.domain.UTF8String);
+                    raw_write_str(fd, ":");
+                    raw_write_dec(fd, (int64_t)ue.code);
+                    raw_write_str(fd, " ");
+                    raw_write_str(fd, ue.localizedDescription.UTF8String);
+                    raw_write_str(fd, "\n");
+                }
+            }
+
+            raw_write_str(fd, "CallStack (resolved):\n");
+            NSArray<NSNumber*>* addrs = exception.callStackReturnAddresses;
+            NSUInteger addr_lim = MIN(addrs.count, (NSUInteger)16);
+            for (NSUInteger i = 0; i < addr_lim; ++i) {
+                char lbl[8];
+                std::snprintf(lbl, sizeof(lbl), "#%lu", (unsigned long)i);
+                raw_write_resolved(fd, lbl, addrs[i].unsignedLongLongValue);
+            }
+
+            raw_write_str(fd, "CallStack (symbols):\n");
             NSArray<NSString*>* syms = exception.callStackSymbols;
-            NSUInteger limit = MIN(syms.count, (NSUInteger)16);
+            NSUInteger limit = MIN(syms.count, (NSUInteger)12);
             for (NSUInteger i = 0; i < limit; ++i) {
                 raw_write_str(fd, "  ");
                 raw_write_str(fd, syms[i] ? syms[i].UTF8String : "");
@@ -1097,7 +1773,7 @@ static void cd_cpp_terminate_handler(void) {
             char phase[kPhaseLen];
             read_phase_lockfree(phase, sizeof(phase));
 
-            raw_write_str(fd, "[L2-CPP-TERM] ");
+            raw_write_str(fd, "[L2-CPP-TERM-V26]\nVERDICT=UNCAUGHT_CPP_EXCEPTION_OR_TERMINATE\nwhat=");
             raw_write_str(fd, what_msg);
             raw_write_str(fd, " | phase=");
             raw_write_str(fd, phase);
@@ -1119,7 +1795,7 @@ static void cd_cpp_terminate_handler(void) {
 }
 
 // ============================================================================
-//  POSIX I/O for L1 and L3
+//  POSIX I/O for L1 / L3 / L4 (MetricKit)
 // ============================================================================
 
 static bool posix_dir_writable(const char* dir) {
@@ -1137,7 +1813,6 @@ static bool posix_read_file(const char* path, std::string& out, size_t max_bytes
     if (!path || path[0] == '\0') return false;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return false;
-
     out.clear();
     char buf[1024];
     while (out.size() < max_bytes) {
@@ -1178,7 +1853,6 @@ static void init_paths_posix_early(void) {
             }
         }
     }
-
     if (!found) {
         const char* tmpdir = std::getenv("TMPDIR");
         if (tmpdir && tmpdir[0] != '\0') {
@@ -1192,7 +1866,6 @@ static void init_paths_posix_early(void) {
             }
         }
     }
-
     if (!found) return;
 
     std::snprintf(g_base_dir,          sizeof(g_base_dir),          "%s", base);
@@ -1201,6 +1874,7 @@ static void init_paths_posix_early(void) {
     std::snprintf(g_path_l2_crash,     sizeof(g_path_l2_crash),     "%s/anohook_l2_crash.log",     base);
     std::snprintf(g_path_l3_pending,   sizeof(g_path_l3_pending),   "%s/anohook_l3_pending.log",   base);
     std::snprintf(g_path_l3_sbxk_hash, sizeof(g_path_l3_sbxk_hash), "%s/anohook_l3_sbxk_hash.txt", base);
+    std::snprintf(g_path_l4_metrickit, sizeof(g_path_l4_metrickit), "%s/anohook_l4_metrickit.log", base);
     g_paths_ready.store(true, std::memory_order_release);
 }
 
@@ -1218,11 +1892,8 @@ static void flush_l1_session_file(bool force) {
     if (!lk.owns_lock()) return;
     g_last_flush_ms.store(now_ms, std::memory_order_relaxed);
 
-    double mem_mb = current_footprint_mb();
-    uint64_t mem_kb = (uint64_t)(mem_mb * 1024.0);
-    uint64_t peak = g_mem_peak_kb.load(std::memory_order_relaxed);
-    while (mem_kb > peak && !g_mem_peak_kb.compare_exchange_weak(peak, mem_kb, std::memory_order_relaxed)) {}
-    double peak_mb = (double)std::max(peak, mem_kb) / 1024.0;
+    double mem_mb = 0.0, peak_mb = 0.0;
+    query_memory_footprint(&mem_mb, &peak_mb);
     double avail_mb = available_jetsam_mb();
 
     struct timespec now_ts = {};
@@ -1248,24 +1919,21 @@ static void flush_l1_session_file(bool force) {
     int fd = open(g_path_l1_tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
 
-    char hdr[512];
+    char hdr[640];
     int n = std::snprintf(
         hdr, sizeof(hdr),
-        "STATE=%s PHASE=%s BOOT_STEP=%s UPTIME=%.1fs PID=%d\n"
-        "MEM=%.1fMB PEAK=%.1fMB AVAIL=%.1fMB MEM_WARN=%u MAIN_HANG_MS=%llu CS_STUCK=%u CS_EXC=%u\n"
+        "STATE=%s PHASE=%s BOOT_STEP=%s UPTIME=%.1fs PID=%d CS_FLAGS=0x%x\n"
+        "MEM=%.1fMB PEAK=%.1fMB AVAIL=%.1fMB MEM_WARN=%u MAIN_HANG_MS=%llu CS_STUCK=%u CS_EXC=%u REJ=%u\n"
         "SDK_TOTAL=%llu LAST_SDK_ID=%u LAST_SDK_RET=0x%llx LOADED_IMGS=%zu(%u) LAST_CUSTOM_DYLIB=%s\n",
         state_name(g_session_state.load(std::memory_order_acquire)),
-        phase,
-        bstep,
-        uptime_s,
-        (int)getpid(),
-        mem_mb,
-        peak_mb,
-        avail_mb,
+        phase, bstep, uptime_s, (int)getpid(),
+        (unsigned)g_boot_cs_flags.load(std::memory_order_relaxed),
+        mem_mb, peak_mb, avail_mb,
         (unsigned)g_mem_warnings.load(std::memory_order_acquire),
         (unsigned long long)g_main_max_hang_ms.load(std::memory_order_acquire),
         (unsigned)g_cs_stuck_count.load(std::memory_order_acquire),
         (unsigned)g_cs_exc_count.load(std::memory_order_acquire),
+        (unsigned)g_rejection_count.load(std::memory_order_acquire),
         (unsigned long long)g_sdk_total.load(std::memory_order_acquire),
         (unsigned)g_last_sdk_id.load(std::memory_order_acquire),
         (unsigned long long)g_last_sdk_ret.load(std::memory_order_acquire),
@@ -1273,9 +1941,7 @@ static void flush_l1_session_file(bool force) {
         (unsigned)g_live_custom_count.load(std::memory_order_acquire),
         last_dylib
     );
-    if (n > 0) {
-        raw_write_all(fd, hdr, (size_t)std::min(n, (int)sizeof(hdr) - 1));
-    }
+    if (n > 0) raw_write_all(fd, hdr, (size_t)std::min(n, (int)sizeof(hdr) - 1));
     raw_dump_recent_sdk_calls(fd, 8);
     raw_dump_breadcrumbs(fd);
     close(fd);
@@ -1283,7 +1949,7 @@ static void flush_l1_session_file(bool force) {
 }
 
 // ============================================================================
-//  sbxk Reader (FNV-1a Dedup)
+//  sbxk Reader (FNV-1a Dedup) & CrashSight Probes
 // ============================================================================
 
 static uint64_t load_committed_sbxk_hash(void) {
@@ -1307,7 +1973,6 @@ static bool collect_sbxk_crash(std::string& out, uint64_t& out_hash) {
     const char* home = std::getenv("HOME");
     const char* subs[] = { "/Documents", "/Library/Caches", "/tmp" };
     const char* files[] = { "sbxk_crash_prev.log", "sbxk_crash.log" };
-
     if (!home || home[0] == '\0') return false;
 
     for (const char* sub : subs) {
@@ -1335,10 +2000,6 @@ static bool collect_sbxk_crash(std::string& out, uint64_t& out_hash) {
     return false;
 }
 
-// ============================================================================
-//  CrashSight Probes
-// ============================================================================
-
 static bool query_crashsight_last_crash(bool* out_available, int64_t* out_tid) {
     if (out_available) *out_available = false;
     if (out_tid) *out_tid = -1;
@@ -1364,7 +2025,6 @@ static bool query_crashsight_last_crash(bool* out_available, int64_t* out_tid) {
             if (fn) {
                 if (out_available) *out_available = true;
                 BOOL crashed = fn(cls, sel_last);
-
                 SEL sel_tid = NSSelectorFromString(@"getCrashThreadId");
                 if (!sel_tid || ![cls respondsToSelector:sel_tid]) {
                     sel_tid = NSSelectorFromString(@"GetCrashThreadId");
@@ -1394,12 +2054,11 @@ static bool query_crashsight_last_crash(bool* out_available, int64_t* out_tid) {
             return crashed;
         }
     }
-
     return false;
 }
 
 // ============================================================================
-//  L3 Staging & Field Parsers
+//  L3 Staging + L4 MetricKit Consolidation
 // ============================================================================
 
 static double extract_field_double(const std::string& text, const char* key, double fallback) {
@@ -1439,15 +2098,24 @@ static void stage_previous_session_l3(void) {
     bool has_sbxk = collect_sbxk_crash(sbxk_text, sbxk_hash);
 
     std::string l2_text;
-    bool has_l2 = posix_read_file(g_path_l2_crash, l2_text, 4608);
+    bool has_l2 = posix_read_file(g_path_l2_crash, l2_text, 6144);
     unlink(g_path_l2_crash);
+
+    std::string l4_text;
+    bool has_l4 = posix_read_file(g_path_l4_metrickit, l4_text, 3072);
+    unlink(g_path_l4_metrickit);
 
     std::string l1_text;
     bool has_l1 = posix_read_file(g_path_l1_session, l1_text, 3584);
     unlink(g_path_l1_session);
 
-    if (has_sbxk || has_l2) {
-        combined = "[CRASH-DIAG — ATTEMPT #1 REPORT]\n";
+    if (has_sbxk || has_l2 || has_l4) {
+        combined = "[CRASH-DIAG-V26 — ROOT-CAUSE REPORT]\n";
+        if (has_l4) {
+            combined.append("[L4-METRICKIT-OS-VERDICT]\n");
+            combined.append(l4_text);
+            if (combined.back() != '\n') combined.push_back('\n');
+        }
         if (has_sbxk) {
             combined.append(sbxk_text);
             if (combined.back() != '\n') combined.push_back('\n');
@@ -1465,22 +2133,21 @@ static void stage_previous_session_l3(void) {
         bool was_bg    = (l1_text.find("STATE=BACKGROUND") != std::string::npos);
         bool was_boot  = (l1_text.find("STATE=BOOTING")    != std::string::npos);
 
-        uint64_t mem_warn  = extract_field_u64(l1_text, "MEM_WARN=", 0);
-        uint64_t hang_ms   = extract_field_u64(l1_text, "MAIN_HANG_MS=", 0);
-        uint64_t cs_stuck  = extract_field_u64(l1_text, "CS_STUCK=", 0);
-        double   avail_mb  = extract_field_double(l1_text, "AVAIL=", -1.0);
+        uint64_t mem_warn = extract_field_u64(l1_text, "MEM_WARN=", 0);
+        uint64_t hang_ms  = extract_field_u64(l1_text, "MAIN_HANG_MS=", 0);
+        uint64_t cs_stuck = extract_field_u64(l1_text, "CS_STUCK=", 0);
+        double   avail_mb = extract_field_double(l1_text, "AVAIL=", -1.0);
 
         if (!was_clean && !was_bg) {
-            const char* verdict = "Uncatchable Foreground Kill (SIGKILL / CS_KILL / Mach Port / _exit)";
+            const char* verdict = "Uncatchable Foreground Kill (SIGKILL / OS_REASON_* / EXC_GUARD / _exit)";
             if (mem_warn > 0 || (avail_mb >= 0.0 && avail_mb < 35.0)) {
-                verdict = "Likely Jetsam OOM (SIGKILL — low available memory / memory warning)";
+                verdict = "Likely OS_REASON_JETSAM (SIGKILL — low headroom / memory warning)";
             } else if (hang_ms >= 3000 || cs_stuck > 0) {
-                verdict = "Likely iOS Watchdog Hang Kill (0x8badf00d — Main Thread frozen)";
+                verdict = "Likely OS_REASON_WATCHDOG (0x8badf00d — main thread stalled)";
             } else if (was_boot) {
-                verdict = "Early Boot Kill without BSD signal (CS_KILL Codesign / Mach Exception / _exit)";
+                verdict = "Early Boot Kill without BSD signal (OS_REASON_CODESIGNING / DYLD / EXC_GUARD / _exit)";
             }
-
-            combined = std::string("[CRASH-DIAG — ATTEMPT #1 RECOVERY] ") + verdict + "\n" + l1_text;
+            combined = std::string("[CRASH-DIAG-V26 — RECOVERY] VERDICT=") + verdict + "\n" + l1_text;
         }
     }
 
@@ -1491,16 +2158,15 @@ static void stage_previous_session_l3(void) {
         }
         posix_write_file(g_path_l3_pending, combined);
         std::lock_guard<std::mutex> lk(g_l3_mtx);
-        g_l3_pending_delivery = combined;
-        g_l3_retained_report  = std::move(combined);
+        g_l3_pending_delivery    = combined;
+        g_l3_retained_report     = std::move(combined);
         g_l3_sbxk_hash_to_commit = sbxk_hash;
     }
 }
 
-// الإبلاغ التلقائي في الـ HUD عن أي مكتبة Mach-O مخصصة (dlopen) حُمّلت حديثاً أثناء التشغيل
 static void announce_newly_loaded_custom_images(void) {
     if (!g_hud_ready.load(std::memory_order_acquire)) return;
-    uint64_t cur = g_recent_img_write_idx.load(std::memory_order_acquire);
+    uint64_t cur  = g_recent_img_write_idx.load(std::memory_order_acquire);
     uint64_t seen = g_recent_announced_idx.load(std::memory_order_acquire);
     if (cur <= seen) return;
     if (!g_recent_announced_idx.compare_exchange_strong(seen, cur, std::memory_order_acq_rel)) return;
@@ -1515,13 +2181,12 @@ static void announce_newly_loaded_custom_images(void) {
         char uuid_str[37] = "none";
         if (img.has_uuid) format_uuid_full(img.uuid, uuid_str);
         HUDLog(HUD_LEVEL_HOK,
-               "[DYLD-LIVE] #%u LOADED %s (%s) base=0x%llx slide=0x%llx size=%lluKB uuid=%.8s%s",
-               img.load_order,
-               img.name,
-               macho_filetype_str(img.filetype),
+               "[DYLD-LIVE] #%u LOADED %s (%s) base=0x%llx slide=0x%llx size=%lluKB fstarts=%uB uuid=%.8s%s",
+               img.load_order, img.name, macho_filetype_str(img.filetype),
                (unsigned long long)img.text_start,
                (unsigned long long)img.slide,
                (unsigned long long)((img.text_end - img.text_start) / 1024ULL),
+               (unsigned)img.func_starts_size,
                uuid_str,
                img.encrypted ? " [CRYPT]" : "");
     }
@@ -1534,12 +2199,15 @@ static void start_lifecycle_and_watchdog_monitors(void) {
         CrashDiag_EnsureThreadAltStack();
         g_main_last_pong_ms.store(mono_now_ms(), std::memory_order_release);
 
+#if CD_HAS_METRICKIT
+        if (@available(iOS 14.0, *)) {
+            [[CDMetricKitBridge shared] start];
+        }
+#endif
         NSNotificationCenter* nc = NSNotificationCenter.defaultCenter;
         [nc addObserverForName:UIApplicationDidFinishLaunchingNotification
                         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification* n) {
-            (void)n;
-            enrich_dyld_image_paths_safe();
-            flush_l1_session_file(true);
+            (void)n; enrich_dyld_image_paths_safe(); flush_l1_session_file(true);
         }];
         [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification* n) {
@@ -1572,8 +2240,10 @@ static void start_lifecycle_and_watchdog_monitors(void) {
                         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification* n) {
             (void)n;
             g_mem_warnings.fetch_add(1, std::memory_order_acq_rel);
-            HUDLog(HUD_LEVEL_WRN, "[L1-MEM] MemoryWarning! used=%.1fMB avail=%.1fMB",
-                   current_footprint_mb(), available_jetsam_mb());
+            double cur = 0, pk = 0;
+            query_memory_footprint(&cur, &pk);
+            HUDLog(HUD_LEVEL_WRN, "[L1-MEM] MemoryWarning! used=%.1fMB peak=%.1fMB avail=%.1fMB",
+                   cur, pk, available_jetsam_mb());
             flush_l1_session_file(true);
         }];
 
@@ -1595,9 +2265,7 @@ static void start_lifecycle_and_watchdog_monitors(void) {
                     uint64_t prev_max = g_main_max_hang_ms.load(std::memory_order_relaxed);
                     while (stall > prev_max &&
                            !g_main_max_hang_ms.compare_exchange_weak(prev_max, stall, std::memory_order_relaxed)) {}
-                    if (stall >= 1500ULL) {
-                        flush_l1_session_file(true);
-                    }
+                    if (stall >= 1500ULL) flush_l1_session_file(true);
                 }
                 bool expected = false;
                 if (g_main_ping_inflight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
@@ -1644,6 +2312,7 @@ static std::string decode_mach_mask(exception_mask_t m) {
     add(EXC_MASK_SOFTWARE,        "SW");
     add(EXC_MASK_BREAKPOINT,      "BRK");
     add(EXC_MASK_CRASH,           "CRASH");
+    add(EXC_MASK_GUARD,           "GUARD");
 #ifdef EXC_MASK_CORPSE_NOTIFY
     add(EXC_MASK_CORPSE_NOTIFY,   "CORPSE");
 #endif
@@ -1668,7 +2337,95 @@ static bool icontains_cstr(const char* hay, const char* needle) {
 } // namespace
 
 // ============================================================================
-//  Public C API
+//  [v26] Layer 4: Apple MetricKit Bridge (OS-Confirmed Crash/Exit Forensics)
+// ============================================================================
+
+#if CD_HAS_METRICKIT
+@implementation CDMetricKitBridge {
+    BOOL _started;
+}
+
++ (instancetype)shared {
+    static CDMetricKitBridge* inst = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inst = [CDMetricKitBridge new]; });
+    return inst;
+}
+
+- (void)start {
+    if (_started) return;
+    _started = YES;
+    if (@available(iOS 14.0, *)) {
+        MXMetricManager* mgr = [MXMetricManager sharedManager];
+        [mgr addSubscriber:self];
+        NSArray<MXDiagnosticPayload*>* past = mgr.pastDiagnosticPayloads;
+        if (past.count > 0) [self processPayloads:past source:@"PAST"];
+    }
+}
+
+- (void)didReceiveDiagnosticPayloads:(NSArray<MXDiagnosticPayload *> *)payloads
+    API_AVAILABLE(ios(14.0)) {
+    [self processPayloads:payloads source:@"LIVE"];
+}
+
+- (void)processPayloads:(NSArray<MXDiagnosticPayload *> *)payloads source:(NSString*)src
+    API_AVAILABLE(ios(14.0)) {
+    NSMutableString* summary = [NSMutableString string];
+    for (MXDiagnosticPayload* p in payloads) {
+        for (MXCrashDiagnostic* c in p.crashDiagnostics) {
+            uint64_t exc_code = c.exceptionCode ? c.exceptionCode.unsignedLongLongValue : 0;
+            const char* known = decode_termination_code_cstr(exc_code);
+            [summary appendFormat:
+                @"[MX-CRASH:%@] term=%@ | excType=%@ excCode=0x%llx(%s) sig=%@ | vm=%@\n",
+                src,
+                c.terminationReason ?: @"n/a",
+                c.exceptionType ?: @"n/a",
+                (unsigned long long)exc_code,
+                known ?: "raw",
+                c.signal ?: @"n/a",
+                c.virtualMemoryRegionInfo ?: @"n/a"];
+        }
+        if (p.hangDiagnostics.count > 0) {
+            [summary appendFormat:@"[MX-HANG:%@] count=%lu\n",
+                src, (unsigned long)p.hangDiagnostics.count];
+        }
+        if (p.cpuExceptionDiagnostics.count > 0) {
+            [summary appendFormat:@"[MX-CPU-EXC:%@] count=%lu\n",
+                src, (unsigned long)p.cpuExceptionDiagnostics.count];
+        }
+        if (p.diskWriteExceptionDiagnostics.count > 0) {
+            [summary appendFormat:@"[MX-DISK-EXC:%@] count=%lu\n",
+                src, (unsigned long)p.diskWriteExceptionDiagnostics.count];
+        }
+        if (@available(iOS 16.0, *)) {
+            if (p.appLaunchDiagnostics.count > 0) {
+                [summary appendFormat:@"[MX-LAUNCH-SLOW:%@] count=%lu\n",
+                    src, (unsigned long)p.appLaunchDiagnostics.count];
+            }
+        }
+        // Save full JSONRepresentation slice for deep offline symbolication
+        NSData* jdata = [p JSONRepresentation];
+        if (jdata.length > 0 && g_paths_ready.load(std::memory_order_acquire)) {
+            std::string json_path = std::string(g_base_dir) + "/anohook_l4_metrickit_last.json";
+            posix_write_file(json_path.c_str(),
+                             std::string((const char*)jdata.bytes,
+                                         std::min((size_t)jdata.length, (size_t)65536)));
+        }
+    }
+
+    if (summary.length == 0) return;
+    std::string s = summary.UTF8String ?: "";
+    if (g_hud_ready.load(std::memory_order_acquire)) {
+        HUDLog(HUD_LEVEL_ERR, "%s", s.c_str());
+    } else if (g_paths_ready.load(std::memory_order_acquire)) {
+        posix_write_file(g_path_l4_metrickit, s);
+    }
+}
+@end
+#endif
+
+// ============================================================================
+//  Public C / ObjC++ API
 // ============================================================================
 
 void CrashDiag_Bootstrap(void) {
@@ -1676,6 +2433,7 @@ void CrashDiag_Bootstrap(void) {
 
     clock_gettime(CLOCK_MONOTONIC, &g_start_mono);
     g_main_last_pong_ms.store(mono_now_ms(), std::memory_order_release);
+    g_boot_cs_flags.store(query_cs_status_flags(), std::memory_order_release);
 
     init_paths_posix_early();
     stage_previous_session_l3();
@@ -1698,8 +2456,8 @@ void CrashDiag_EnsureThreadAltStack(void) {
     if (slot >= kAltStackSlots) return;
 
     stack_t ss = {};
-    ss.ss_sp = g_alt_stack_pool[slot];
-    ss.ss_size = kAltStackBytes;
+    ss.ss_sp    = g_alt_stack_pool[slot];
+    ss.ss_size  = kAltStackBytes;
     ss.ss_flags = 0;
     sigaltstack(&ss, nullptr);
 }
@@ -1753,20 +2511,124 @@ void CrashDiag_RecordBreadcrumb(uint64_t seq, const char* level_tag, const char*
 
 void CrashDiag_SnapshotNow(const char* reason) {
     flush_l1_session_file(true);
+    double cur = 0, pk = 0;
+    query_memory_footprint(&cur, &pk);
     HUDLog(HUD_LEVEL_INF,
-           "[SNAPSHOT:%s] mem=%.1fMB avail=%.1fMB hang=%llums imgs=%zu(custom=%u) sdk=%llu",
-           reason ? reason : "manual",
-           current_footprint_mb(),
-           available_jetsam_mb(),
+           "[SNAPSHOT:%s] mem=%.1fMB peak=%.1fMB avail=%.1fMB hang=%llums imgs=%zu(custom=%u) sdk=%llu rej=%u",
+           reason ? reason : "manual", cur, pk, available_jetsam_mb(),
            (unsigned long long)g_main_max_hang_ms.load(std::memory_order_acquire),
            std::min(g_live_img_count.load(std::memory_order_acquire), kMaxTrackedImages),
            (unsigned)g_live_custom_count.load(std::memory_order_acquire),
-           (unsigned long long)g_sdk_total.load(std::memory_order_acquire));
+           (unsigned long long)g_sdk_total.load(std::memory_order_acquire),
+           (unsigned)g_rejection_count.load(std::memory_order_acquire));
+}
+
+// [v26] New: Explicit OS/Server/Entitlement/SDK Rejection Diagnostics
+const char* CrashDiag_DecodeTerminationCode(uint64_t code) {
+    const char* s = decode_termination_code_cstr(code);
+    return s ? s : "UNKNOWN_TERMINATION_CODE";
+}
+
+void CrashDiag_DecodeExcGuard(uint64_t code, uint64_t subcode) {
+    uint64_t type   = CD_EXC_GUARD_TYPE(code);
+    uint64_t flavor = CD_EXC_GUARD_FLAVOR(code);
+    uint32_t target = CD_EXC_GUARD_TARGET(code);
+    HUDLog(HUD_LEVEL_ERR,
+           "[EXC-GUARD] type=%s(0x%llx) flavor=0x%llx target=0x%x(%u) guard_id=0x%llx",
+           guard_type_str(type), (unsigned long long)type,
+           (unsigned long long)flavor, target, target, (unsigned long long)subcode);
+}
+
+void CrashDiag_DecodeOSReason(uint32_t ns, uint64_t code, const char* desc) {
+    const char* known = decode_termination_code_cstr(code);
+    HUDLog(HUD_LEVEL_ERR,
+           "[OS-REASON] ns=%s(%u) code=0x%llx(%s) desc=%s",
+           os_reason_namespace_str(ns), ns,
+           (unsigned long long)code, known ?: "raw",
+           desc ? desc : "");
+}
+
+void CrashDiag_InspectCodeSigning(const char* stage) {
+#if CD_ENABLE_CSOPS
+    uint32_t flags = query_cs_status_flags();
+    char team[65] = {};
+    char ident[160] = {};
+    uint8_t cdhash[20] = {};
+    uint32_t val_cat = 0;
+
+    bool has_team = (csops(getpid(), CD_CS_OPS_TEAMID, team, sizeof(team) - 1) == 0 && team[0]);
+    bool has_id   = (csops(getpid(), CD_CS_OPS_IDENTITY, ident, sizeof(ident) - 1) == 0 && ident[0]);
+    bool has_hash = (csops(getpid(), CD_CS_OPS_CDHASH, cdhash, sizeof(cdhash)) == 0);
+    bool has_cat  = (csops(getpid(), CD_CS_OPS_VALIDATION_CAT, &val_cat, sizeof(val_cat)) == 0);
+
+    std::string fstr = format_cs_flags_str(flags);
+    char hbuf[41] = "n/a";
+    if (has_hash) {
+        for (int i = 0; i < 20; ++i) std::snprintf(hbuf + i * 2, 3, "%02x", cdhash[i]);
+    }
+
+    int lvl = (flags == 0 || (flags & CD_CS_VALID) == 0 || (flags & CD_CS_KILLED) != 0)
+        ? HUD_LEVEL_ERR : HUD_LEVEL_INF;
+    HUDLog(lvl,
+           "[CSOPS:%s] flags=0x%x(%s) team=%s id=%s cat=%u cdhash=%.16s",
+           stage ? stage : "inspect",
+           flags, fstr.c_str(),
+           has_team ? team : "n/a",
+           has_id ? ident : "n/a",
+           has_cat ? val_cat : 0U,
+           hbuf);
+#else
+    HUDLog(HUD_LEVEL_DBG, "[CSOPS:%s] disabled at compile time (CD_ENABLE_CSOPS=0)",
+           stage ? stage : "inspect");
+#endif
+}
+
+void CrashDiag_ReportRejection(const char* subsystem, int64_t code, const char* detail) {
+    uint32_t n = g_rejection_count.fetch_add(1, std::memory_order_acq_rel) + 1;
+    char msg[192];
+    std::snprintf(msg, sizeof(msg), "REJ[%s] code=%lld(0x%llx) %.110s",
+                  subsystem ? subsystem : "SYS",
+                  (long long)code, (unsigned long long)code,
+                  detail ? detail : "");
+    HUDLog(HUD_LEVEL_ERR, "[REJECT #%u] %s", n, msg);
+    CrashDiag_RecordBreadcrumb(n, "ERR", "REJ", msg);
+    flush_l1_session_file(true);
+}
+
+static void log_nserror_recursive(const char* ctx, NSError* err, int depth) {
+    if (!err || depth > 6) return;
+    NSString* fail = err.localizedFailureReason ?: @"";
+    NSString* rec  = err.localizedRecoverySuggestion ?: @"";
+    char detail[256];
+    std::snprintf(detail, sizeof(detail),
+                  "%s[d=%d] domain=%s code=%ld desc=%s fail=%s rec=%s",
+                  ctx ?: "ERR", depth,
+                  err.domain.UTF8String ?: "?",
+                  (long)err.code,
+                  err.localizedDescription.UTF8String ?: "",
+                  fail.UTF8String ?: "",
+                  rec.UTF8String ?: "");
+    CrashDiag_ReportRejection(err.domain.UTF8String ?: "NSError", (int64_t)err.code, detail);
+
+    NSError* under = err.userInfo[NSUnderlyingErrorKey];
+    if ([under isKindOfClass:[NSError class]]) {
+        log_nserror_recursive(ctx, under, depth + 1);
+    }
+    if (@available(iOS 14.5, *)) {
+        NSArray<NSError*>* multi = err.userInfo[NSMultipleUnderlyingErrorsKey];
+        if ([multi isKindOfClass:[NSArray class]]) {
+            for (NSError* sub in multi) {
+                if ([sub isKindOfClass:[NSError class]]) log_nserror_recursive(ctx, sub, depth + 1);
+            }
+        }
+    }
+}
+
+void CrashDiag_ReportNSError(const char* context, NSError* error) {
+    log_nserror_recursive(context, error, 0);
 }
 
 void CrashDiag_InstallFallbackHandlers(bool chain_existing) {
-    g_chain_mode.store(chain_existing, std::memory_order_release);
-
     for (size_t i = 0; i < kCrashSignalCount; ++i) {
         struct sigaction cur = {};
         if (sigaction(kCrashSignals[i], nullptr, &cur) != 0) continue;
@@ -1814,7 +2676,7 @@ void CrashDiag_InspectRuntimeHandlers(const char* stage) {
     exception_mask_t qmask =
         EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION |
         EXC_MASK_ARITHMETIC | EXC_MASK_SOFTWARE |
-        EXC_MASK_BREAKPOINT | EXC_MASK_CRASH;
+        EXC_MASK_BREAKPOINT | EXC_MASK_CRASH | EXC_MASK_GUARD;
 #ifdef EXC_MASK_CORPSE_NOTIFY
     qmask |= EXC_MASK_CORPSE_NOTIFY;
 #endif
@@ -1839,8 +2701,7 @@ void CrashDiag_InspectRuntimeHandlers(const char* stage) {
                        "[DIAG:%s][Mach:%s] ACTIVE port=0x%x mask=0x%x(%s) beh=%s%s flavor=%d",
                        st, scope, ports[i], masks[i], mstr.c_str(),
                        mach_behavior_str(behs[i]),
-                       has_codes ? "|CODES" : "",
-                       flavs[i]);
+                       has_codes ? "|CODES" : "", flavs[i]);
                 mach_port_deallocate(mach_task_self(), ports[i]);
             }
         }
@@ -1877,22 +2738,15 @@ void CrashDiag_InspectRuntimeHandlers(const char* stage) {
 
         sig_summary.append(sig_name(kCrashSignals[i]));
         sig_summary.push_back('=');
-        if (fn_addr == (uint64_t)(uintptr_t)SIG_DFL) {
-            sig_summary.append("DFL");
-        } else if (fn_addr == (uint64_t)(uintptr_t)SIG_IGN) {
-            sig_summary.append("IGN");
-        } else if (fn_addr == (uint64_t)(uintptr_t)cd_signal_handler) {
-            sig_summary.append("CD_L2");
-        } else {
+        if (fn_addr == (uint64_t)(uintptr_t)SIG_DFL) sig_summary.append("DFL");
+        else if (fn_addr == (uint64_t)(uintptr_t)SIG_IGN) sig_summary.append("IGN");
+        else if (fn_addr == (uint64_t)(uintptr_t)cd_signal_handler) sig_summary.append("CD_L2");
+        else {
             uint64_t clean = fn_addr;
             const MachOImageInfo* img = lookup_image_lockfree(fn_addr, &clean);
             char buf[96];
-            if (img) {
-                std::snprintf(buf, sizeof(buf), "%s+0x%llx",
-                              img->name, (unsigned long long)(clean - img->text_start));
-            } else {
-                std::snprintf(buf, sizeof(buf), "0x%llx", (unsigned long long)clean);
-            }
+            if (img) std::snprintf(buf, sizeof(buf), "%s+0x%llx", img->name, (unsigned long long)(clean - img->text_start));
+            else std::snprintf(buf, sizeof(buf), "0x%llx", (unsigned long long)clean);
             sig_summary.append(buf);
         }
         if (i + 1 < kCrashSignalCount) sig_summary.append(" | ");
@@ -1904,8 +2758,7 @@ void CrashDiag_InspectRuntimeHandlers(const char* stage) {
         uint64_t clean = (uint64_t)(uintptr_t)nsh;
         const MachOImageInfo* img = lookup_image_lockfree(clean, &clean);
         HUDLog(HUD_LEVEL_INF, "[DIAG:%s][NSException] owner=%s+0x%llx",
-               st,
-               img ? img->name : "unknown",
+               st, img ? img->name : "unknown",
                img ? (unsigned long long)(clean - img->text_start) : (unsigned long long)clean);
     }
 
@@ -1914,7 +2767,7 @@ void CrashDiag_InspectRuntimeHandlers(const char* stage) {
     bool cs_last = query_crashsight_last_crash(&cs_avail, &cs_tid);
     if (cs_avail && cs_last && !g_cs_last_crash_reported.exchange(true, std::memory_order_acq_rel)) {
         HUDLog(HUD_LEVEL_ERR,
-               "[CRASH-DIAG][CrashSight] IsLastSessionCrash=TRUE | CrashThreadId=%lld (0x%llx) — caught via Mach Port if sbxk/L2 empty!",
+               "[CRASH-DIAG][CrashSight] IsLastSessionCrash=TRUE | CrashThreadId=%lld (0x%llx)",
                (long long)cs_tid, (unsigned long long)cs_tid);
     } else if (cs_avail) {
         HUDLog(HUD_LEVEL_DBG, "[DIAG:%s][CrashSight] IsLastSessionCrash=false tid=%lld",
@@ -1934,24 +2787,19 @@ void CrashDiag_OnUQMCrashInit(void) {
 
 void CrashDiag_OnReportExceptionJson(const char* tag, const char* json_payload) {
     g_cs_exc_count.fetch_add(1, std::memory_order_acq_rel);
-    const char* safe_tag = tag ? tag : "ReportExceptionJson";
-    const char* safe_json = json_payload ? json_payload : "(null)";
-
     int64_t tid = -1;
-    if (auto fn_tid = g_probe_get_crash_tid.load(std::memory_order_acquire)) {
-        tid = fn_tid();
-    }
-
+    if (auto fn_tid = g_probe_get_crash_tid.load(std::memory_order_acquire)) tid = fn_tid();
     HUDLog(HUD_LEVEL_ERR, "[CS:EXC][%s][tid=%lld] %.600s",
-           safe_tag, (long long)tid, safe_json);
+           tag ?: "ReportExceptionJson", (long long)tid, json_payload ?: "(null)");
     flush_l1_session_file(true);
 }
 
 void CrashDiag_OnReportStuck(const char* detail) {
     g_cs_stuck_count.fetch_add(1, std::memory_order_acq_rel);
-    HUDLog(HUD_LEVEL_WRN, "[CS:STUCK] %.300s (used=%.1fMB avail=%.1fMB)",
-           detail ? detail : "main thread hang detected",
-           current_footprint_mb(), available_jetsam_mb());
+    double cur = 0, pk = 0;
+    query_memory_footprint(&cur, &pk);
+    HUDLog(HUD_LEVEL_WRN, "[CS:STUCK] %.300s (used=%.1fMB peak=%.1fMB avail=%.1fMB)",
+           detail ?: "main thread hang detected", cur, pk, available_jetsam_mb());
     flush_l1_session_file(true);
 }
 
@@ -1960,44 +2808,32 @@ void CrashDiag_OnReportLogInfo(const char* msg) {
     HUDLog(HUD_LEVEL_DBG, "[CS:LOG] %.240s", msg);
 }
 
-// ============================================================================
-//  [v25] Mach-O Latest Libraries & Load Commands Inspector
-// ============================================================================
-
 void CrashDiag_DumpRecentMachOImages(uint32_t max_count, bool custom_only) {
     enrich_dyld_image_paths_safe();
-
     size_t total = std::min(g_live_img_count.load(std::memory_order_acquire), kMaxTrackedImages);
     uint32_t limit = (max_count == 0) ? 16U : std::min(max_count, 64U);
 
     HUDLog(HUD_LEVEL_INF,
            "[MACHO-LATEST] total=%zu custom(non-cache)=%u showing_last=%u filter=%s",
-           total,
-           (unsigned)g_live_custom_count.load(std::memory_order_acquire),
-           (unsigned)limit,
-           custom_only ? "CUSTOM_ONLY" : "ALL");
+           total, (unsigned)g_live_custom_count.load(std::memory_order_acquire),
+           (unsigned)limit, custom_only ? "CUSTOM_ONLY" : "ALL");
 
     uint32_t shown = 0;
     for (size_t i = total; i > 0 && shown < limit; --i) {
         const MachOImageInfo& img = g_live_images[i - 1];
         if (custom_only && img.in_cache) continue;
-
         char uuid_str[37] = "none";
         if (img.has_uuid) format_uuid_full(img.uuid, uuid_str);
 
         HUDLog(img.in_cache ? HUD_LEVEL_DBG : HUD_LEVEL_HOK,
-               "[MACHO-LATEST] #%u %s [%s|%s%s] base=0x%llx slide=0x%llx text=%lluKB syms=%u u=%.8s%s",
-               img.load_order,
-               img.name,
-               macho_filetype_str(img.filetype),
-               img.in_cache ? "CACHE" : "CUSTOM",
-               img.encrypted ? "|CRYPT" : "",
-               (unsigned long long)img.text_start,
-               (unsigned long long)img.slide,
+               "[MACHO-LATEST] #%u %s [%s|%s%s] base=0x%llx slide=0x%llx text=%lluKB syms=%u fstarts=%uB exp=%uB cs=%uB u=%.8s%s",
+               img.load_order, img.name, macho_filetype_str(img.filetype),
+               img.in_cache ? "CACHE" : "CUSTOM", img.encrypted ? "|CRYPT" : "",
+               (unsigned long long)img.text_start, (unsigned long long)img.slide,
                (unsigned long long)((img.text_end - img.text_start) / 1024ULL),
-               (unsigned)img.nsyms,
-               uuid_str,
-               img.unloaded.load(std::memory_order_relaxed) ? " [UNLOADED]" : "");
+               (unsigned)img.nsyms, (unsigned)img.func_starts_size,
+               (unsigned)img.exports_trie_size, (unsigned)img.codesig_size,
+               uuid_str, img.unloaded.load(std::memory_order_relaxed) ? " [UNLOADED]" : "");
         ++shown;
     }
 }
@@ -2015,7 +2851,6 @@ void CrashDiag_InspectMachOImage(const char* name_substr) {
             break;
         }
     }
-
     if (!hit) {
         HUDLog(HUD_LEVEL_WRN, "[MACHO-INSPECT] image not found matching '%s'", name_substr);
         return;
@@ -2028,20 +2863,15 @@ void CrashDiag_InspectMachOImage(const char* name_substr) {
            "[MACHO-INSPECT] %s (%s)\n"
            "  path=%s\n"
            "  header=0x%llx slide=0x%llx __TEXT=0x%llx..0x%llx (%lluKB)\n"
-           "  UUID=%s | nsyms=%u | cache=%s | encrypted=%s",
-           hit->name, macho_filetype_str(hit->filetype),
-           hit->path,
-           (unsigned long long)hit->header_addr,
-           (unsigned long long)hit->slide,
-           (unsigned long long)hit->text_start,
-           (unsigned long long)hit->text_end,
+           "  UUID=%s | nsyms=%u | func_starts=%uB | exports_trie=%uB | codesig=%uB | cache=%s | crypt=%s",
+           hit->name, macho_filetype_str(hit->filetype), hit->path,
+           (unsigned long long)hit->header_addr, (unsigned long long)hit->slide,
+           (unsigned long long)hit->text_start, (unsigned long long)hit->text_end,
            (unsigned long long)((hit->text_end - hit->text_start) / 1024ULL),
-           uuid_str,
-           (unsigned)hit->nsyms,
-           hit->in_cache ? "YES" : "NO",
-           hit->encrypted ? "YES" : "NO");
+           uuid_str, (unsigned)hit->nsyms, (unsigned)hit->func_starts_size,
+           (unsigned)hit->exports_trie_size, (unsigned)hit->codesig_size,
+           hit->in_cache ? "YES" : "NO", hit->encrypted ? "YES" : "NO");
 
-    // قراءة Load Commands الحية بأمان (LC_BUILD_VERSION + LC_LOAD_DYLIB + LC_CODE_SIGNATURE)
     struct mach_header_64 mh = {};
     if (!safe_read_bytes(hit->header_addr, &mh, sizeof(mh)) || mh.magic != MH_MAGIC_64) return;
 
@@ -2086,20 +2916,14 @@ void CrashDiag_InspectMachOImage(const char* name_substr) {
         }
         cur += lc.cmdsize;
     }
-
     if (dep_count > 0) {
         HUDLog(HUD_LEVEL_DBG, "[MACHO-INSPECT]   Linked Dylibs (%d): %s%s",
                dep_count, deps.c_str(), dep_count > 20 ? " ..." : "");
     }
 }
 
-// ============================================================================
-//  [v25] SDK & Boot Crash Analysis (Fixed Swap Bug + Seqlock Ring)
-// ============================================================================
-
 void CrashDiag_MarkBootStep(const char* step) {
     if (!step || !step[0]) return;
-
     {
         std::lock_guard<std::mutex> lk(g_boot_step_write_mtx);
         uint32_t g = g_boot_step_guard.load(std::memory_order_relaxed);
@@ -2110,21 +2934,16 @@ void CrashDiag_MarkBootStep(const char* step) {
         }
         g_boot_step_guard.store(g + 2U, std::memory_order_release);
     }
-
     uint32_t n = g_boot_step_count.fetch_add(1, std::memory_order_relaxed) + 1;
     CrashDiag_SetPhase(step);
     CrashDiag_RecordBreadcrumb(n, "HOK", "BOOT", step);
 
-    if (std::strcmp(step, "BOOT_COMPLETE") == 0) {
-        g_boot_complete_ms.store(mono_now_ms(), std::memory_order_release);
-    } else if (std::strcmp(step, "HUD_READY") == 0) {
-        g_hud_ready_ms.store(mono_now_ms(), std::memory_order_release);
-    }
+    if (std::strcmp(step, "BOOT_COMPLETE") == 0) g_boot_complete_ms.store(mono_now_ms(), std::memory_order_release);
+    else if (std::strcmp(step, "HUD_READY") == 0) g_hud_ready_ms.store(mono_now_ms(), std::memory_order_release);
 }
 
 void CrashDiag_RecordSDKCall(uint32_t sdk_id, uint64_t ret_val) {
     if (sdk_id >= kSDKMaxIds) return;
-
     uint64_t now = mono_now_ms();
     uint64_t n = g_sdk_total.fetch_add(1, std::memory_order_relaxed) + 1;
 
@@ -2153,11 +2972,9 @@ void CrashDiag_RecordSDKCall(uint32_t sdk_id, uint64_t ret_val) {
         g_sdk_call_ring_idx.store(ring_idx + 1ULL, std::memory_order_release);
     }
 
-    // تسجيل أول 64 نداء + كل نداء أول لمعرّف جديد في الـ Breadcrumbs
     if (n <= 64 || g_sdk_per_id[sdk_id].load(std::memory_order_relaxed) == 1) {
         char buf[80];
-        std::snprintf(buf, sizeof(buf), "SDK[%u] ret=0x%llx",
-                      sdk_id, (unsigned long long)ret_val);
+        std::snprintf(buf, sizeof(buf), "SDK[%u] ret=0x%llx", sdk_id, (unsigned long long)ret_val);
         CrashDiag_RecordBreadcrumb(n, "HOK", "SDK", buf);
         flush_l1_session_file(n <= 16);
     }
@@ -2170,8 +2987,7 @@ void CrashDiag_DumpSDKAnalysis(void) {
 
     HUDLog(HUD_LEVEL_INF,
            "[SDK-ANALYSIS] boot_step=%s total_calls=%llu boot_done_ms=%llu hud_ms=%llu last_id=%u last_ret=0x%llx",
-           step_snap,
-           (unsigned long long)total,
+           step_snap, (unsigned long long)total,
            (unsigned long long)g_boot_complete_ms.load(std::memory_order_acquire),
            (unsigned long long)g_hud_ready_ms.load(std::memory_order_acquire),
            (unsigned)g_last_sdk_id.load(std::memory_order_acquire),
@@ -2180,8 +2996,7 @@ void CrashDiag_DumpSDKAnalysis(void) {
     for (uint32_t i = 0; i < kSDKMaxIds; ++i) {
         uint64_t c = g_sdk_per_id[i].load(std::memory_order_acquire);
         if (c == 0) continue;
-        HUDLog(HUD_LEVEL_INF,
-               "[SDK-ANALYSIS] id=%u calls=%llu first=%llu last=%llu",
+        HUDLog(HUD_LEVEL_INF, "[SDK-ANALYSIS] id=%u calls=%llu first=%llu last=%llu",
                i, (unsigned long long)c,
                (unsigned long long)g_sdk_first_ms[i].load(std::memory_order_acquire),
                (unsigned long long)g_sdk_last_ms[i].load(std::memory_order_acquire));
@@ -2194,10 +3009,8 @@ void CrashDiag_DumpSDKAnalysis(void) {
         uint64_t ret = 0, ts = 0;
         char ph[kPhaseLen];
         if (!read_sdk_slot_lockfree((size_t)i, id, st, ret, ts, ph, sizeof(ph))) continue;
-        HUDLog(HUD_LEVEL_DBG,
-               "[SDK-ANALYSIS]   #%llu id=%u ret=0x%llx state=%s phase=%s",
-               (unsigned long long)i, id,
-               (unsigned long long)ret, state_name((int)st), ph);
+        HUDLog(HUD_LEVEL_DBG, "[SDK-ANALYSIS]   #%llu id=%u ret=0x%llx state=%s phase=%s",
+               (unsigned long long)i, id, (unsigned long long)ret, state_name((int)st), ph);
     }
 }
 
@@ -2215,72 +3028,55 @@ void CrashDiag_AnalyzeBootCrash(void) {
     HUDLog(HUD_LEVEL_WRN,
            "[SDK-ANALYSIS] current: %llu calls | step=%s | boot_done=%s | hud=%s | since_last=%llums | last_id=%u",
            (unsigned long long)total, step_snap,
-           boot_done > 0 ? "YES" : "NO",
-           hud_done  > 0 ? "YES" : "NO",
+           boot_done > 0 ? "YES" : "NO", hud_done > 0 ? "YES" : "NO",
            (unsigned long long)since_last,
            (unsigned)g_last_sdk_id.load(std::memory_order_acquire));
 
-    // نقرأ من النسخة المحفوظة g_l3_retained_report (إصلاح خلل التفريغ في v24)
     std::string prev_report;
     {
         std::lock_guard<std::mutex> lk(g_l3_mtx);
         prev_report = g_l3_retained_report;
     }
-
     if (prev_report.empty()) {
         HUDLog(HUD_LEVEL_INF, "[SDK-ANALYSIS][PREV] clean previous session (no crash report)");
         return;
     }
 
-    std::string prev_step  = extract_field_token(prev_report, "BOOT_STEP=");
-    std::string prev_dylib = extract_field_token(prev_report, "LAST_CUSTOM_DYLIB=");
-    uint64_t prev_sdk_tot  = extract_field_u64(prev_report, "SDK_TOTAL=", 0);
-    bool prev_in_boot      = (prev_report.find("STATE=BOOTING") != std::string::npos);
+    std::string prev_verdict = extract_field_token(prev_report, "VERDICT=");
+    std::string prev_step    = extract_field_token(prev_report, "BOOT_STEP=");
+    std::string prev_dylib   = extract_field_token(prev_report, "LAST_CUSTOM_DYLIB=");
+    uint64_t prev_sdk_tot    = extract_field_u64(prev_report, "SDK_TOTAL=", 0);
+    bool prev_in_boot        = (prev_report.find("STATE=BOOTING") != std::string::npos);
 
-    int prev_calls = 0;
-    int prev_last_id = -1;
+    int prev_calls = 0, prev_last_id = -1;
     uint64_t prev_last_ret = 0;
     size_t pos = 0;
     while ((pos = prev_report.find("SDK[", pos)) != std::string::npos) {
         int id = -1;
         unsigned long long ret = 0;
         if (std::sscanf(prev_report.c_str() + pos, "SDK[%d] ret=0x%llx", &id, &ret) == 2) {
-            ++prev_calls;
-            prev_last_id = id;
-            prev_last_ret = ret;
+            ++prev_calls; prev_last_id = id; prev_last_ret = ret;
         }
         pos += 4;
     }
-
     if (prev_calls == 0 && prev_sdk_tot > 0) {
-        prev_last_id  = (int)extract_field_u64(prev_report, "LAST_SDK_ID=", 0);
-        prev_calls    = (int)prev_sdk_tot;
+        prev_last_id = (int)extract_field_u64(prev_report, "LAST_SDK_ID=", 0);
+        prev_calls   = (int)prev_sdk_tot;
     }
 
-    if (prev_calls > 0) {
-        HUDLog(HUD_LEVEL_ERR,
-               "[SDK-ANALYSIS][PREV] CORRELATION: prev crashed (%s) at step=%s after %d SDK calls "
-               "(last_id=%d ret=0x%llx) | last_custom_dylib=%s",
-               prev_in_boot ? "DURING_BOOT" : "RUNTIME",
-               prev_step.empty() ? "?" : prev_step.c_str(),
-               prev_calls, prev_last_id, (unsigned long long)prev_last_ret,
-               prev_dylib.empty() ? "?" : prev_dylib.c_str());
-    } else {
-        HUDLog(HUD_LEVEL_INF,
-               "[SDK-ANALYSIS][PREV] prev crashed (%s) at step=%s with 0 SDK calls | last_custom_dylib=%s "
-               "(crash preceded GOT/SDK hooks or came from Mach-O/dyld init)",
-               prev_in_boot ? "DURING_BOOT" : "RUNTIME",
-               prev_step.empty() ? "?" : prev_step.c_str(),
-               prev_dylib.empty() ? "?" : prev_dylib.c_str());
-    }
+    HUDLog(prev_calls > 0 ? HUD_LEVEL_ERR : HUD_LEVEL_INF,
+           "[SDK-ANALYSIS][PREV] verdict=%s | %s step=%s | sdk_calls=%d (last_id=%d ret=0x%llx) | dylib=%s",
+           prev_verdict.empty() ? "?" : prev_verdict.c_str(),
+           prev_in_boot ? "DURING_BOOT" : "RUNTIME",
+           prev_step.empty() ? "?" : prev_step.c_str(),
+           prev_calls, prev_last_id, (unsigned long long)prev_last_ret,
+           prev_dylib.empty() ? "?" : prev_dylib.c_str());
 }
 
 void CrashDiag_OnHUDReady(void) {
     g_hud_ready.store(true, std::memory_order_release);
     CrashDiag_Bootstrap();
     stage_previous_session_l3();
-
-    // تسجيل HUD_READY أولاً قبل التحليل لتجنب التحذيرات الكاذبة
     CrashDiag_MarkBootStep("HUD_READY");
 
     std::string report;
@@ -2293,18 +3089,13 @@ void CrashDiag_OnHUDReady(void) {
             g_l3_sbxk_hash_to_commit = 0;
         }
     }
-
     if (!report.empty()) {
         HUDLog(HUD_LEVEL_ERR, "%s", report.c_str());
-        if (g_path_l3_pending[0] != '\0') {
-            unlink(g_path_l3_pending);
-        }
-        if (hash_to_commit != 0) {
-            save_committed_sbxk_hash(hash_to_commit);
-        }
+        if (g_path_l3_pending[0] != '\0') unlink(g_path_l3_pending);
+        if (hash_to_commit != 0) save_committed_sbxk_hash(hash_to_commit);
     }
 
-    // [v25] تحليل شامل عند جاهزية الـ HUD: أحدث مكتبات Mach-O + SDK + منافذ Mach/Signals
+    CrashDiag_InspectCodeSigning("hud_ready");
     CrashDiag_DumpRecentMachOImages(12, true);
     CrashDiag_DumpSDKAnalysis();
     CrashDiag_AnalyzeBootCrash();
